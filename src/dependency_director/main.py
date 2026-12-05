@@ -4,13 +4,12 @@ import asyncio
 import contextvars
 import hashlib
 import logging
-import re
 import shutil
 import sys
 import tempfile
 import textwrap
 from pathlib import Path
-from typing import Any, Final
+from typing import Any
 from urllib.parse import urlparse
 
 import click
@@ -33,6 +32,13 @@ from dependency_director.github_client import (
     GitHubClientError,
 )
 from dependency_director.instructions import get_system_instructions
+from dependency_director.render import (
+    _build_display_path_prefixes,
+    _format_tool_args,
+    _preserve_status_line_breaks,
+    _split_policy_denial,
+    _strip_ephemeral_file_links,
+)
 from dependency_director.sandbox import (
     create_run_command_tool,
     is_ripgrep_available,
@@ -40,12 +46,6 @@ from dependency_director.sandbox import (
 )
 from dependency_director.schemas import PullRequest
 from dependency_director.tools import create_agent_tools
-
-MAX_ARGS_DISPLAY_LEN = 80
-
-# The glyphs the agent is told to open a per-PR status line with. A line
-# starting with one is a log entry, not prose, and belongs on its own line.
-STATUS_GLYPHS = ("✓", "⚠", "✗", "⏭", "→", "✅", "❌")
 
 # The hosts a target may name. Everything we do runs against api.github.com,
 # so a target pointing anywhere else is a mistake, not a destination.
@@ -154,59 +154,6 @@ class _SdkIssueCollector(logging.Handler):
         self.messages.append(record.getMessage())
 
 
-def _preserve_status_line_breaks(text: str) -> str:
-    """End each status log line with a markdown hard break so it keeps its own line.
-
-    Markdown reads a lone newline as a soft break, so the agent's per-PR
-    outcomes ('⚠ #51 not fixed: ...') arrive as one run-on paragraph. Two
-    trailing spaces make the break hard without touching prose, tables, or the
-    contents of a fenced block, where trailing whitespace would be content.
-    """
-    lines = text.split("\n")
-    in_fence = False
-    for index, line in enumerate(lines[:-1]):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence or not stripped.startswith(STATUS_GLYPHS) or line.endswith("  "):
-            continue
-        lines[index] = line + "  "
-    return "\n".join(lines)
-
-
-# A tool refused by a safety policy comes back as an ordinary text chunk
-# reading "Denied by policy 'name'." — usually with the harness's own restating
-# of it in parentheses, which holds no nested parens of its own. Anchored at the
-# start only: a sentence that merely quotes a denial stays prose, while a denial
-# the model's next sentence ran into is still recognised.
-POLICY_WORKSPACE_ONLY: Final[str] = "workspace_only"
-_POLICY_DENIAL_RE = re.compile(r"Denied by policy '(?P<name>[^']+)'\.[ \t]*(\([^)]*\))?")
-_WORKSPACE_DENIAL_RE = re.compile(
-    r"Access to path (?:\"[^\"]+\"|\S+) is denied\.\s*"
-    r"It is outside the allowed workspace directories:\s*\[[^\]]*\]\s*"
-    r"(?:\([^)]*\))?"
-)
-
-
-def _split_policy_denial(text: str) -> tuple[str | None, str]:
-    """Split a leading policy refusal off ``text``, returning it and the remainder.
-
-    The refusal is a plain text chunk, so whatever the model says next joins it
-    in the same flush whenever no tool call falls between them. Taking only the
-    leading match keeps that trailing output instead of discarding it with the
-    denial.
-    """
-    leading = text.lstrip()
-    match = _POLICY_DENIAL_RE.match(leading)
-    if match:
-        return match.group("name"), leading[match.end() :]
-    ws_match = _WORKSPACE_DENIAL_RE.match(leading)
-    if ws_match:
-        return POLICY_WORKSPACE_ONLY, leading[ws_match.end() :]
-    return None, text
-
-
 class ToolErrorHook(hooks.OnToolErrorHook):  # type: ignore[misc]
     """Print the tool errors the SDK would otherwise only pass to the model.
 
@@ -224,27 +171,13 @@ class ToolErrorHook(hooks.OnToolErrorHook):  # type: ignore[misc]
         await self.run(None, error)
 
 
-def _normalize_tool_arg(val: Any) -> Any:
-    """Normalize tool argument values for display, converting whole-number floats to ints."""
-    if isinstance(val, float) and val.is_integer():
-        return int(val)
-    if isinstance(val, list):
-        return [_normalize_tool_arg(item) for item in val]
-    if isinstance(val, dict):
-        return {k: _normalize_tool_arg(v) for k, v in val.items()}
-    return val
-
-
-def _format_tool_args(args: dict[str, Any], max_len: int = MAX_ARGS_DISPLAY_LEN) -> str:
-    """Format tool argument dict for console display, normalizing whole floats to ints."""
-    args_str = ", ".join(f"{k}={_normalize_tool_arg(v)!r}" for k, v in args.items())
-    if len(args_str) > max_len:
-        return args_str[: max_len - 3] + "..."
-    return args_str
-
-
-async def _render_agent_response(response: types.ChatResponse) -> None:
+async def _render_agent_response(
+    response: types.ChatResponse,
+    *,
+    workspace_tmp: str | None = None,
+) -> None:
     text_buffer: list[str] = []
+    path_prefixes = _build_display_path_prefixes(workspace_tmp, SKILLS_PATH)
 
     def _flush_text() -> None:
         if not text_buffer:
@@ -257,8 +190,11 @@ async def _render_agent_response(response: types.ChatResponse) -> None:
         if policy:
             console.print(f"  ⏭ [tool.args]blocked by policy '{policy}'[/tool.args]")
         if text.strip():
-            console.print(Markdown(_preserve_status_line_breaks(text)))
+            cleaned = _strip_ephemeral_file_links(_preserve_status_line_breaks(text))
+            console.print(Markdown(cleaned))
 
+    # The Antigravity SDK streams Thought, Text, and ToolCall chunks only;
+    # tool execution exceptions are surfaced via ToolErrorHook.
     async for chunk in response.chunks:
         match chunk:
             case types.Thought(text=text) if text.strip():
@@ -272,18 +208,10 @@ async def _render_agent_response(response: types.ChatResponse) -> None:
                 text_buffer.append(text)
             case types.ToolCall(name=name, args=args):
                 _flush_text()
-                args_str = _format_tool_args(args)
+                args_str = _format_tool_args(args, path_prefixes=path_prefixes)
                 console.print(
                     f"  🔧 [tool.name]{name}[/tool.name]([tool.args]{args_str}[/tool.args])",
                 )
-            case types.ToolResult(name=name, error=error) if error:
-                _flush_text()
-                console.print(
-                    f"  ❌ [tool.fail]{name} failed: {error}[/tool.fail]",
-                )
-            case types.ToolResult(name=name):
-                _flush_text()
-                console.print(f"  ✅ [tool.ok]{name}[/tool.ok]")
     _flush_text()
 
 
@@ -478,7 +406,7 @@ async def run_agent_for_repo(
             root_logger.addHandler(issues)
             try:
                 response = await agent.chat(prompt)
-                await _render_agent_response(response)
+                await _render_agent_response(response, workspace_tmp=workspace_tmp)
             except Exception:
                 logger.exception("Agent execution failed for %s", repo)
                 console.print(

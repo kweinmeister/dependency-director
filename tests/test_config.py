@@ -735,11 +735,10 @@ async def test_run_agent_for_repo_processes_chunks(mock_agent_class: MagicMock, 
     settings.github_token = github_token
     settings.gemini_api_key = "placeholder-key"
 
-    async def _mock_chunks() -> AsyncGenerator[types.Text | types.Thought | types.ToolCall | types.ToolResult]:
+    async def _mock_chunks() -> AsyncGenerator[types.Text | types.Thought | types.ToolCall]:
         yield types.Text(text="Starting triage...", step_index=0)
         yield types.Thought(text="I need to check the PR status.", step_index=0)
         yield types.ToolCall(name="get_pull_request", args={"pr_number": 42})
-        yield types.ToolResult(name="get_pull_request", error="404 Not Found")
         yield types.ToolCall(
             name="rebase_bot_pr",
             args={
@@ -747,7 +746,6 @@ async def test_run_agent_for_repo_processes_chunks(mock_agent_class: MagicMock, 
                 "extremely_long_arg_to_test_truncation_logic_here_so_it_exceeds_eighty_characters": True,
             },
         )
-        yield types.ToolResult(name="rebase_bot_pr", error=None)
         yield types.Text(text="Done!", step_index=1)
 
     mock_agent_instance = mock_agent_class.return_value
@@ -1071,7 +1069,7 @@ def test_sdk_guardrail_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert DEFAULT_MAX_MODEL_CALLS == 100
     assert DEFAULT_MAX_TOOL_CALLS == 150
-    assert DEFAULT_COMPACTION_TOKENS == 100_000
+    assert DEFAULT_COMPACTION_TOKENS == 200_000
 
     for var in (
         "DEPDIRECTOR_MAX_MODEL_CALLS",
@@ -1083,7 +1081,7 @@ def test_sdk_guardrail_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     s = Settings()
     assert s.max_model_calls == 100
     assert s.max_tool_calls == 150
-    assert s.compaction_tokens == 100_000
+    assert s.compaction_tokens == 200_000
 
 
 @pytest.mark.parametrize(
@@ -1154,7 +1152,7 @@ async def test_agent_config_wires_default_budget_and_compaction(
 
     config_passed = mock_agent_class.call_args[1]["config"]
     assert config_passed.budget_config == types.BudgetConfig(max_model_calls=100, max_tool_calls=150)
-    assert config_passed.compaction_config == types.CompactionConfig(token_threshold=100_000)
+    assert config_passed.compaction_config == types.CompactionConfig(token_threshold=200_000)
 
 
 @pytest.mark.asyncio
