@@ -1202,11 +1202,14 @@ def test_auto_merge_excludes_standalone_fix_prs() -> None:
 
 @pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
 def test_workflow_orders_prs_state_first_before_oldest_to_newest(no_sandbox: bool) -> None:
-    """Bot-only CONFLICT/BEHIND rebases must fire first, then GREEN merges, then RED fixes."""
+    """GREEN merges run first (advancing base_ref), then bot-only rebases, then manual conflicts and RED fixes."""
     workflow = _section_content(_get_instructions(no_sandbox=no_sandbox), "workflow")
     step3 = workflow[workflow.index("3. Process PRs") :]
-    assert step3.index("CONFLICT / BEHIND") < step3.index("GREEN:")
-    assert step3.index("GREEN:") < step3.index("RED:")
+    assert step3.index("GREEN:") < step3.index("CONFLICT / BEHIND")
+    assert step3.index("CONFLICT / BEHIND") < step3.index("RED:")
+    if not no_sandbox:
+        assert step3.index("CONFLICT / BEHIND") < step3.index("human-edited")
+        assert step3.index("human-edited") < step3.index("RED:")
 
 
 def test_workflow_limits_skip_without_logs_to_systemic_non_code_failures(
@@ -1216,15 +1219,18 @@ def test_workflow_limits_skip_without_logs_to_systemic_non_code_failures(
     workflow = _section_content(instructions, "workflow").lower()
     assert "transient" in workflow
     assert "systemic" in workflow
+    assert "either a systemic" in workflow
+    assert "or a real code failure" in workflow
 
 
 def test_default_fix_strategy_merges_base_conditionally() -> None:
-    """Default fix mode should only merge origin/<base_ref> when behind, conflicting, or push is rejected."""
+    """Default fix mode should only merge origin/<base_ref> when behind or conflicting, and reconcile origin/<head_ref> on non-ff."""
     workflow = _section_content(_get_instructions(standalone_fix=False), "workflow")
     push_idx = workflow.index("git push origin pr-<pr-number>:<head_ref>")
-    window = workflow[push_idx : push_idx + 260].lower()
+    window = workflow[push_idx : push_idx + 320].lower()
     assert "git merge origin/<base_ref>" in window
-    assert "only if" in window or "only when" in window
+    assert "only when" in window
+    assert "origin/<head_ref>" in window
 
 
 @pytest.mark.parametrize("ecosystem_marker", ["package.json", "Cargo.toml", "go.mod"])
