@@ -509,6 +509,34 @@ async def test_wait_for_ci_skips_inner_mergeability_retries(
 
 
 @pytest.mark.asyncio
+async def test_wait_for_ci_resolves_unknown_mergeability_once_ci_settles(
+    mock_client: MagicMock,
+    tools: AgentTools,
+) -> None:
+    """Verify wait_for_ci settles mergeable=None once CI completes so callers need not call get_pr_status."""
+    mock_client.get_pr_details = AsyncMock(
+        side_effect=[
+            {"number": 22, "title": "bump", "head": {"sha": "sha123"}, "mergeable": None, "mergeable_state": "unknown"},
+            {"number": 22, "title": "bump", "head": {"sha": "sha123"}, "mergeable": True, "mergeable_state": "clean"},
+        ],
+    )
+    mock_client.get_commit_check_runs = AsyncMock(
+        return_value={
+            "total_count": 1,
+            "check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}],
+        },
+    )
+    mock_client.get_commit_status = AsyncMock(return_value={"state": "pending", "statuses": []})
+
+    with patch("dependency_director.tools.asyncio.sleep", new_callable=AsyncMock):
+        result = json.loads(await tools.wait_for_ci("owner", "repo", 22))
+
+    assert result["ci_status"] == "GREEN"
+    assert result["merge_status"] == "CLEAN"
+    assert mock_client.get_pr_details.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_tool_get_pr_workflow_run_logs(mock_client: MagicMock, get_pr_workflow_run_logs: ToolFn) -> None:
     """Verify get_pr_workflow_run_logs tool retrieves logs correctly."""
     mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
