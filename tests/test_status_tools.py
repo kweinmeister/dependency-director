@@ -155,7 +155,7 @@ async def test_github_client_get_workflow_runs_for_commit(github_token: str) -> 
         mock_get.assert_called_once_with(
             "https://api.github.com/repos/owner/repo/actions/runs",
             headers=c.headers,
-            params={"head_sha": "sha123"},
+            params={"head_sha": "sha123", "per_page": 100, "page": 1},
         )
         await c.close()
 
@@ -176,8 +176,41 @@ async def test_github_client_get_workflow_run_jobs(github_token: str) -> None:
         mock_get.assert_called_once_with(
             "https://api.github.com/repos/owner/repo/actions/runs/98765/jobs",
             headers=c.headers,
+            params={"per_page": 100, "page": 1},
         )
         await c.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method_name", "arg", "items_key"),
+    [
+        ("get_workflow_runs_for_commit", "sha123", "workflow_runs"),
+        ("get_workflow_run_jobs", 98765, "jobs"),
+    ],
+    ids=["workflow-runs", "workflow-jobs"],
+)
+async def test_github_client_actions_endpoints_paginate(
+    method_name: str,
+    arg: str | int,
+    items_key: str,
+) -> None:
+    """Verify workflow runs and jobs endpoints collect all pages at per_page=100."""
+    pages = [
+        {"total_count": 101, items_key: [{"id": i} for i in range(100)]},
+        {"total_count": 101, items_key: [{"id": 100}]},
+    ]
+    client, transport = make_client_with_responses([httpx_mod.Response(200, json=p) for p in pages])
+    try:
+        result = await getattr(client, method_name)("owner", "repo", arg)
+    finally:
+        await client.close()
+
+    assert result["total_count"] == 101
+    assert [item["id"] for item in result[items_key]] == list(range(101))
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    assert [req.url.params["per_page"] for req in requests] == ["100", "100"]
+    assert [req.url.params["page"] for req in requests] == ["1", "2"]
 
 
 @pytest.mark.asyncio
@@ -706,6 +739,55 @@ async def test_workflow_run_logs_fetches_all_failing_conclusions(
     assert "--- FAILED JOB: CI / runner-job (ID: 111) ---" in result
     assert f"job ended with {conclusion}" in result
     assert "ok" not in result
+
+
+@pytest.mark.asyncio
+async def test_workflow_run_logs_includes_failing_step_and_anchors_on_error_past_post_cleanup(
+    mock_client: MagicMock,
+) -> None:
+    """Verify failing step names appear in the header and ##[error] is kept even when followed by long cleanup."""
+    tools = create_agent_tools(
+        client=mock_client,
+        bots=DEFAULT_BOTS,
+        dry_run=False,
+        review_wait=0,
+        log_limits=LogLimits(max_failed_jobs=3, tail_lines=10),
+    )
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={"workflow_runs": [_run(1, "CI", conclusion="failure")]},
+    )
+    mock_client.get_workflow_run_jobs = AsyncMock(
+        return_value={
+            "jobs": [
+                {
+                    "id": 111,
+                    "name": "pytest",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "steps": [
+                        {"number": 1, "name": "Checkout", "conclusion": "success"},
+                        {"number": 2, "name": "Run tests", "conclusion": "failure"},
+                        {"number": 3, "name": "Post Checkout", "conclusion": "success"},
+                    ],
+                },
+            ],
+        },
+    )
+    log_lines = [
+        "setup line 1",
+        "FAILED tests/test_app.py::test_parse - AttributeError: renamed API",
+        "##[error]Process completed with exit code 1.",
+        *[f"Post Checkout cleanup line {i}" for i in range(40)],
+    ]
+    mock_client.get_job_logs = AsyncMock(return_value="\n".join(log_lines))
+
+    result = await tools.get_pr_workflow_run_logs("owner", "repo", 22)
+
+    assert "failed step: Run tests" in result
+    assert "FAILED tests/test_app.py::test_parse - AttributeError: renamed API" in result
+    assert "##[error]Process completed with exit code 1." in result
+    assert "Post Checkout cleanup line 39" not in result
 
 
 @pytest.mark.asyncio

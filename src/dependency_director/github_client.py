@@ -442,6 +442,35 @@ class GitHubClient:
         response = await self._get(f"pulls/{pr_number}", owner, repo)
         return cast("dict[str, Any]", response.json())
 
+    async def _get_paginated_envelope(
+        self,
+        path: str,
+        owner: str,
+        repo: str,
+        items_key: str,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Collect all pages from a GitHub envelope endpoint (``{total_count, <items_key>}``)."""
+        per_page = 100
+        page = 1
+        all_items: list[Any] = []
+        total_count = 0
+
+        while True:
+            req_params = {**(params or {}), "per_page": per_page, "page": page}
+            response = await self._get(path, owner, repo, params=req_params)
+            data = cast("dict[str, Any]", response.json())
+            page_items = data.get(items_key) or []
+            all_items.extend(page_items)
+            raw_total = data.get("total_count")
+            total_count = len(all_items) if raw_total is None else raw_total
+            if not page_items or len(page_items) < per_page or len(all_items) >= total_count:
+                break
+            page += 1
+
+        return {"total_count": total_count, items_key: all_items}
+
     async def get_commit_check_runs(
         self,
         owner: str,
@@ -449,28 +478,12 @@ class GitHubClient:
         ref: str,
     ) -> dict[str, Any]:
         """Fetch all check runs for a commit reference across pages."""
-        per_page = 100
-        page = 1
-        all_runs: list[Any] = []
-        total_count = 0
-
-        while True:
-            response = await self._get(
-                f"commits/{ref}/check-runs",
-                owner,
-                repo,
-                params={"per_page": per_page, "page": page},
-            )
-            data = cast("dict[str, Any]", response.json())
-            page_runs = data.get("check_runs") or []
-            all_runs.extend(page_runs)
-            raw_total = data.get("total_count")
-            total_count = len(all_runs) if raw_total is None else raw_total
-            if not page_runs or len(page_runs) < per_page or len(all_runs) >= total_count:
-                break
-            page += 1
-
-        return {"total_count": total_count, "check_runs": all_runs}
+        return await self._get_paginated_envelope(
+            f"commits/{ref}/check-runs",
+            owner,
+            repo,
+            "check_runs",
+        )
 
     async def get_commit_status(
         self,
@@ -488,14 +501,14 @@ class GitHubClient:
         repo: str,
         ref: str,
     ) -> dict[str, Any]:
-        """Fetch workflow runs associated with a commit reference."""
-        response = await self._get(
+        """Fetch all workflow runs associated with a commit reference across pages."""
+        return await self._get_paginated_envelope(
             "actions/runs",
             owner,
             repo,
+            "workflow_runs",
             params={"head_sha": ref},
         )
-        return cast("dict[str, Any]", response.json())
 
     async def get_workflow_run_jobs(
         self,
@@ -503,9 +516,13 @@ class GitHubClient:
         repo: str,
         run_id: int,
     ) -> dict[str, Any]:
-        """Fetch jobs for a workflow run."""
-        response = await self._get(f"actions/runs/{run_id}/jobs", owner, repo)
-        return cast("dict[str, Any]", response.json())
+        """Fetch all jobs for a workflow run across pages."""
+        return await self._get_paginated_envelope(
+            f"actions/runs/{run_id}/jobs",
+            owner,
+            repo,
+            "jobs",
+        )
 
     async def get_job_logs(self, owner: str, repo: str, job_id: int) -> str:
         """Fetch raw log text for a workflow run job."""

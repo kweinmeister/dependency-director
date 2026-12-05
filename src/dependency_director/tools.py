@@ -590,9 +590,20 @@ def _select_candidate_runs(runs: list[WorkflowRun]) -> list[WorkflowRun]:
     return selected
 
 
-def _tail_lines(text: str, n: int) -> str:
-    """Return the last ``n`` lines of ``text``."""
-    return "\n".join(text.splitlines()[-n:])
+def _extract_failure_log(text: str, max_lines: int) -> str:
+    """Return up to ``max_lines`` anchored on the last ``##[error]`` when post-job cleanup pushes it above the tail."""
+    lines = text.splitlines()
+    if len(lines) <= max_lines:
+        return "\n".join(lines)
+
+    error_idx = next((i for i in range(len(lines) - 1, -1, -1) if "##[error]" in lines[i]), None)
+    if error_idx is not None and error_idx < len(lines) - max_lines:
+        trailing = max(max_lines // 5, 1)
+        end = min(len(lines), error_idx + 1 + trailing)
+        start = max(0, end - max_lines)
+        return "\n".join(lines[start:end])
+
+    return "\n".join(lines[-max_lines:])
 
 
 async def _fetch_failed_logs(
@@ -671,13 +682,15 @@ async def _format_failed_job(
     The workflow name is part of the label because job names collide across
     workflows ("build" in CI and in Release are different failures).
     """
-    header = f"--- FAILED JOB: {workflow} / {job.name} (ID: {job.id}) ---"
+    failed_steps = [s.name for s in job.steps if s.conclusion in FAILING_CONCLUSIONS and s.name]
+    step_suffix = f", failed step: {', '.join(failed_steps)}" if failed_steps else ""
+    header = f"--- FAILED JOB: {workflow} / {job.name} (ID: {job.id}{step_suffix}) ---"
     try:
         log_text = await client.get_job_logs(owner, repo, job.id)
     except (httpx.HTTPError, GitHubClientError) as e:
         return f"{header}\nFailed to retrieve log: {e}\n"
-    tail = _tail_lines(log_text, tail_lines)
-    return f"{header}\n{tail}\n"
+    snippet = _extract_failure_log(log_text, tail_lines)
+    return f"{header}\n{snippet}\n"
 
 
 def _make_list_bot_prs(client: GitHubClient, bots: list[BotConfig]) -> ToolFn:
