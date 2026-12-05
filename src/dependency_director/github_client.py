@@ -448,9 +448,28 @@ class GitHubClient:
         repo: str,
         ref: str,
     ) -> dict[str, Any]:
-        """Fetch check runs for a commit reference."""
-        response = await self._get(f"commits/{ref}/check-runs", owner, repo)
-        return cast("dict[str, Any]", response.json())
+        """Fetch all check runs for a commit reference across pages."""
+        per_page = 100
+        page = 1
+        all_runs: list[Any] = []
+        total_count = 0
+
+        while True:
+            response = await self._get(
+                f"commits/{ref}/check-runs",
+                owner,
+                repo,
+                params={"per_page": per_page, "page": page},
+            )
+            data = cast("dict[str, Any]", response.json())
+            page_runs = data.get("check_runs") or []
+            all_runs.extend(page_runs)
+            total_count = data.get("total_count", len(all_runs))
+            if not page_runs or len(page_runs) < per_page or len(all_runs) >= total_count:
+                break
+            page += 1
+
+        return {"total_count": total_count, "check_runs": all_runs}
 
     async def get_commit_status(
         self,

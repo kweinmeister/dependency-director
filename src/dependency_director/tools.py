@@ -23,6 +23,7 @@ from dependency_director.github_client import (
 )
 from dependency_director.sandbox import truncate_middle
 from dependency_director.schemas import (
+    FAILING_CONCLUSIONS,
     BotPrList,
     BotPrSummary,
     BranchCiStatus,
@@ -446,13 +447,37 @@ def _make_get_branch_ci_status(
     return get_branch_ci_status
 
 
+MERGEABLE_RETRY_ATTEMPTS = 2
+MERGEABLE_RETRY_DELAY_SECONDS = 1.5
+
+
 def _classify_pr_status(pr: PullRequest) -> str:
-    """Classify pull request mergeability into CLEAN, CONFLICT, or UNKNOWN."""
+    """Classify pull request mergeability into CLEAN, CONFLICT, BEHIND, BLOCKED, or UNKNOWN."""
     if pr.mergeable is False or pr.mergeable_state in ("dirty", "conflict"):
         return "CONFLICT"
+    if pr.mergeable is True and pr.mergeable_state == "behind":
+        return "BEHIND"
+    if pr.mergeable is True and pr.mergeable_state == "blocked":
+        return "BLOCKED"
     if pr.mergeable is True and pr.mergeable_state in ("clean", "has_hooks", "unstable"):
         return "CLEAN"
     return "UNKNOWN"
+
+
+async def _fetch_pr_with_mergeability(
+    client: GitHubClient,
+    owner: str,
+    repo: str,
+    pr_number: int,
+) -> PullRequest:
+    """Fetch PR details, retrying briefly if GitHub has not yet computed mergeability."""
+    pr = PullRequest.model_validate(await client.get_pr_details(owner, repo, pr_number))
+    for _ in range(MERGEABLE_RETRY_ATTEMPTS):
+        if pr.mergeable is not None or pr.mergeable_state in ("dirty", "conflict"):
+            break
+        await asyncio.sleep(MERGEABLE_RETRY_DELAY_SECONDS)
+        pr = PullRequest.model_validate(await client.get_pr_details(owner, repo, pr_number))
+    return pr
 
 
 async def _check_ci(
@@ -464,11 +489,11 @@ async def _check_ci(
     """Single CI check — returns (ci_status, merge_status, json_summary).
 
     ci_status reflects CI pass/fail: GREEN, RED, PENDING, or NONE.
-    merge_status reflects mergeability: CLEAN, CONFLICT, or UNKNOWN.
+    merge_status reflects mergeability: CLEAN, CONFLICT, BEHIND, BLOCKED, or UNKNOWN.
     These are independent — a PR can be GREEN + CONFLICT (CI passes but
     has merge conflicts from a prior merge).
     """
-    pr = PullRequest.model_validate(await client.get_pr_details(owner, repo, pr_number))
+    pr = await _fetch_pr_with_mergeability(client, owner, repo, pr_number)
 
     checks_summary: list[CheckSummary] = []
     ci_status = "NONE"
@@ -568,7 +593,7 @@ async def _fetch_failed_logs(
             await client.get_workflow_run_jobs(owner, repo, run.id),
         )
         for job in jobs_data.jobs:
-            if job.conclusion != "failure":
+            if job.conclusion not in FAILING_CONCLUSIONS:
                 continue
             total_failed += 1
             if len(failed_jobs_logs) >= log_limits.max_failed_jobs:
