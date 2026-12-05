@@ -700,6 +700,25 @@ def test_guardrails_defer_skill_reading(
     guardrails = _section_content(instructions, "guardrails")
     assert "skill" in guardrails.lower()
     assert "RED" in guardrails
+    assert "reproduced" in guardrails.lower()
+
+
+def test_output_format_forbids_ephemeral_file_links(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Output format must forbid file:// links pointing to the deleted temp workspace."""
+    output_format = _section_content(instructions, "output_format")
+    assert "file://" in output_format
+    assert "repo-relative" in output_format.lower()
+
+
+def test_workflow_checks_ci_config_before_sync(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Workflow should tell the agent to check CI logs/workflows for required extras before syncing."""
+    workflow = _section_content(instructions, "workflow")
+    assert ".github/workflows" in workflow
+    assert "extras" in workflow.lower()
 
 
 def test_no_sandbox_guardrails_no_skill_reading(

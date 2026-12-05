@@ -303,7 +303,7 @@ file. A template is provided in [`.env.template`](.env.template).
 | `DEPDIRECTOR_BOTS`              | JSON array of bot configs (`[{"author":"...","rebase_command":"..."}]`).                    | Default bots (automated dependency update tools like Renovate/Dependabot) |
 | `DEPDIRECTOR_CACHE_DIR`         | Package cache shared by every repository and run (see [Package cache](#package-cache)).     | `<tmp>/dependency-director-cache`                                         |
 | `DEPDIRECTOR_COMMAND_TIMEOUT`   | Seconds allowed per sandboxed command before it is killed (minimum 10).                     | `300`                                                                     |
-| `DEPDIRECTOR_COMPACTION_TOKENS` | Token count threshold for automatic SDK context compaction (0 = disabled).                  | `100000`                                                                  |
+| `DEPDIRECTOR_COMPACTION_TOKENS` | Token count threshold for automatic SDK context compaction (0 = disabled).                  | `200000`                                                                  |
 | `DEPDIRECTOR_CONCURRENCY`       | Maximum concurrent repository operations (1 = sequential).                                  | `1`                                                                       |
 | `DEPDIRECTOR_MAX_FAILED_JOBS`   | Failed CI jobs whose logs are fetched per red PR; the rest are counted and reported.        | `3`                                                                       |
 | `DEPDIRECTOR_MAX_FIX_ATTEMPTS`  | Maximum iterative fix-and-test attempts per failing PR.                                     | `3`                                                                       |

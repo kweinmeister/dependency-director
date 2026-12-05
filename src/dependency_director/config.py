@@ -117,7 +117,7 @@ DEFAULT_CACHE_DIR: str = str(Path(tempfile.gettempdir()) / "dependency-director-
 # window. Setting any of these to 0 disables that specific cap.
 DEFAULT_MAX_MODEL_CALLS = 100
 DEFAULT_MAX_TOOL_CALLS = 150
-DEFAULT_COMPACTION_TOKENS = 100_000
+DEFAULT_COMPACTION_TOKENS = 200_000
 MAX_SDK_CALL_LIMIT = 2_147_483_647
 
 DEFAULT_SRT_SETTINGS_PATH: str = str(

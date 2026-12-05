@@ -15,9 +15,11 @@ from google.antigravity import types
 from rich.console import Console
 
 from dependency_director.main import (
+    SKILLS_PATH,
     _format_tool_args,
     _preserve_status_line_breaks,
     _render_agent_response,
+    _strip_ephemeral_file_links,
 )
 
 STATUS_LINES = (
@@ -42,11 +44,11 @@ def _response(*chunks: Any) -> MagicMock:
     return response
 
 
-async def _render(*chunks: Any, console_width: int = 80) -> str:
+async def _render(*chunks: Any, console_width: int = 80, workspace_tmp: str | None = None) -> str:
     """Render ``chunks`` the way a real turn would, and return what the terminal got."""
     console = Console(width=console_width, no_color=True, highlight=False)
     with patch("dependency_director.main.console", console), console.capture() as capture:
-        await _render_agent_response(_response(*chunks))
+        await _render_agent_response(_response(*chunks), workspace_tmp=workspace_tmp)
     return capture.get()
 
 
@@ -194,3 +196,55 @@ async def test_render_tool_call_formats_pr_number_as_int() -> None:
     output = await _render(call, console_width=120)
     assert "pr_number=154" in output
     assert "154.0" not in output
+
+
+@pytest.mark.asyncio
+async def test_render_tool_call_shortens_workspace_and_skill_paths() -> None:
+    """Strip long temp workspace and skills prefixes so filenames stay visible."""
+    workspace = "/var/folders/4x/9jqqft7d09z48y65tc6snnwc00l9wv/T/dependency-director-3e18d59a"
+    calls = [
+        types.ToolCall(
+            name="edit_file",
+            args={"file_path": f"{workspace}/voting-agent/frontend/main.py"},
+        ),
+        types.ToolCall(
+            name="run_command_sandboxed",
+            args={"command_line": "uv run ty check", "working_dir": f"{workspace}/voting-agent"},
+        ),
+        types.ToolCall(
+            name="view_file",
+            args={"file_path": f"{SKILLS_PATH}/code-review-and-quality/SKILL.md"},
+        ),
+        types.ToolCall(
+            name="run_command_sandboxed",
+            args={"command_line": "git clone ...", "working_dir": workspace},
+        ),
+    ]
+    output = await _render(*calls, console_width=140, workspace_tmp=workspace)
+    assert "voting-agent/frontend/main.py" in output
+    assert "working_dir='voting-agent'" in output
+    assert "skills/code-review-and-quality/SKILL.md" in output
+    assert "working_dir='.'" in output
+    assert "/var/folders/" not in output
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_file_links_are_stripped_from_summary() -> None:
+    """Replace dead workspace file:// links with inline code while keeping https links."""
+    summary = (
+        "Guarded [ModelArmorClient](file:///var/folders/4x/tmp/voting-agent/frontend/main.py#L32-L38) "
+        "in [`frontend/main.py`](file:///var/folders/4x/tmp/voting-agent/frontend/main.py) "
+        "and opened [PR #121](https://github.com/owner/repo/pull/121)."
+    )
+    output = await _render(summary, console_width=140)
+    assert "ModelArmorClient" in output
+    assert "frontend/main.py" in output
+    assert "file://" not in output
+    assert "/var/folders/" not in output
+    assert "PR #121" in output
+
+
+def test_strip_ephemeral_file_links_leaves_code_fences_alone() -> None:
+    """Leave markdown inside fenced code blocks untouched."""
+    fenced = "```\n[example](file:///tmp/example.py)\n```\n"
+    assert _strip_ephemeral_file_links(fenced) == fenced
