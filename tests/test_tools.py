@@ -149,6 +149,59 @@ async def test_rebase_bot_pr_blocked(mock_client: MagicMock, tools: WriteTools) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("commit_date", "comments", "expect_comment_posted"),
+    [
+        (
+            "2026-10-01T10:00:00Z",
+            [{"body": "@dependabot rebase", "created_at": "2026-10-01T10:05:00Z"}],
+            False,
+        ),
+        (
+            "2026-10-01T12:00:00Z",
+            [{"body": "@dependabot rebase", "created_at": "2026-10-01T10:05:00Z"}],
+            True,
+        ),
+        (
+            "2026-10-01T10:00:00Z",
+            [{"body": "LGTM!", "created_at": "2026-10-01T10:05:00Z"}],
+            True,
+        ),
+    ],
+    ids=["skip-duplicate-after-latest-commit", "allow-after-newer-commit", "ignore-unrelated-comment"],
+)
+async def test_rebase_bot_pr_deduplicates_pending_rebase_comments(
+    mock_client: MagicMock,
+    tools: WriteTools,
+    commit_date: str,
+    comments: list[dict[str, str]],
+    expect_comment_posted: bool,
+) -> None:
+    """Verify rebase_bot_pr skips duplicate rebase comments when no newer commit has landed."""
+    mock_client.get_pr_author = AsyncMock(return_value="dependabot[bot]")
+    mock_client.list_pr_commits = AsyncMock(
+        return_value=[
+            {
+                "sha": "abc123",
+                "author": {"login": "dependabot[bot]"},
+                "commit": {"message": "bump", "author": {"name": "dependabot", "date": commit_date}},
+            },
+        ],
+    )
+    mock_client.list_issue_comments = AsyncMock(return_value=comments)
+    mock_client.comment_on_pr = AsyncMock()
+
+    result = await tools.rebase_bot_pr("owner", "repo", 42)
+
+    if expect_comment_posted:
+        assert "Successfully requested rebase" in result
+        mock_client.comment_on_pr.assert_awaited_once_with("owner", "repo", 42, "@dependabot rebase")
+    else:
+        assert "already requested" in result.lower()
+        mock_client.comment_on_pr.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_rebase_api_error_on_comment(mock_client: MagicMock, tools: WriteTools) -> None:
     """Verify PR rebase handles API error during commenting."""
     rebase = tools.rebase_bot_pr

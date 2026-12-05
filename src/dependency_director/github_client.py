@@ -422,6 +422,15 @@ class GitHubClient:
         """Fetch the commits on a pull request's head branch."""
         return [c async for c in self._list_paginated(f"pulls/{pr_number}/commits", owner, repo)]
 
+    async def list_issue_comments(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+    ) -> list[dict[str, Any]]:
+        """Fetch issue/PR comments on a pull request."""
+        return [c async for c in self._list_paginated(f"issues/{pr_number}/comments", owner, repo)]
+
     async def get_pr_reviews(
         self,
         owner: str,

@@ -32,7 +32,7 @@ _OLDEST = datetime.min.replace(tzinfo=UTC)
 FAILING_CONCLUSIONS = frozenset({"action_required", "cancelled", "failure", "timed_out"})
 
 
-def _to_aware_utc(value: object) -> datetime:
+def to_aware_utc(value: object) -> datetime:
     """Coerce a GitHub timestamp to an aware UTC datetime.
 
     GitHub spells its timestamps with a trailing 'Z', but re-runs and older
@@ -55,7 +55,7 @@ def _empty_if_none(value: object) -> object:
     return "" if value is None else value
 
 
-UtcTimestamp = Annotated[datetime, BeforeValidator(_to_aware_utc)]
+UtcTimestamp = Annotated[datetime, BeforeValidator(to_aware_utc)]
 NonNullStr = Annotated[str, BeforeValidator(_empty_if_none)]
 
 
@@ -118,6 +118,13 @@ class PullRequestBody(_Inbound):
     """The description/changelog body of a single pull request, read on demand."""
 
     body: NonNullStr = ""
+
+
+class IssueComment(_Inbound):
+    """One comment entry from ``/issues/{number}/comments``."""
+
+    body: NonNullStr = ""
+    created_at: UtcTimestamp = _OLDEST
 
 
 class PullRequestReview(_Inbound):
