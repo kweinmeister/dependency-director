@@ -33,6 +33,12 @@ def get_system_instructions(
     bot_prefixes_quoted = ", ".join(f"'{p}'" for p in bot_branch_prefixes)
 
     if standalone_fix:
+        standalone_reentry_check = (
+            "Before pulling logs or cloning, call 'find_open_pr_for_branch(owner, repo, "
+            "'dependency-director/fix-<pr-number>')'. If an open fix PR already exists, "
+            "log '⚠ #<n> not fixed: standalone fix PR #<k> is already open' and move to the next PR — "
+            "do NOT pull logs, clone, rebuild, or re-push it. "
+        )
         fix_strategy = (
             "commit to local branch, push using 'git push origin "
             "pr-<pr-number>:dependency-director/fix-<pr-number>', then call "
@@ -41,6 +47,7 @@ def get_system_instructions(
             "'base_ref', and a body referencing the original PR."
         )
     else:
+        standalone_reentry_check = ""
         fix_strategy = (
             "commit to local branch, merge the PR's base_ref ('git merge origin/<base_ref>'), "
             "resolve conflicts, re-test, and push directly to remote branch "
@@ -75,6 +82,16 @@ def get_system_instructions(
         "failure: continue and fix it as normal. "
     )
 
+    status_classification = (
+        "   - GREEN: ci_status='GREEN' (or ci_status='NONE' when no CI checks exist) and merge_status='CLEAN'.\n"
+        "   - CONFLICT: merge_status='CONFLICT' (regardless of ci_status).\n"
+        "   - RED: ci_status='RED' (takes precedence over BLOCKED/UNKNOWN on branch-protected repos).\n"
+        "   - PENDING: Call 'wait_for_ci(owner, repo, pr_number)' to wait for CI to settle, "
+        "then classify the result (skip if still pending).\n"
+        "   - BEHIND: merge_status='BEHIND' (or mergeable_state='behind' under strict protection; rebase via rebase_bot_pr).\n"
+        "   - BLOCKED: merge_status='BLOCKED' or 'UNKNOWN' when CI is not failing or pending.\n"
+    )
+
     if no_sandbox:
         guardrails_content = (
             f"- Only process PRs authored by {bot_authors_quoted}.\n"
@@ -88,14 +105,12 @@ def get_system_instructions(
             "1. Call 'list_bot_prs(owner, repo)' to list open dependency-bot PRs. "
             "If none are found, halt immediately and exit.\n"
             "2. Check status via 'get_pr_status(owner, repo, pr_number)'.\n"
-            "   - GREEN: ci_status='GREEN', merge_status='CLEAN'.\n"
-            "   - CONFLICT: merge_status='CONFLICT' (regardless of ci_status).\n"
-            "   - RED: ci_status='RED'.\n"
-            "   - PENDING: Poll status every 30s (max 10x). Skip if still pending.\n"
+            f"{status_classification}"
             "3. Process PRs oldest-to-newest:\n"
             "   - GREEN: Call merge_bot_pr(owner, repo, pr_number). Stop on failure (Do NOT clone).\n"
-            "   - CONFLICT: Call rebase_bot_pr if edited only by bot, then skip to the next PR "
+            "   - CONFLICT / BEHIND: Call rebase_bot_pr if edited only by bot, then skip to the next PR "
             "(Dependabot processes rebases asynchronously). Else skip.\n"
+            "   - BLOCKED: Skip and log '⚠ #<pr> skipped: merge blocked by branch protection'.\n"
             "   - RED: Skip, log '✗ #<pr> cannot be fixed in non-sandboxed mode'.\n"
             "4. Rebase re-check: after all PRs are processed, for each PR that was rebased "
             "in step 3, call 'get_pr_status' once. If ci_status='GREEN' and merge_status='CLEAN', "
@@ -121,16 +136,15 @@ def get_system_instructions(
             "1. Call 'list_bot_prs(owner, repo)'. If none, halt and exit.\n"
             "2. Check status via 'get_pr_status(owner, repo, pr_number)'. "
             "Do NOT retrieve logs here (only for RED PRs).\n"
-            "   - GREEN: ci_status='GREEN', merge_status='CLEAN'.\n"
-            "   - CONFLICT: merge_status='CONFLICT' (regardless of ci_status).\n"
-            "   - RED: ci_status='RED'.\n"
-            "   - PENDING: Poll status every 30s (max 10x). Skip if still pending.\n"
+            f"{status_classification}"
             "3. Process PRs oldest-to-newest (do NOT reorder):\n"
             "   - GREEN: Call merge_bot_pr (no cloning needed). Stop on failure.\n"
-            "   - CONFLICT: If edited only by bot, call rebase_bot_pr then skip to the next PR "
+            "   - CONFLICT / BEHIND: If edited only by bot, call rebase_bot_pr then skip to the next PR "
             "(Dependabot processes rebases asynchronously). Else clone to <workspace_dir>/<repo_name>, "
             "merge the PR's base_ref ('git merge origin/<base_ref>'), resolve conflicts, test, push.\n"
+            "   - BLOCKED: Skip and log '⚠ #<pr> skipped: merge blocked by branch protection'.\n"
             f"   - RED: {base_health_check}"
+            f"{standalone_reentry_check}"
             "Only once the base is cleared does the PR's own failure need investigating: "
             "get logs via 'get_pr_workflow_run_logs', then 'get_pr_diff', 'get_pr_files', "
             "and (when diagnosing breaking changes) 'get_pr_body' "
@@ -161,13 +175,26 @@ def get_system_instructions(
             "Run 'uv sync' as a separate step (avoids hidden timeouts inside 'uv run'). "
             "If sync times out or fails with network error/401, "
             "skip and log: '✗ #<n> skipped: dependency registry unavailable in sandbox'. "
+            "If sync fails from an unsatisfiable dependency conflict where an existing package "
+            "restricts the bumped dependency: check once whether co-upgrading the constraining "
+            "package resolves it via a single dry run with that package unpinned "
+            '(e.g. \'uv pip install --dry-run "<constraining-pkg>" "<bumped-pkg>==<version>"\'). '
+            "If that single check fails (meaning even its latest release still constrains the bump) "
+            "or the constraining package is already at its latest release: halt immediately — "
+            "do NOT test downgrades, older versions, or alternative packages. Log "
+            "'⚠ #<n> not fixed: upstream <constraining-pkg> constrains <bumped-pkg> < <version>' "
+            "and move to the next PR. If the check succeeds, update requirements to co-upgrade "
+            "the constraining package, re-sync, and proceed to testing. "
             "Then run the failing tests. If they pass locally with no edits, the CI failure "
             "does not reproduce: make no changes, log '⚠ #<n> not fixed: CI failure did not "
             "reproduce locally', and move to the next PR — do NOT report failed fix attempts "
             "you did not make. Claim 'did not reproduce locally' only for a PR you actually ran "
             "the tests on; where you skipped the clone, give the reason that applies instead. "
             f"Otherwise fix, verify, and: {fix_strategy}\n"
-            f"4. Max {max_attempts} fix attempts per RED PR before skipping.\n"
+            f"4. Max {max_attempts} fix attempts per RED PR before skipping. "
+            "After any abandoned or skipped fix where the local clone was modified, run "
+            "'git reset --hard' and 'git clean -fd' (two separate calls) before checking out "
+            "the next PR so uncommitted edits do not leak.\n"
             "5. Before commit: re-run linter AND tests to verify all edits. "
             "Self-review: no suppressed errors (type: ignore, noqa), "
             "no debug artifacts, no unrelated changes, concise commit message.\n"
@@ -224,16 +251,24 @@ def get_system_instructions(
         )
 
     if auto_merge:
+        if standalone_fix:
+            auto_merge_content = (
+                "Standalone fix PRs created via 'create_pr' are not bot-authored, so 'merge_bot_pr' "
+                "cannot merge them: MUST NOT call 'merge_bot_pr' on standalone fix PRs — leave them "
+                "open for manual review. Bot-authored GREEN PRs can still be merged via 'merge_bot_pr'."
+            )
+        else:
+            auto_merge_content = (
+                "Merge fix PRs using 'merge_bot_pr' once CI turns green.\n"
+                "After fixing and merging a RED PR, rebase all remaining RED PRs "
+                "using 'rebase_bot_pr' before continuing with individual fixes. "
+                "This propagates the fix via the base branch (<base_ref>) — re-check each with 'get_pr_status' "
+                "and merge any that turned GREEN. Only clone and fix those still RED."
+            )
         sections.append(
             types.SystemInstructionSection(
                 title="auto_merge_mode",
-                content=(
-                    "Merge fix PRs using 'merge_bot_pr' once CI turns green.\n"
-                    "After fixing and merging a RED PR, rebase all remaining RED PRs "
-                    "using 'rebase_bot_pr' before continuing with individual fixes. "
-                    "This propagates the fix via the base branch (<base_ref>) — re-check each with 'get_pr_status' "
-                    "and merge any that turned GREEN. Only clone and fix those still RED."
-                ),
+                content=auto_merge_content,
             ),
         )
     else:
