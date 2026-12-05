@@ -33,12 +33,8 @@ from dependency_director.github_client import (
 )
 from dependency_director.instructions import get_system_instructions
 from dependency_director.render import (
-    MAX_ARGS_DISPLAY_LEN,
-    POLICY_WORKSPACE_ONLY,
-    STATUS_GLYPHS,
     _build_display_path_prefixes,
     _format_tool_args,
-    _normalize_tool_arg,
     _preserve_status_line_breaks,
     _split_policy_denial,
     _strip_ephemeral_file_links,
@@ -54,16 +50,6 @@ from dependency_director.tools import create_agent_tools
 # The hosts a target may name. Everything we do runs against api.github.com,
 # so a target pointing anywhere else is a mistake, not a destination.
 GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
-
-__all__ = [
-    "MAX_ARGS_DISPLAY_LEN",
-    "POLICY_WORKSPACE_ONLY",
-    "STATUS_GLYPHS",
-    "_format_tool_args",
-    "_normalize_tool_arg",
-    "_preserve_status_line_breaks",
-    "_strip_ephemeral_file_links",
-]
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SKILLS_PATH = PROJECT_ROOT / ".agents" / "skills"

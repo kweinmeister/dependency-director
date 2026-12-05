@@ -119,7 +119,8 @@ def _shorten_path_str(val: str, path_prefixes: Sequence[tuple[str, str]]) -> str
             return replacement.rstrip("/") or "."
         prefix_with_sep = prefix if prefix.endswith("/") else f"{prefix}/"
         if val.startswith(prefix_with_sep):
-            return replacement + val[len(prefix_with_sep) :]
+            remainder = val[len(prefix_with_sep) :]
+            return replacement + remainder if remainder else (replacement.rstrip("/") or ".")
     return val
 
 

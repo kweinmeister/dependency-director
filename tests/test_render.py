@@ -16,9 +16,11 @@ from rich.console import Console
 
 from dependency_director.main import (
     SKILLS_PATH,
+    _render_agent_response,
+)
+from dependency_director.render import (
     _format_tool_args,
     _preserve_status_line_breaks,
-    _render_agent_response,
     _strip_ephemeral_file_links,
 )
 
@@ -219,12 +221,16 @@ async def test_render_tool_call_shortens_workspace_and_skill_paths() -> None:
             name="run_command_sandboxed",
             args={"command_line": "git clone ...", "working_dir": workspace},
         ),
+        types.ToolCall(
+            name="run_command_sandboxed",
+            args={"command_line": "ls", "working_dir": f"{workspace}/"},
+        ),
     ]
     output = await _render(*calls, console_width=140, workspace_tmp=workspace)
     assert "voting-agent/frontend/main.py" in output
     assert "working_dir='voting-agent'" in output
     assert "skills/code-review-and-quality/SKILL.md" in output
-    assert "working_dir='.'" in output
+    assert output.count("working_dir='.'") == 2
     assert "/var/folders/" not in output
 
 
@@ -242,6 +248,7 @@ async def test_ephemeral_file_links_are_stripped_from_summary() -> None:
     assert "file://" not in output
     assert "/var/folders/" not in output
     assert "PR #121" in output
+    assert "[PR #121](https://github.com/owner/repo/pull/121)" in _strip_ephemeral_file_links(summary)
 
 
 def test_strip_ephemeral_file_links_leaves_code_fences_alone() -> None:
