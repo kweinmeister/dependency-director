@@ -1242,3 +1242,20 @@ def test_workflow_provides_ecosystem_aware_sync_guidance(
     workflow = _section_content(instructions, "workflow")
     assert "pyproject.toml" in workflow
     assert ecosystem_marker in workflow
+
+
+def test_post_action_checks_forbids_redundant_get_pr_status_after_wait_for_ci(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """wait_for_ci already returns full PrStatus JSON; calling get_pr_status right after wastes a turn."""
+    post_checks = _section_content(instructions, "post_action_checks").lower()
+    assert "already returns" in post_checks
+    assert "redundant" in post_checks and "get_pr_status" in post_checks
+
+
+def test_co_upgrade_dry_run_example_includes_system_flag(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """uv pip install --dry-run needs --system when run before a local .venv exists."""
+    workflow = _section_content(instructions, "workflow")
+    assert "uv pip install --dry-run --system" in workflow

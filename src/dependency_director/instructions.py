@@ -189,7 +189,7 @@ def get_system_instructions(
             "If sync fails from an unsatisfiable dependency conflict where an existing package "
             "restricts the bumped dependency: check once whether co-upgrading the constraining "
             "package resolves it via a single dry run with that package unpinned "
-            '(e.g. \'uv pip install --dry-run "<constraining-pkg>" "<bumped-pkg>==<version>"\'). '
+            '(e.g. \'uv pip install --dry-run --system "<constraining-pkg>" "<bumped-pkg>==<version>"\'). '
             "If that single check fails (meaning even its latest release still constrains the bump) "
             "or the constraining package is already at its latest release: halt immediately — "
             "do NOT test downgrades, older versions, or alternative packages. Log "
@@ -234,6 +234,8 @@ def get_system_instructions(
             content=(
                 "- After merging or pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' "
                 "on the next PR. Do NOT call it on the first PR — status already known from get_pr_status.\n"
+                "- 'wait_for_ci' already returns the full PrStatus JSON (including ci_status and merge_status) — "
+                "do NOT follow 'wait_for_ci' with a redundant 'get_pr_status' call.\n"
                 "- Polls automatically with backoff — do NOT use 'sleep' or poll manually.\n"
                 "- CONFLICT after merge: rebase or fix. Still pending after timeout: log 'CI pending', proceed."
             ),

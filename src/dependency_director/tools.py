@@ -566,11 +566,28 @@ async def _check_ci(
 def _make_wait_for_ci(client: GitHubClient) -> ToolFn:
     """Create a wait_for_ci tool that polls CI status with backoff."""
 
+    async def _settle_mergeability(
+        owner: str,
+        repo: str,
+        pr_number: int,
+        ci_status: str,
+        merge_status: str,
+        result_json: str,
+    ) -> str:
+        """Retry mergeability once CI settles if GitHub still reports mergeable=None."""
+        if (
+            merge_status == "UNKNOWN"
+            and ci_status not in ("NONE", "PENDING")
+            and PrStatus.model_validate_json(result_json).mergeable is None
+        ):
+            _, _, result_json = await _check_ci(client, owner, repo, pr_number, retry_mergeable=True)
+        return result_json
+
     async def wait_for_ci(owner: str, repo: str, pr_number: int) -> str:
         """Poll CI status until it settles (GREEN/RED/CONFLICT) or times out.
 
         Uses exponential backoff: 10s, 20s, 30s, 30s, … (max 10 retries).
-        Returns the final status JSON when CI resolves.
+        Returns the full PrStatus JSON (same schema as get_pr_status) when CI resolves.
         """
         validate_repo_params(owner, repo)
         max_retries = 10
@@ -584,7 +601,7 @@ def _make_wait_for_ci(client: GitHubClient) -> ToolFn:
             retry_mergeable=False,
         )
         if ci_status not in ("NONE", "PENDING") or merge_status == "CONFLICT":
-            return result_json
+            return await _settle_mergeability(owner, repo, pr_number, ci_status, merge_status, result_json)
 
         for delay in delays:
             await asyncio.sleep(delay)
@@ -596,7 +613,7 @@ def _make_wait_for_ci(client: GitHubClient) -> ToolFn:
                 retry_mergeable=False,
             )
             if ci_status not in ("NONE", "PENDING") or merge_status == "CONFLICT":
-                return result_json
+                return await _settle_mergeability(owner, repo, pr_number, ci_status, merge_status, result_json)
 
         return f"CI still pending for PR #{pr_number} after polling {max_retries} times. " + result_json
 
