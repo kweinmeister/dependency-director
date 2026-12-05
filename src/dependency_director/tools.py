@@ -33,6 +33,7 @@ from dependency_director.schemas import (
     CommitResponse,
     CommitStatusResponse,
     FileContents,
+    IssueComment,
     OpenPrSummary,
     PrStatus,
     PullRequest,
@@ -44,6 +45,7 @@ from dependency_director.schemas import (
     json_payload,
     json_payload_list,
     summarize_checks,
+    to_aware_utc,
 )
 
 
@@ -141,11 +143,8 @@ def _make_merge_bot_pr(client: GitHubClient, bots: list[BotConfig], *, dry_run: 
     return merge_bot_pr
 
 
-async def _find_foreign_commit_author(
-    client: GitHubClient,
-    owner: str,
-    repo: str,
-    pr_number: int,
+def _find_foreign_commit_author(
+    commits: Sequence[CommitResponse],
     bots: list[BotConfig],
 ) -> str | None:
     """Return a description of the first commit on the PR the bot did not author.
@@ -153,13 +152,37 @@ async def _find_foreign_commit_author(
     Returns None when every commit is attributable to a configured bot.
     """
     bot_authors = {b.author for b in bots}
-    for raw_commit in await client.list_pr_commits(owner, repo, pr_number):
-        login = CommitResponse.model_validate(raw_commit).github_login
+    for commit in commits:
+        login = commit.github_login
         if not login:
             return "an unattributed commit (no GitHub account on record)"
         if login not in bot_authors:
             return f"a commit by '{login}'"
     return None
+
+
+def _has_pending_rebase_comment(
+    comments: Sequence[IssueComment],
+    commits: Sequence[CommitResponse],
+    rebase_command: str,
+) -> bool:
+    """Return True if ``rebase_command`` was already posted at or after the PR's latest commit.
+
+    Uses ``max(author_date, committer_date)`` because rebasing preserves ``author_date``
+    while advancing ``committer_date``. Fails open (returns False) when commit timestamps
+    are missing so unparseable metadata cannot permanently suppress rebases.
+    """
+    oldest = to_aware_utc(None)
+    commit_dates = [
+        dt
+        for c in commits
+        if (dt := max(to_aware_utc(c.commit.author_date), to_aware_utc(c.commit.committer_date))) > oldest
+    ]
+    if not commit_dates:
+        return False
+    latest_commit_at = max(commit_dates)
+    target = rebase_command.strip()
+    return any(c.body.strip() == target and c.created_at >= latest_commit_at for c in comments)
 
 
 def _make_rebase_bot_pr(client: GitHubClient, bots: list[BotConfig], *, dry_run: bool) -> ToolFn:
@@ -168,18 +191,33 @@ def _make_rebase_bot_pr(client: GitHubClient, bots: list[BotConfig], *, dry_run:
 
         Author must be a configured bot. Refuses when the branch carries
         commits the bot did not author, because a bot rebase force-pushes the
-        branch from scratch and would discard them.
+        branch from scratch and would discard them. Skips posting a duplicate
+        comment if the same rebase command was already posted after the PR's
+        latest commit.
         """
         author = await client.get_pr_author(owner, repo, pr_number)
         bot = _check_bot_author(author, bots)
 
-        foreign = await _find_foreign_commit_author(client, owner, repo, pr_number, bots)
+        parsed_commits = [
+            CommitResponse.model_validate(c) for c in await client.list_pr_commits(owner, repo, pr_number)
+        ]
+        foreign = _find_foreign_commit_author(parsed_commits, bots)
         if foreign:
             return (
                 f"Refused to rebase PR #{pr_number} in {owner}/{repo}: its branch contains "
                 f"{foreign}. Commenting '{bot.rebase_command}' force-pushes the branch from "
                 "scratch and would discard that work. Resolve the conflict locally and push "
                 "to the branch instead, or close this PR and open a standalone one."
+            )
+
+        parsed_comments = [
+            IssueComment.model_validate(c) for c in await client.list_issue_comments(owner, repo, pr_number)
+        ]
+        if _has_pending_rebase_comment(parsed_comments, parsed_commits, bot.rebase_command):
+            return (
+                f"Rebase already requested for PR #{pr_number} in {owner}/{repo} "
+                f"('{bot.rebase_command}' was already posted after the latest commit). "
+                "Skipping duplicate comment."
             )
 
         if dry_run:

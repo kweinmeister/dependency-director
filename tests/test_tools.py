@@ -149,6 +149,115 @@ async def test_rebase_bot_pr_blocked(mock_client: MagicMock, tools: WriteTools) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("commit_author_date", "commit_committer_date", "comments", "expect_comment_posted"),
+    [
+        (
+            "2026-10-01T10:00:00Z",
+            "",
+            [{"body": "@dependabot rebase", "created_at": "2026-10-01T10:05:00Z"}],
+            False,
+        ),
+        (
+            "2026-10-01T12:00:00Z",
+            "",
+            [{"body": "@dependabot rebase", "created_at": "2026-10-01T10:05:00Z"}],
+            True,
+        ),
+        (
+            "2026-10-01T10:00:00Z",
+            "2026-10-01T11:00:00Z",
+            [{"body": "@dependabot rebase", "created_at": "2026-10-01T10:05:00Z"}],
+            True,
+        ),
+        (
+            "",
+            "",
+            [{"body": "@dependabot rebase", "created_at": "2026-10-01T10:05:00Z"}],
+            True,
+        ),
+        (
+            "2026-10-01T10:00:00Z",
+            "",
+            [{"body": "LGTM!", "created_at": "2026-10-01T10:05:00Z"}],
+            True,
+        ),
+        (
+            "2026-10-01T10:00:00Z",
+            "",
+            [{"body": "  @dependabot rebase\n", "created_at": "2026-10-01T10:05:00Z"}],
+            False,
+        ),
+        (
+            "2026-10-01T10:00:00Z",
+            "",
+            [{"body": "@dependabot rebase", "created_at": "2026-10-01T11:30:00+02:00"}],
+            True,
+        ),
+    ],
+    ids=[
+        "skip-duplicate-after-latest-commit",
+        "allow-after-newer-author-date",
+        "allow-after-rebased-committer-date",
+        "fail-open-on-missing-commit-dates",
+        "ignore-unrelated-comment",
+        "skip-whitespace-padded-duplicate",
+        "allow-when-offset-comment-predates-commit",
+    ],
+)
+async def test_rebase_bot_pr_deduplicates_pending_rebase_comments(
+    mock_client: MagicMock,
+    tools: WriteTools,
+    commit_author_date: str,
+    commit_committer_date: str,
+    comments: list[dict[str, str]],
+    expect_comment_posted: bool,
+) -> None:
+    """Verify rebase_bot_pr skips duplicate rebase comments when no newer commit has landed."""
+    mock_client.get_pr_author = AsyncMock(return_value="dependabot[bot]")
+    commit_payload: dict[str, object] = {
+        "message": "bump",
+        "author": {"name": "dependabot", "date": commit_author_date},
+    }
+    if commit_committer_date:
+        commit_payload["committer"] = {"name": "GitHub", "date": commit_committer_date}
+    mock_client.list_pr_commits = AsyncMock(
+        return_value=[{"sha": "abc123", "author": {"login": "dependabot[bot]"}, "commit": commit_payload}],
+    )
+    mock_client.list_issue_comments = AsyncMock(return_value=comments)
+    mock_client.comment_on_pr = AsyncMock()
+
+    result = await tools.rebase_bot_pr("owner", "repo", 42)
+
+    if expect_comment_posted:
+        assert "Successfully requested rebase" in result
+        mock_client.comment_on_pr.assert_awaited_once_with("owner", "repo", 42, "@dependabot rebase")
+    else:
+        assert "already requested" in result.lower()
+        mock_client.comment_on_pr.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_github_client_list_issue_comments_paginates(github_token: str) -> None:
+    """Verify GitHubClient.list_issue_comments hits issues/{n}/comments and collects all pages."""
+    responses = [
+        httpx_mod.Response(200, json=[{"body": "first", "created_at": "2026-10-01T10:00:00Z"}]),
+        httpx_mod.Response(200, json=[{"body": "second", "created_at": "2026-10-01T11:00:00Z"}]),
+        httpx_mod.Response(200, json=[]),
+    ]
+    client, transport = make_client_with_responses(responses, token=github_token)
+    try:
+        comments = await client.list_issue_comments("owner", "repo", 42)
+    finally:
+        await client.close()
+
+    assert [c["body"] for c in comments] == ["first", "second"]
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    assert all(req.url.path == "/repos/owner/repo/issues/42/comments" for req in requests)
+    assert [req.url.params["page"] for req in requests] == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
 async def test_rebase_api_error_on_comment(mock_client: MagicMock, tools: WriteTools) -> None:
     """Verify PR rebase handles API error during commenting."""
     rebase = tools.rebase_bot_pr
