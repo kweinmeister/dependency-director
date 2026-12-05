@@ -16,26 +16,26 @@ concurrency:
 jobs:
   antigravity-review:
     runs-on: 'ubuntu-latest'
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 20
 
     permissions:
       contents: 'read'
       pull-requests: 'write'
-      issues: 'write'
 
     steps:
       - name: 'Checkout Repository'
-        uses: 'actions/checkout@v7'
+        uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # v7.0.1
         with:
           persist-credentials: false
 
       - name: 'Run Antigravity PR Review'
-        uses: 'rsamborski/run-agy-sdk@c4a42130b1c744ea1bac2c5f0133bfd7379da0d5' # main as of 2026-11-30
+        uses: 'rsamborski/run-agy-sdk@0634f555fdf93cc230321689a9f0d85ccfdcc368' # main as of 2026-11-23
         id: 'agy_pr_review'
         with:
-          api-key: '${{ secrets.ANTIGRAVITY_API_KEY }}'
-          github-token: '${{ secrets.GITHUB_TOKEN || github.token }}'
+          api-key: '${{ secrets.GEMINI_API_KEY }}'
+          github-token: '${{ github.token }}'
           mode: 'review'
           prompt: '/antigravity-review'
-          trust-workspace: 'true'
+          trust-workspace: 'false'
           sandbox-profile: 'true'
