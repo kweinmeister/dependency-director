@@ -1155,20 +1155,24 @@ def test_workflow_routes_pending_to_wait_for_ci_without_manual_polling(no_sandbo
 
 @pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
 def test_workflow_handles_behind_blocked_and_no_ci_statuses(no_sandbox: bool) -> None:
-    """Workflow must explicitly handle BEHIND, BLOCKED, and ci_status='NONE' PR states."""
+    """Workflow must handle BEHIND, BLOCKED, and NONE without letting BLOCKED shadow RED or PENDING."""
     workflow = _section_content(_get_instructions(no_sandbox=no_sandbox), "workflow")
     assert "BEHIND" in workflow
     assert "BLOCKED" in workflow
     assert "NONE" in workflow
+    assert "mergeable_state='behind'" in workflow
+    assert workflow.index("- RED:") < workflow.index("- BLOCKED:")
+    assert workflow.index("- PENDING:") < workflow.index("- BLOCKED:")
 
 
-def test_standalone_fix_checks_for_existing_fix_pr_before_cloning() -> None:
-    """In standalone-fix mode, the agent must check find_open_pr_for_branch before cloning to avoid duplicate PRs."""
+def test_standalone_fix_checks_for_existing_fix_pr_before_pulling_logs_or_cloning() -> None:
+    """In standalone-fix mode, the agent must check find_open_pr_for_branch before fetching logs or cloning."""
     standalone_workflow = _section_content(_get_instructions(standalone_fix=True), "workflow")
     default_workflow = _section_content(_get_instructions(standalone_fix=False), "workflow")
 
     assert "find_open_pr_for_branch" in standalone_workflow
     assert "dependency-director/fix-<pr-number>" in standalone_workflow
+    assert standalone_workflow.index("find_open_pr_for_branch") < standalone_workflow.index("get_pr_workflow_run_logs")
     assert standalone_workflow.index("find_open_pr_for_branch") < standalone_workflow.index("Clone (if not already)")
     assert "find_open_pr_for_branch" not in default_workflow
 

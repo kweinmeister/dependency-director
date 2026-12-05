@@ -34,10 +34,10 @@ def get_system_instructions(
 
     if standalone_fix:
         standalone_reentry_check = (
-            "Before cloning, call 'find_open_pr_for_branch(owner, repo, "
+            "Before pulling logs or cloning, call 'find_open_pr_for_branch(owner, repo, "
             "'dependency-director/fix-<pr-number>')'. If an open fix PR already exists, "
             "log '⚠ #<n> not fixed: standalone fix PR #<k> is already open' and move to the next PR — "
-            "do NOT clone, rebuild, or re-push it. "
+            "do NOT pull logs, clone, rebuild, or re-push it. "
         )
         fix_strategy = (
             "commit to local branch, push using 'git push origin "
@@ -85,10 +85,11 @@ def get_system_instructions(
     status_classification = (
         "   - GREEN: ci_status='GREEN' (or ci_status='NONE' when no CI checks exist) and merge_status='CLEAN'.\n"
         "   - CONFLICT: merge_status='CONFLICT' (regardless of ci_status).\n"
-        "   - BEHIND: merge_status='BEHIND' (branch behind base under strict protection; rebase via rebase_bot_pr).\n"
-        "   - BLOCKED: merge_status='BLOCKED' or 'UNKNOWN' (skip and log '⚠ #<pr> skipped: merge blocked or unknown').\n"
-        "   - RED: ci_status='RED'.\n"
-        "   - PENDING: Call 'wait_for_ci(owner, repo, pr_number)' to wait for CI to settle. Skip if still pending.\n"
+        "   - RED: ci_status='RED' (takes precedence over BLOCKED/UNKNOWN on branch-protected repos).\n"
+        "   - PENDING: Call 'wait_for_ci(owner, repo, pr_number)' to wait for CI to settle, "
+        "then classify the result (skip if still pending).\n"
+        "   - BEHIND: merge_status='BEHIND' (or mergeable_state='behind' under strict protection; rebase via rebase_bot_pr).\n"
+        "   - BLOCKED: merge_status='BLOCKED' or 'UNKNOWN' when CI is not failing or pending.\n"
     )
 
     if no_sandbox:
@@ -143,6 +144,7 @@ def get_system_instructions(
             "merge the PR's base_ref ('git merge origin/<base_ref>'), resolve conflicts, test, push.\n"
             "   - BLOCKED: Skip and log '⚠ #<pr> skipped: merge blocked by branch protection'.\n"
             f"   - RED: {base_health_check}"
+            f"{standalone_reentry_check}"
             "Only once the base is cleared does the PR's own failure need investigating: "
             "get logs via 'get_pr_workflow_run_logs', then 'get_pr_diff', 'get_pr_files', "
             "and (when diagnosing breaking changes) 'get_pr_body' "
@@ -163,7 +165,6 @@ def get_system_instructions(
             "earlier diagnosis was a real code failure, and re-read that PR's logs only if "
             "the local run does not reproduce the failure or shows a different error than the "
             "one you diagnosed. "
-            f"{standalone_reentry_check}"
             "Clone (if not already) to '<workspace_dir>/<repo_name>', "
             "then 'git fetch origin pull/<pr_number>/head:pr-<pr_number>' "
             "and 'git checkout pr-<pr_number>' (two separate calls). "
