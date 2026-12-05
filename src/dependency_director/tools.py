@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from http import HTTPStatus
+from pathlib import PurePosixPath
 from typing import NamedTuple
 
 import httpx
@@ -724,13 +725,75 @@ def _make_get_pr_body(
     return get_pr_body
 
 
-def _make_legacy_tools(client: GitHubClient) -> LegacyTools:
+LOCKFILE_NAMES = frozenset(
+    {
+        "Cargo.lock",
+        "Gemfile.lock",
+        "Pipfile.lock",
+        "bun.lock",
+        "bun.lockb",
+        "composer.lock",
+        "flake.lock",
+        "go.sum",
+        "package-lock.json",
+        "pdm.lock",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "uv.lock",
+        "yarn.lock",
+    },
+)
+
+
+def _is_lockfile_diff_header(header_line: str) -> bool:
+    """Return True if a ``diff --git a/... b/...`` header targets a lockfile."""
+    parts = header_line.split()
+    if len(parts) < 4:
+        return False
+    target = parts[-1].strip('"')
+    return PurePosixPath(target).name in LOCKFILE_NAMES
+
+
+def _filter_lockfile_diffs(raw_diff: str) -> str:
+    """Replace lockfile hunks in a unified diff with compact summaries."""
+    if not raw_diff:
+        return raw_diff
+
+    sections: list[list[str]] = []
+    for line in raw_diff.splitlines():
+        if line.startswith("diff --git "):
+            sections.append([line])
+        elif sections:
+            sections[-1].append(line)
+        else:
+            sections.append([line])
+
+    output: list[str] = []
+    for section in sections:
+        header = section[0]
+        if header.startswith("diff --git ") and _is_lockfile_diff_header(header):
+            omitted_lines = max(len(section) - 1, 0)
+            output.append(header)
+            output.append(f"... [lockfile diff omitted: {omitted_lines} lines] ...")
+        else:
+            output.extend(section)
+    return "\n".join(output)
+
+
+def _make_legacy_tools(
+    client: GitHubClient,
+    output_limits: OutputLimits = DEFAULT_OUTPUT_LIMITS,
+) -> LegacyTools:
     async def get_pr_diff(owner: str, repo: str, pr_number: int) -> str:
         """Get the diff of a pull request as plain text.
 
-        Returns the unified diff showing all changes in the PR.
+        Returns the unified diff with lockfile hunks summarized and output
+        bounded by ``output_limits`` so giant lockfile bumps do not saturate
+        the context window.
         """
-        return await client.get_pr_diff(owner, repo, pr_number)
+        raw_diff = await client.get_pr_diff(owner, repo, pr_number)
+        filtered = _filter_lockfile_diffs(raw_diff)
+        return truncate_middle(filtered, output_limits)
 
     async def get_pr_files(owner: str, repo: str, pr_number: int) -> str:
         """Get the list of files changed in a pull request.
@@ -831,7 +894,7 @@ def create_agent_tools(
         dry_run=dry_run,
         review_wait=review_wait,
     )
-    legacy = _make_legacy_tools(client)
+    legacy = _make_legacy_tools(client, output_limits)
 
     return AgentTools(
         create_pr=_make_create_pr(client, dry_run=dry_run),

@@ -1329,6 +1329,83 @@ async def test_get_pr_body_truncates_oversized_body(mock_client: MagicMock) -> N
     assert len(body) < len(giant_body)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lockfile_path",
+    [
+        "uv.lock",
+        "frontend/package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.lock",
+        "poetry.lock",
+        "go.sum",
+        "Gemfile.lock",
+        "composer.lock",
+    ],
+)
+async def test_get_pr_diff_omits_lockfile_hunks_and_preserves_manifests(
+    mock_client: MagicMock,
+    agent_tools: AgentTools,
+    lockfile_path: str,
+) -> None:
+    """Verify get_pr_diff replaces noisy lockfile diffs with a compact summary while keeping manifest diffs."""
+    lockfile_body = "\n".join(f"+hash-entry-{i}" for i in range(50))
+    raw_diff = (
+        "diff --git a/pyproject.toml b/pyproject.toml\n"
+        "--- a/pyproject.toml\n"
+        "+++ b/pyproject.toml\n"
+        "@@ -1,3 +1,3 @@\n"
+        '-"httpx==0.27.0"\n'
+        '+"httpx==0.28.0"\n'
+        f"diff --git a/{lockfile_path} b/{lockfile_path}\n"
+        f"--- a/{lockfile_path}\n"
+        f"+++ b/{lockfile_path}\n"
+        "@@ -1,50 +1,50 @@\n"
+        f"{lockfile_body}\n"
+    )
+    mock_client.get_pr_diff = AsyncMock(return_value=raw_diff)
+
+    diff = await agent_tools.get_pr_diff("owner", "repo", 42)
+
+    assert '"httpx==0.28.0"' in diff
+    assert f"diff --git a/{lockfile_path} b/{lockfile_path}" in diff
+    assert "lockfile diff omitted" in diff
+    assert "+hash-entry-0" not in diff
+    assert "+hash-entry-49" not in diff
+
+
+@pytest.mark.asyncio
+async def test_get_pr_diff_truncates_oversized_non_lockfile_diff(mock_client: MagicMock) -> None:
+    """Verify get_pr_diff bounds large non-lockfile diffs using output_limits."""
+    agent_tools = create_agent_tools(
+        mock_client,
+        DEFAULT_BOTS,
+        dry_run=False,
+        review_wait=0,
+        output_limits=OutputLimits(max_lines=10, max_chars=250),
+    )
+    giant_diff = "diff --git a/src/app.py b/src/app.py\n" + "\n".join(f"+updated_line_{i} = {i}" for i in range(100))
+    mock_client.get_pr_diff = AsyncMock(return_value=giant_diff)
+
+    diff = await agent_tools.get_pr_diff("owner", "repo", 42)
+
+    assert "diff --git a/src/app.py b/src/app.py" in diff
+    assert "+updated_line_99 = 99" in diff
+    assert "omitted] ..." in diff
+    assert len(diff) < len(giant_diff)
+
+
+@pytest.mark.asyncio
+async def test_get_pr_diff_handles_empty_diff(
+    mock_client: MagicMock,
+    agent_tools: AgentTools,
+) -> None:
+    """Verify get_pr_diff returns empty string untouched."""
+    mock_client.get_pr_diff = AsyncMock(return_value="")
+    assert await agent_tools.get_pr_diff("owner", "repo", 42) == ""
+
+
 # --- Module decomposition & public interface ---
 
 
