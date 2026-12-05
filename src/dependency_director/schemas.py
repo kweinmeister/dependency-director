@@ -220,6 +220,7 @@ class GitCommitPayload(_Inbound):
 
     message: str = ""
     author: GitCommitAuthor | None = None
+    committer: GitCommitAuthor | None = None
 
     @property
     def author_name(self) -> str:
@@ -230,6 +231,11 @@ class GitCommitPayload(_Inbound):
     def author_date(self) -> str:
         """Return the commit author's date string, or empty string if null/absent."""
         return self.author.date if self.author else ""
+
+    @property
+    def committer_date(self) -> str:
+        """Return the commit committer's date string, or empty string if null/absent."""
+        return self.committer.date if self.committer else ""
 
 
 class CommitFilePayload(_Inbound):

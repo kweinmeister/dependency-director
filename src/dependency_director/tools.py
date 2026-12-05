@@ -166,11 +166,21 @@ def _has_pending_rebase_comment(
     commits: Sequence[CommitResponse],
     rebase_command: str,
 ) -> bool:
-    """Return True if ``rebase_command`` was already posted at or after the PR's latest commit."""
-    latest_commit_at = max(
-        (to_aware_utc(c.commit.author_date) for c in commits),
-        default=to_aware_utc(None),
-    )
+    """Return True if ``rebase_command`` was already posted at or after the PR's latest commit.
+
+    Uses ``max(author_date, committer_date)`` because rebasing preserves ``author_date``
+    while advancing ``committer_date``. Fails open (returns False) when commit timestamps
+    are missing so unparseable metadata cannot permanently suppress rebases.
+    """
+    oldest = to_aware_utc(None)
+    commit_dates = [
+        dt
+        for c in commits
+        if (dt := max(to_aware_utc(c.commit.author_date), to_aware_utc(c.commit.committer_date))) > oldest
+    ]
+    if not commit_dates:
+        return False
+    latest_commit_at = max(commit_dates)
     target = rebase_command.strip()
     return any(c.body.strip() == target and c.created_at >= latest_commit_at for c in comments)
 
