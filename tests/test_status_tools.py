@@ -509,23 +509,38 @@ async def test_wait_for_ci_skips_inner_mergeability_retries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_pending", "expected_pr_detail_calls"),
+    [
+        (False, 2),
+        (True, 3),
+    ],
+    ids=["immediate-green", "pending-then-green"],
+)
 async def test_wait_for_ci_resolves_unknown_mergeability_once_ci_settles(
     mock_client: MagicMock,
     tools: AgentTools,
+    initial_pending: bool,
+    expected_pr_detail_calls: int,
 ) -> None:
-    """Verify wait_for_ci settles mergeable=None once CI completes so callers need not call get_pr_status."""
-    mock_client.get_pr_details = AsyncMock(
-        side_effect=[
-            {"number": 22, "title": "bump", "head": {"sha": "sha123"}, "mergeable": None, "mergeable_state": "unknown"},
-            {"number": 22, "title": "bump", "head": {"sha": "sha123"}, "mergeable": True, "mergeable_state": "clean"},
-        ],
-    )
-    mock_client.get_commit_check_runs = AsyncMock(
-        return_value={
-            "total_count": 1,
-            "check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}],
-        },
-    )
+    """Verify wait_for_ci settles mergeable=None once CI completes on both immediate and post-poll paths."""
+    unknown_pr = {
+        "number": 22,
+        "title": "bump",
+        "head": {"sha": "sha123"},
+        "mergeable": None,
+        "mergeable_state": "unknown",
+    }
+    clean_pr = {"number": 22, "title": "bump", "head": {"sha": "sha123"}, "mergeable": True, "mergeable_state": "clean"}
+    pending_checks = {"total_count": 1, "check_runs": [{"name": "test", "status": "in_progress", "conclusion": None}]}
+    green_checks = {"total_count": 1, "check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}
+
+    if initial_pending:
+        mock_client.get_pr_details = AsyncMock(side_effect=[unknown_pr, unknown_pr, clean_pr])
+        mock_client.get_commit_check_runs = AsyncMock(side_effect=[pending_checks, green_checks, green_checks])
+    else:
+        mock_client.get_pr_details = AsyncMock(side_effect=[unknown_pr, clean_pr])
+        mock_client.get_commit_check_runs = AsyncMock(return_value=green_checks)
     mock_client.get_commit_status = AsyncMock(return_value={"state": "pending", "statuses": []})
 
     with patch("dependency_director.tools.asyncio.sleep", new_callable=AsyncMock):
@@ -533,7 +548,7 @@ async def test_wait_for_ci_resolves_unknown_mergeability_once_ci_settles(
 
     assert result["ci_status"] == "GREEN"
     assert result["merge_status"] == "CLEAN"
-    assert mock_client.get_pr_details.await_count == 2
+    assert mock_client.get_pr_details.await_count == expected_pr_detail_calls
 
 
 @pytest.mark.asyncio
