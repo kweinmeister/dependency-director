@@ -1195,3 +1195,44 @@ def test_auto_merge_excludes_standalone_fix_prs() -> None:
     assert "manual review" in combined.lower()
     assert "MUST NOT" in combined
     assert "standalone" not in default_auto.lower()
+
+
+# --- State-first ordering, safer dedup, conditional merge, ecosystem-aware sync ---
+
+
+@pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
+def test_workflow_orders_prs_state_first_before_oldest_to_newest(no_sandbox: bool) -> None:
+    """Bot-only CONFLICT/BEHIND rebases must fire first, then GREEN merges, then RED fixes."""
+    workflow = _section_content(_get_instructions(no_sandbox=no_sandbox), "workflow")
+    step3 = workflow[workflow.index("3. Process PRs") :]
+    assert step3.index("CONFLICT / BEHIND") < step3.index("GREEN:")
+    assert step3.index("GREEN:") < step3.index("RED:")
+
+
+def test_workflow_limits_skip_without_logs_to_systemic_non_code_failures(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """A transient timeout or OOM on a test/build check must not skip log reads for other PRs."""
+    workflow = _section_content(instructions, "workflow").lower()
+    assert "transient" in workflow
+    assert "systemic" in workflow
+
+
+def test_default_fix_strategy_merges_base_conditionally() -> None:
+    """Default fix mode should only merge origin/<base_ref> when behind, conflicting, or push is rejected."""
+    workflow = _section_content(_get_instructions(standalone_fix=False), "workflow")
+    push_idx = workflow.index("git push origin pr-<pr-number>:<head_ref>")
+    window = workflow[push_idx : push_idx + 260].lower()
+    assert "git merge origin/<base_ref>" in window
+    assert "only if" in window or "only when" in window
+
+
+@pytest.mark.parametrize("ecosystem_marker", ["package.json", "Cargo.toml", "go.mod"])
+def test_workflow_provides_ecosystem_aware_sync_guidance(
+    instructions: types.TemplatedSystemInstructions,
+    ecosystem_marker: str,
+) -> None:
+    """Workflow must scope uv sync to Python and guide Node, Rust, and Go repos to native tooling."""
+    workflow = _section_content(instructions, "workflow")
+    assert "pyproject.toml" in workflow
+    assert ecosystem_marker in workflow
