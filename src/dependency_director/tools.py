@@ -591,14 +591,14 @@ def _select_candidate_runs(runs: list[WorkflowRun]) -> list[WorkflowRun]:
 
 
 def _extract_failure_log(text: str, max_lines: int) -> str:
-    """Return up to ``max_lines`` anchored on the last ``##[error]`` when post-job cleanup pushes it above the tail."""
+    """Return up to ``max_lines`` anchored on the last ``##[error]`` when present."""
     lines = text.splitlines()
     if len(lines) <= max_lines:
         return "\n".join(lines)
 
     error_idx = next((i for i in range(len(lines) - 1, -1, -1) if "##[error]" in lines[i]), None)
-    if error_idx is not None and error_idx < len(lines) - max_lines:
-        trailing = max(max_lines // 5, 1)
+    if error_idx is not None:
+        trailing = min(max(max_lines // 5, 1), max_lines - 1)
         end = min(len(lines), error_idx + 1 + trailing)
         start = max(0, end - max_lines)
         return "\n".join(lines[start:end])

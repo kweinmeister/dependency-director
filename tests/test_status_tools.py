@@ -791,6 +791,47 @@ async def test_workflow_run_logs_includes_failing_step_and_anchors_on_error_past
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tail_lines", "cleanup_count", "expected_lines"),
+    [
+        (10, 9, ["traceback context line", "##[error]boom"]),
+        (1, 5, ["##[error]boom"]),
+    ],
+    ids=["error-at-tail-boundary-keeps-context", "single-line-cap-keeps-error-line"],
+)
+async def test_workflow_run_logs_error_anchor_boundaries(
+    mock_client: MagicMock,
+    tail_lines: int,
+    cleanup_count: int,
+    expected_lines: list[str],
+) -> None:
+    """Verify ##[error] anchoring preserves preceding context at tail boundaries and never drops the error line."""
+    tools = create_agent_tools(
+        client=mock_client,
+        bots=DEFAULT_BOTS,
+        dry_run=False,
+        review_wait=0,
+        log_limits=LogLimits(max_failed_jobs=3, tail_lines=tail_lines),
+    )
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={"workflow_runs": [_run(1, "CI", conclusion="failure")]},
+    )
+    mock_client.get_workflow_run_jobs = AsyncMock(return_value={"jobs": [_job(111, "pytest")]})
+    log_lines = [
+        "traceback context line",
+        "##[error]boom",
+        *[f"cleanup {i}" for i in range(cleanup_count)],
+    ]
+    mock_client.get_job_logs = AsyncMock(return_value="\n".join(log_lines))
+
+    result = await tools.get_pr_workflow_run_logs("owner", "repo", 22)
+
+    for expected in expected_lines:
+        assert expected in result
+
+
+@pytest.mark.asyncio
 async def test_workflow_run_logs_reports_no_failures_across_all_runs(
     mock_client: MagicMock,
     get_pr_workflow_run_logs: ToolFn,
