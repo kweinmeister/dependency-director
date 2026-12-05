@@ -485,6 +485,8 @@ async def _check_ci(
     owner: str,
     repo: str,
     pr_number: int,
+    *,
+    retry_mergeable: bool = True,
 ) -> tuple[str, str, str]:
     """Single CI check — returns (ci_status, merge_status, json_summary).
 
@@ -493,7 +495,11 @@ async def _check_ci(
     These are independent — a PR can be GREEN + CONFLICT (CI passes but
     has merge conflicts from a prior merge).
     """
-    pr = await _fetch_pr_with_mergeability(client, owner, repo, pr_number)
+    pr = (
+        await _fetch_pr_with_mergeability(client, owner, repo, pr_number)
+        if retry_mergeable
+        else PullRequest.model_validate(await client.get_pr_details(owner, repo, pr_number))
+    )
 
     checks_summary: list[CheckSummary] = []
     ci_status = "NONE"
@@ -531,13 +537,25 @@ def _make_wait_for_ci(client: GitHubClient) -> ToolFn:
         max_retries = 10
         delays = [min(10 * (i + 1), 30) for i in range(max_retries)]
 
-        ci_status, merge_status, result_json = await _check_ci(client, owner, repo, pr_number)
+        ci_status, merge_status, result_json = await _check_ci(
+            client,
+            owner,
+            repo,
+            pr_number,
+            retry_mergeable=False,
+        )
         if ci_status not in ("NONE", "PENDING") or merge_status == "CONFLICT":
             return result_json
 
         for delay in delays:
             await asyncio.sleep(delay)
-            ci_status, merge_status, result_json = await _check_ci(client, owner, repo, pr_number)
+            ci_status, merge_status, result_json = await _check_ci(
+                client,
+                owner,
+                repo,
+                pr_number,
+                retry_mergeable=False,
+            )
             if ci_status not in ("NONE", "PENDING") or merge_status == "CONFLICT":
                 return result_json
 

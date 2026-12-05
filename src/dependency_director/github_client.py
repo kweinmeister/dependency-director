@@ -464,7 +464,8 @@ class GitHubClient:
             data = cast("dict[str, Any]", response.json())
             page_runs = data.get("check_runs") or []
             all_runs.extend(page_runs)
-            total_count = data.get("total_count", len(all_runs))
+            raw_total = data.get("total_count")
+            total_count = len(all_runs) if raw_total is None else raw_total
             if not page_runs or len(page_runs) < per_page or len(all_runs) >= total_count:
                 break
             page += 1

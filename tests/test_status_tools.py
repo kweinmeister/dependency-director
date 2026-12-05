@@ -87,8 +87,14 @@ async def test_github_client_get_commit_check_runs(github_token: str) -> None:
             [*(f"c{i}" for i in range(100)), "c100", "failing-late-job"],
             2,
         ),
+        (
+            [{"total_count": None, "check_runs": [{"name": "only-check"}]}],
+            1,
+            ["only-check"],
+            1,
+        ),
     ],
-    ids=["exact-single-page-no-extra-fetch", "multi-page-collects-late-checks"],
+    ids=["exact-single-page-no-extra-fetch", "multi-page-collects-late-checks", "explicit-null-total-count"],
 )
 async def test_github_client_get_commit_check_runs_pagination(
     pages: list[dict[str, Any]],
@@ -107,9 +113,9 @@ async def test_github_client_get_commit_check_runs_pagination(
     assert result["total_count"] == expected_total
     assert [r["name"] for r in result["check_runs"]] == expected_names
     assert transport.handle_async_request.call_count == expected_requests
-    first_request = transport.handle_async_request.call_args_list[0].args[0]
-    assert first_request.url.params["per_page"] == "100"
-    assert first_request.url.params["page"] == "1"
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    assert [req.url.params["per_page"] for req in requests] == ["100"] * expected_requests
+    assert [req.url.params["page"] for req in requests] == [str(p) for p in range(1, expected_requests + 1)]
 
 
 @pytest.mark.asyncio
@@ -438,6 +444,35 @@ async def test_tool_get_pr_status_retries_when_mergeable_is_none(
     assert result["merge_status"] == "CLEAN"
     assert mock_client.get_pr_details.await_count == 2
     mock_sleep.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_ci_skips_inner_mergeability_retries(
+    mock_client: MagicMock,
+    tools: AgentTools,
+) -> None:
+    """Verify wait_for_ci does not perform inner mergeable=None retries on every poll tick."""
+    mock_client.get_pr_details = AsyncMock(
+        side_effect=[
+            {"number": 22, "title": "bump", "head": {"sha": "sha123"}, "mergeable": None, "mergeable_state": "unknown"},
+            {"number": 22, "title": "bump", "head": {"sha": "sha123"}, "mergeable": True, "mergeable_state": "clean"},
+        ],
+    )
+    mock_client.get_commit_check_runs = AsyncMock(
+        side_effect=[
+            {"total_count": 1, "check_runs": [{"name": "test", "status": "in_progress", "conclusion": None}]},
+            {"total_count": 1, "check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]},
+        ],
+    )
+    mock_client.get_commit_status = AsyncMock(return_value={"state": "pending", "statuses": []})
+
+    with patch("dependency_director.tools.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        result = json.loads(await tools.wait_for_ci("owner", "repo", 22))
+
+    assert result["ci_status"] == "GREEN"
+    assert result["merge_status"] == "CLEAN"
+    assert mock_client.get_pr_details.await_count == 2
+    mock_sleep.assert_awaited_once_with(10)
 
 
 @pytest.mark.asyncio
