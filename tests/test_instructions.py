@@ -1118,3 +1118,76 @@ def test_red_pr_instructions_reference_get_pr_body_and_local_introspection(
     assert "get_pr_body" in code_quality
     assert ".venv" in code_quality or "node_modules" in code_quality
     assert "signature" in code_quality.lower()
+
+
+# --- Dependency conflict fast-fail & co-upgrade ---
+
+
+def test_workflow_instructs_co_upgrade_dry_run_for_dependency_conflict(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Verify instructions tell the agent to test co-upgrading the constraining package via dry-run."""
+    workflow = _section_content(instructions, "workflow")
+    assert "unsatisfiable dependency conflict" in workflow
+    assert "co-upgrading" in workflow
+    assert "--dry-run" in workflow
+
+
+def test_workflow_instructs_fast_fail_when_constraining_package_at_latest(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Verify instructions tell the agent to halt immediately without testing downgrades if dry-run fails or package is latest."""
+    workflow = _section_content(instructions, "workflow")
+    assert "halt immediately" in workflow
+    assert "do NOT test downgrades" in workflow
+
+
+# --- Workflow status handling & guardrails ---
+
+
+@pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
+def test_workflow_routes_pending_to_wait_for_ci_without_manual_polling(no_sandbox: bool) -> None:
+    """PENDING PRs must delegate to wait_for_ci rather than contradicting post_action_checks with manual 30s polling."""
+    workflow = _section_content(_get_instructions(no_sandbox=no_sandbox), "workflow")
+    assert "wait_for_ci" in workflow
+    assert "Poll status every 30s" not in workflow
+
+
+@pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
+def test_workflow_handles_behind_blocked_and_no_ci_statuses(no_sandbox: bool) -> None:
+    """Workflow must explicitly handle BEHIND, BLOCKED, and ci_status='NONE' PR states."""
+    workflow = _section_content(_get_instructions(no_sandbox=no_sandbox), "workflow")
+    assert "BEHIND" in workflow
+    assert "BLOCKED" in workflow
+    assert "NONE" in workflow
+
+
+def test_standalone_fix_checks_for_existing_fix_pr_before_cloning() -> None:
+    """In standalone-fix mode, the agent must check find_open_pr_for_branch before cloning to avoid duplicate PRs."""
+    standalone_workflow = _section_content(_get_instructions(standalone_fix=True), "workflow")
+    default_workflow = _section_content(_get_instructions(standalone_fix=False), "workflow")
+
+    assert "find_open_pr_for_branch" in standalone_workflow
+    assert "dependency-director/fix-<pr-number>" in standalone_workflow
+    assert standalone_workflow.index("find_open_pr_for_branch") < standalone_workflow.index("Clone (if not already)")
+    assert "find_open_pr_for_branch" not in default_workflow
+
+
+def test_workflow_resets_dirty_workspace_between_prs(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """After an abandoned fix attempt, the workflow must instruct resetting the workspace before switching PRs."""
+    workflow = _section_content(instructions, "workflow")
+    assert "git reset --hard" in workflow
+    assert "git clean -fd" in workflow
+
+
+def test_auto_merge_excludes_standalone_fix_prs() -> None:
+    """When both auto_merge and standalone_fix are enabled, standalone fix PRs must not be passed to merge_bot_pr."""
+    combined = _section_content(_get_instructions(auto_merge=True, standalone_fix=True), "auto_merge_mode")
+    default_auto = _section_content(_get_instructions(auto_merge=True, standalone_fix=False), "auto_merge_mode")
+
+    assert "standalone" in combined.lower()
+    assert "manual review" in combined.lower()
+    assert "MUST NOT" in combined
+    assert "standalone" not in default_auto.lower()
