@@ -184,12 +184,21 @@ class WorkflowRunsResponse(_Inbound):
     workflow_runs: list[WorkflowRun] = Field(default_factory=list)
 
 
+class WorkflowStep(_Inbound):
+    """One step within a workflow job."""
+
+    name: str = ""
+    conclusion: str | None = None
+    number: int = 0
+
+
 class WorkflowJob(_Inbound):
     """One job within a workflow run."""
 
     id: int = 0
     name: str = ""
     conclusion: str | None = None
+    steps: list[WorkflowStep] = Field(default_factory=list)
 
 
 class WorkflowJobsResponse(_Inbound):
