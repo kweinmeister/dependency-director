@@ -9,7 +9,7 @@ MAX_ARGS_DISPLAY_LEN = 80
 
 # The glyphs the agent is told to open a per-PR status line with. A line
 # starting with one is a log entry, not prose, and belongs on its own line.
-STATUS_GLYPHS = ("✓", "⚠", "✗", "⏭", "→", "✅", "❌")
+STATUS_GLYPHS = ("✓", "⚠", "✗", "⏭", "→", "✅", "❌", "•")
 
 # A tool refused by a safety policy comes back as an ordinary text chunk
 # reading "Denied by policy 'name'." — usually with the harness's own restating
@@ -151,3 +151,25 @@ def _format_tool_args(
     if len(args_str) > max_len:
         return args_str[: max_len - 3] + "..."
     return args_str
+
+
+def _format_error(exc: Exception) -> str:
+    """Format an exception with its class name so empty-message errors stay readable."""
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {detail}" if detail else name
+
+
+def _format_token_usage(
+    input_tokens: int,
+    cached_tokens: int,
+    output_tokens: int,
+    thinking_tokens: int,
+    total_tokens: int,
+) -> str:
+    """Format token counts into the standard single-line breakdown."""
+    return (
+        f"Input: {input_tokens:,} (Cached: {cached_tokens:,})  |  "
+        f"Output: {output_tokens:,} (Thinking: {thinking_tokens:,})  |  "
+        f"Total: {total_tokens:,}"
+    )

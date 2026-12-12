@@ -11,6 +11,7 @@ from dependency_director.github_client import GitHubNotFoundError
 from dependency_director.main import (
     GITHUB_HOSTS,
     _check_sandbox_requirements,
+    _format_error,
     _validate_repo_accessibility,
     cli,
 )
@@ -753,3 +754,18 @@ def test_cli_runs_startup_checks_once(
         assert result.output.count("Running in --no-sandbox mode") == expected_no_sandbox_warnings
         assert mock_settings.no_sandbox is bool(expected_no_sandbox_warnings)
         mock_run_repo.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (httpx.ReadTimeout(""), "ReadTimeout"),
+        (ValueError("   "), "ValueError"),
+        (httpx.ReadTimeout("timed out after 30s"), "ReadTimeout: timed out after 30s"),
+        (RuntimeError("agent crashed"), "RuntimeError: agent crashed"),
+    ],
+    ids=["empty-read-timeout", "whitespace-only", "non-empty-timeout", "runtime-error"],
+)
+def test_format_error(exc: Exception, expected: str) -> None:
+    """Verify _format_error includes the exception class and avoids blank trailing colons."""
+    assert _format_error(exc) == expected
