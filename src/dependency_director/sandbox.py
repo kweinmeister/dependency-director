@@ -115,6 +115,19 @@ BLOCKED_GIT_CONFIG_PREFIXES = (
 _GIT_CONFIG_FLAGS_WITH_ARG = ("-f", "--file", "--blob", "-t", "--type", "--default", "--comment")
 _GIT_CONFIG_SUBCOMMANDS = frozenset({"set", "get", "unset"})
 
+# 'git config' flags that can dump injected GIT_CONFIG_KEY_* credentials.
+_BLOCKED_GIT_CONFIG_FLAGS = frozenset(
+    {
+        "-l",
+        "--list",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--regexp",
+        "--show-origin",
+        "--show-scope",
+    },
+)
+
 
 def _check_env_var_token(token: str) -> str | None:
     if "=" in token and not token.startswith("-"):
@@ -182,24 +195,45 @@ def _blocked_config_key(key: str) -> str | None:
     )
 
 
+def _is_blocked_git_config_flag(token: str) -> bool:
+    """Return True if ``token`` is a 'git config' flag that can dump credentials."""
+    flag_base = token.split("=", 1)[0].lower()
+    if flag_base in _BLOCKED_GIT_CONFIG_FLAGS:
+        return True
+    return token.startswith("-") and not token.startswith("--") and "l" in token[1:]
+
+
 def _check_git_config_subcommand(tokens: list[str], idx: int) -> str | None:
-    """Return an error if 'git config' sets one of the blocked keys."""
+    """Return an error if 'git config' uses a blocked key or credential-dumping flag."""
     skip_next = False
+    key_checked = False
+    end_of_options = False
     for config_token in tokens[idx + 1 :]:
         if skip_next:
             skip_next = False
             continue
-        if config_token in _GIT_CONFIG_FLAGS_WITH_ARG:
-            skip_next = True
+        if not end_of_options:
+            if config_token == "--":
+                end_of_options = True
+                continue
+            if config_token in _GIT_CONFIG_FLAGS_WITH_ARG:
+                skip_next = True
+                continue
+            if _is_blocked_git_config_flag(config_token):
+                return f"Security Error: Git config option '{config_token}' is blocked."
+            if config_token.startswith("-"):
+                continue
+        if key_checked:
             continue
-        if config_token.startswith("-"):
-            continue
-        if config_token.lower() in _GIT_CONFIG_SUBCOMMANDS:
+        lower_tok = config_token.lower()
+        if lower_tok == "list":
+            return "Security Error: Git config subcommand 'list' is blocked."
+        if lower_tok in _GIT_CONFIG_SUBCOMMANDS:
             continue
         prefix = _blocked_config_key(config_token)
         if prefix:
             return f"Security Error: Git configuration key '{prefix}' is blocked."
-        break
+        key_checked = True
     return None
 
 
@@ -253,6 +287,13 @@ class CheckedExe(NamedTuple):
     name: str
 
 
+def _is_env_split_string_flag(token: str) -> bool:
+    """Return True if ``token`` invokes ``env -S`` / ``--split-string``."""
+    if token in ("-S", "--split-string") or token.startswith("--split-string="):
+        return True
+    return token.startswith("-") and not token.startswith("--") and "S" in token[1:]
+
+
 def _resolve_exe(argv: list[str]) -> CheckedExe | str:
     """Return the executable a command runs, or an error string.
 
@@ -270,8 +311,11 @@ def _resolve_exe(argv: list[str]) -> CheckedExe | str:
             return err
 
     if Path(argv[resolved.wrapper_idx]).name.lower() == "env":
-        for token in argv[resolved.wrapper_idx + 1 :]:
-            if token in ("-S", "--split-string"):
+        # Inspect tokens across all env wrapper layers (or the remainder of argv
+        # when no wrapped command follows).
+        wrapper_end = len(argv) if resolved.name == "env" else resolved.exe_idx
+        for token in argv[resolved.wrapper_idx + 1 : wrapper_end]:
+            if _is_env_split_string_flag(token):
                 return "Security Error: 'env -S/--split-string' is blocked."
 
     return CheckedExe(idx=resolved.exe_idx, name=resolved.name)
@@ -400,9 +444,13 @@ def _format_command_result(
     stderr: bytes,
     returncode: int,
     limits: OutputLimits = DEFAULT_OUTPUT_LIMITS,
+    redact_token: str | None = None,
 ) -> str:
     stdout_str = stdout.decode(errors="replace")
     stderr_str = stderr.decode(errors="replace")
+    if redact_token:
+        stdout_str = stdout_str.replace(redact_token, "[REDACTED]")
+        stderr_str = stderr_str.replace(redact_token, "[REDACTED]")
 
     diagnostics = []
     # Read diagnostics off the full text: a blocked request lands wherever it
@@ -580,6 +628,14 @@ class SandboxedCommandRunner:
         legacy_cwd = kwargs.get("Cwd")
         target_cwd = working_dir or cwd or legacy_cwd or self.cfg.workspace_dir
 
+        cwd_err = _validate_target_path(target_cwd, self.cfg.workspace_dir, "Working directory")
+        if cwd_err:
+            return cwd_err
+
+        cwd_path = Path(target_cwd).expanduser()
+        if not cwd_path.is_absolute():
+            target_cwd = str((Path(self.cfg.workspace_dir) / cwd_path).resolve())
+
         try:
             argv = shlex.split(command_line)
         except ValueError:
@@ -621,12 +677,12 @@ class SandboxedCommandRunner:
         _setup_tmp_env(self.cfg.workspace_dir, env)
 
         is_git_command = _is_git_command_argv(argv)
+        token = self.cfg.github_token or os.environ.get("GITHUB_TOKEN")
 
         if is_git_command:
             env["GIT_CONFIG_GLOBAL"] = "/dev/null"
             env["GIT_CONFIG_NOSYSTEM"] = "1"
             env["GIT_TEMPLATE_DIR"] = "/dev/null"
-            token = self.cfg.github_token or os.environ.get("GITHUB_TOKEN")
             if token:
                 env["GIT_CONFIG_COUNT"] = "2"
                 env["GIT_CONFIG_KEY_0"] = f"url.https://x-access-token:{token}@github.com/.insteadOf"
@@ -679,7 +735,10 @@ class SandboxedCommandRunner:
                 await process.wait()
                 return CommandResult(f"Error: Command timed out after {self.cfg.command_timeout} seconds.", -1)
             rc = process.returncode if process.returncode is not None else -1
-            return CommandResult(_format_command_result(stdout, stderr, rc, self.cfg.output_limits), rc)
+            return CommandResult(
+                _format_command_result(stdout, stderr, rc, self.cfg.output_limits, redact_token=token),
+                rc,
+            )
         finally:
             if git_config_temp_path:
                 with contextlib.suppress(Exception):
