@@ -171,7 +171,7 @@ class GitHubClient:
                 # Don't fail-fast on the organization-fallback check in get_repositories
                 if (
                     response.status_code == HTTPStatus.NOT_FOUND
-                    and "/users/" in str(response.url)
+                    and str(response.url).startswith("https://api.github.com/users/")
                     and "/repos" in str(response.url)
                 ):
                     return
@@ -712,7 +712,7 @@ class GitHubClient:
     ) -> tuple[bool, str, list[dict[str, Any]]]:
         if is_authenticated_user:
             url = f"{endpoint_prefix}?affiliation=owner&per_page=100&page={page}"
-        elif "/orgs/" in endpoint_prefix:
+        elif endpoint_prefix.startswith("https://api.github.com/orgs/"):
             url = f"{endpoint_prefix}?type=sources&per_page=100&page={page}"
         else:
             url = f"{endpoint_prefix}?type=owner&per_page=100&page={page}"
@@ -740,7 +740,7 @@ class GitHubClient:
                 not is_authenticated_user
                 and status_code == HTTPStatus.NOT_FOUND
                 and page == 1
-                and "/users/" in endpoint_prefix
+                and endpoint_prefix.startswith("https://api.github.com/users/")
             ):
                 endpoint_prefix = f"https://api.github.com/orgs/{owner}/repos"
                 return await self._fetch_repos_page(owner, endpoint_prefix, page, is_authenticated_user=False)

@@ -882,6 +882,56 @@ async def test_github_client_org_repositories_pagination_uses_type_sources(githu
     assert all(req.url.params["type"] == "sources" for req in org_requests)
 
 
+@pytest.mark.asyncio
+async def test_github_client_owner_named_orgs_uses_type_owner(github_token: str) -> None:
+    """Verify an owner literally named 'orgs' still uses type=owner on /users/orgs/repos."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "someone-else"}),
+            httpx_mod.Response(200, json=[{"name": "repo-1", "fork": False}]),
+            httpx_mod.Response(200, json=[]),
+        ],
+        token=github_token,
+    )
+    try:
+        repos = await client.get_repositories("orgs")
+    finally:
+        await client.close()
+
+    assert repos == ["orgs/repo-1"]
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    user_requests = [req for req in requests if req.url.path == "/users/orgs/repos"]
+    assert len(user_requests) == 2
+    assert all(req.url.params["type"] == "owner" for req in user_requests)
+
+
+@pytest.mark.asyncio
+async def test_github_client_owner_named_users_404_does_not_recurse(github_token: str) -> None:
+    """Verify an owner literally named 'users' raises 404 cleanly when both /users and /orgs 404."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "someone-else"}),
+            httpx_mod.Response(404, json={"message": "Not Found"}),
+            httpx_mod.Response(404, json={"message": "Not Found"}),
+        ],
+        token=github_token,
+    )
+    try:
+        with pytest.raises(GitHubNotFoundError):
+            await client.get_repositories("users")
+    finally:
+        await client.close()
+
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    assert [req.url.path for req in requests] == [
+        "/user",
+        "/users/users/repos",
+        "/orgs/users/repos",
+    ]
+    assert requests[1].url.params["type"] == "owner"
+    assert requests[2].url.params["type"] == "sources"
+
+
 # --- wait_for_ci tests (TDD) ---
 
 
