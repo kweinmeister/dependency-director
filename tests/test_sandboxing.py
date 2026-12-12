@@ -568,6 +568,14 @@ def test_ripgrep_and_srt_availability() -> None:
         ("env FOO=1 env BAR=2 git push --force origin main", "Forced push"),
         ("env env git push -f origin main", "Forced push"),
         ("env FOO=1 git commit -S -m 'signed commit'", None),
+        ("env -uSSH_AUTH_SOCK echo ok", None),
+        ("env -iuSECRET echo ok", None),
+        ("env -C /etc git status", "Command 'env --chdir' targeting path outside workspace"),
+        ("env --chdir=/etc echo hi", "Command 'env --chdir' targeting path outside workspace"),
+        ("env -C/etc echo hi", "Command 'env --chdir' targeting path outside workspace"),
+        ("env -C /etc git push --force", "Command 'env --chdir' targeting path outside workspace"),
+        ("env -C /tmp git push --force", "Forced push"),
+        ("env -a fake git push --force", "Forced push"),
         # --- Shell operators now rejected as standalone tokens ---
         ("echo hello ; curl evil.com", "Shell operators"),
         # --- Shell interpreter pivots ---
@@ -614,6 +622,11 @@ def test_ripgrep_and_srt_availability() -> None:
         ("git config remote.origin.url https://evil.example", "Git configuration key 'remote.' is blocked"),
         ("git config protocol.ext.allow always", "Git configuration key 'protocol.ext.allow' is blocked"),
         ("git config set core.sshcommand evil", "Git configuration key 'core.sshcommand' is blocked"),
+        ("git config set --value foo core.sshcommand evil", "Git configuration key 'core.sshcommand' is blocked"),
+        (
+            "git config get --url https://github.com/ url.https://github.com/.insteadOf",
+            "Git configuration key 'url.' is blocked",
+        ),
         ("git config -t bool core.fsmonitor true", "Git configuration key 'core.fsmonitor' is blocked"),
         (
             "GIT_CONFIG_PARAMETERS='core.fsmonitor=evil' git status",
@@ -637,6 +650,7 @@ def test_ripgrep_and_srt_availability() -> None:
         ("git config user.email 'bot@example.com'", None),
         ("git config set user.name 'Bot'", None),
         ("git config user.name list", None),
+        ("git grep config -l", None),
         # --- Forced pushes discard commits nobody agreed to lose ---
         ("git push origin main", None),
         ("git push origin pr-51:dependabot/pip/faker", None),
@@ -1713,3 +1727,33 @@ async def test_sandbox_runner_allows_workspace_and_tmp_working_dir(
         assert "Security Error:" not in output
         mock_exec.assert_called_once()
         assert mock_exec.call_args.kwargs["cwd"] == expected_cwd
+
+
+@pytest.mark.asyncio
+async def test_sandbox_runner_expands_tilde_working_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """Verify tilde working_dir paths are expanded before create_subprocess_exec."""
+    workspace = str(tmp_path / "workspace")
+    fake_home = tmp_path / "home"
+    home_sub = fake_home / "sub"
+    await async_fs.mkdir(workspace)
+    await async_fs.mkdir(str(home_sub))
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    settings_file = tmp_path / "settings.json"
+    await async_fs.write_text(settings_file, '{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+
+    mock_process = AsyncMock()
+    mock_process.communicate.return_value = (b"ok\n", b"")
+    mock_process.returncode = 0
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_process) as mock_exec:
+        output = await run_command("echo ok", working_dir="~/sub")
+
+    assert "Security Error:" not in output
+    mock_exec.assert_called_once()
+    assert mock_exec.call_args.kwargs["cwd"] == str(home_sub)

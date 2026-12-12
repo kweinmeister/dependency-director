@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 from pydantic import ValidationError
 
 from dependency_director.argv import (
+    GIT_GLOBAL_FLAGS_WITH_ARG,
     extract_git_config_arg,
     is_forced_git_push_argv,
     resolve_exe,
@@ -112,7 +113,17 @@ BLOCKED_GIT_CONFIG_PREFIXES = (
 
 # 'git config' flags that take a separate value, which must not be mistaken
 # for the key being set.
-_GIT_CONFIG_FLAGS_WITH_ARG = ("-f", "--file", "--blob", "-t", "--type", "--default", "--comment")
+_GIT_CONFIG_FLAGS_WITH_ARG = (
+    "-f",
+    "--file",
+    "--blob",
+    "-t",
+    "--type",
+    "--default",
+    "--comment",
+    "--value",
+    "--url",
+)
 _GIT_CONFIG_SUBCOMMANDS = frozenset({"set", "get", "unset"})
 
 # 'git config' flags that can dump injected GIT_CONFIG_KEY_* credentials.
@@ -237,6 +248,20 @@ def _check_git_config_subcommand(tokens: list[str], idx: int) -> str | None:
     return None
 
 
+def _git_subcommand_index(tokens: list[str], start: int) -> int | None:
+    """Return the index of the git subcommand at or after ``start``, skipping global options."""
+    i = start
+    while i < len(tokens):
+        token = tokens[i]
+        if token in GIT_GLOBAL_FLAGS_WITH_ARG:
+            i += 2
+        elif token.startswith("-"):
+            i += 1
+        else:
+            return i
+    return None
+
+
 def _check_git_command(tokens: list[str], idx: int) -> str | None:
     """Return an error if a git invocation sets a blocked option or config key.
 
@@ -250,16 +275,16 @@ def _check_git_command(tokens: list[str], idx: int) -> str | None:
         if option in BLOCKED_GIT_OPTIONS:
             return f"Security Error: Git option '{option}' is blocked."
 
-    for j, tok in enumerate(tokens[idx + 1 :], start=idx + 1):
+    for j in range(idx + 1, len(tokens)):
         config_expr = extract_git_config_arg(tokens, j)
         if config_expr is not None:
             prefix = _blocked_config_key(config_expr)
             if prefix:
                 return f"Security Error: Git configuration key '{prefix}' is blocked."
-        elif tok == "config":
-            err = _check_git_config_subcommand(tokens, j)
-            if err:
-                return err
+
+    subcmd_idx = _git_subcommand_index(tokens, idx + 1)
+    if subcmd_idx is not None and tokens[subcmd_idx].lower() == "config":
+        return _check_git_config_subcommand(tokens, subcmd_idx)
     return None
 
 
@@ -287,14 +312,78 @@ class CheckedExe(NamedTuple):
     name: str
 
 
+_ENV_SHORT_FLAGS_WITH_ARG = frozenset({"u", "C", "a"})
+
+
 def _is_env_split_string_flag(token: str) -> bool:
     """Return True if ``token`` invokes ``env -S`` / ``--split-string``."""
     if token in ("-S", "--split-string") or token.startswith("--split-string="):
         return True
-    return token.startswith("-") and not token.startswith("--") and "S" in token[1:]
+    if token.startswith("-") and not token.startswith("--"):
+        for ch in token[1:]:
+            if ch == "S":
+                return True
+            if ch in _ENV_SHORT_FLAGS_WITH_ARG:
+                return False
+    return False
 
 
-def _resolve_exe(argv: list[str]) -> CheckedExe | str:
+def _extract_env_short_flag_arg(token: str) -> tuple[str, str | None] | None:
+    """Return ``(flag_char, attached_arg_or_None)`` for the first value-taking short flag in ``token``."""
+    if not token.startswith("-") or token.startswith("--"):
+        return None
+    for idx, ch in enumerate(token[1:], start=1):
+        if ch in _ENV_SHORT_FLAGS_WITH_ARG:
+            return ch, token[idx + 1 :] or None
+    return None
+
+
+def _check_env_wrapper_flags(wrapper_tokens: list[str], workspace_dir: str) -> str | None:
+    """Validate flags across all ``env`` wrapper layers (block -S and unsafe -C/--chdir)."""
+    i = 0
+    while i < len(wrapper_tokens):
+        token = wrapper_tokens[i]
+        if _is_env_split_string_flag(token):
+            return "Security Error: 'env -S/--split-string' is blocked."
+
+        chdir_path: str | None = None
+        if token in ("-C", "--chdir"):
+            if i + 1 < len(wrapper_tokens):
+                chdir_path = wrapper_tokens[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif token.startswith("--chdir="):
+            chdir_path = token.split("=", 1)[1]
+            i += 1
+        elif token in ("-u", "--unset", "-a", "--argv0"):
+            i += 2
+        else:
+            short = _extract_env_short_flag_arg(token)
+            if short is not None:
+                flag_ch, attached = short
+                if flag_ch == "C":
+                    if attached is not None:
+                        chdir_path = attached
+                        i += 1
+                    elif i + 1 < len(wrapper_tokens):
+                        chdir_path = wrapper_tokens[i + 1]
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 1 if attached is not None else 2
+            else:
+                i += 1
+
+        if chdir_path is not None:
+            err = _validate_target_path(chdir_path, workspace_dir, "Command 'env --chdir'")
+            if err:
+                return err
+    return None
+
+
+def _resolve_exe(argv: list[str], workspace_dir: str) -> CheckedExe | str:
     """Return the executable a command runs, or an error string.
 
     Identify the executable index and normalized name, then validate every
@@ -314,9 +403,9 @@ def _resolve_exe(argv: list[str]) -> CheckedExe | str:
         # Inspect tokens across all env wrapper layers (or the remainder of argv
         # when no wrapped command follows).
         wrapper_end = len(argv) if resolved.name == "env" else resolved.exe_idx
-        for token in argv[resolved.wrapper_idx + 1 : wrapper_end]:
-            if _is_env_split_string_flag(token):
-                return "Security Error: 'env -S/--split-string' is blocked."
+        err = _check_env_wrapper_flags(argv[resolved.wrapper_idx + 1 : wrapper_end], workspace_dir)
+        if err:
+            return err
 
     return CheckedExe(idx=resolved.exe_idx, name=resolved.name)
 
@@ -369,7 +458,7 @@ def _validate_single_argv(argv: list[str], workspace_dir: str) -> str | None:
         return err
 
     # Find the executable (skip leading FOO=bar env assignments)
-    exe = _resolve_exe(argv)
+    exe = _resolve_exe(argv, workspace_dir)
     if isinstance(exe, str):
         return exe
 
@@ -633,8 +722,9 @@ class SandboxedCommandRunner:
             return cwd_err
 
         cwd_path = Path(target_cwd).expanduser()
-        if not cwd_path.is_absolute():
-            target_cwd = str((Path(self.cfg.workspace_dir) / cwd_path).resolve())
+        target_cwd = (
+            str((Path(self.cfg.workspace_dir) / cwd_path).resolve()) if not cwd_path.is_absolute() else str(cwd_path)
+        )
 
         try:
             argv = shlex.split(command_line)

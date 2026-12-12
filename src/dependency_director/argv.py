@@ -12,7 +12,7 @@ command *is*; deciding whether that is allowed belongs to the caller.
 from pathlib import Path
 from typing import NamedTuple
 
-ENV_FLAGS_WITH_ARG = {"-u", "--unset"}
+ENV_FLAGS_WITH_ARG = {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}
 
 # git's own options, consumed before the subcommand. Those listed here take a
 # separate following argument, so the subcommand sits two tokens later.
