@@ -2,7 +2,10 @@
 
 import asyncio
 import logging
+import shutil
+import tempfile
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any, Never
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +14,12 @@ import pytest
 
 from dependency_director.config import Settings
 from dependency_director.github_client import GitHubAuthenticationError, GitHubClient
-from dependency_director.main import get_repositories, run_agent, run_agent_for_repo
+from dependency_director.main import (
+    _prepare_agent_environment,
+    get_repositories,
+    run_agent,
+    run_agent_for_repo,
+)
 
 
 @pytest.mark.asyncio
@@ -744,3 +752,111 @@ async def test_get_repositories_token_caching(github_token: str) -> None:
             assert "user/repos" in calls[3]
         finally:
             await client.close()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_without_settings_validates_sandbox_requirements(github_token: str) -> None:
+    """Direct run_agent() calls without pre-built settings must still validate sandbox requirements."""
+    with (
+        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.is_srt_available", return_value=False) as mock_srt,
+        patch("shutil.which", return_value=None),
+    ):
+        mock_settings = mock_settings_cls.return_value
+        mock_settings.gemini_api_key = "placeholder"
+        mock_settings.github_token = github_token
+        mock_settings.vertex = False
+        mock_settings.no_sandbox = False
+        with pytest.raises(SystemExit) as exc_info:
+            await run_agent(
+                "test-owner",
+                concurrency=1,
+                max_attempts=3,
+                repo="test-owner/repo",
+                dry_run=True,
+            )
+        assert exc_info.value.code == 1
+        mock_srt.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_with_settings_and_no_sandbox_does_not_mutate_or_bypass(
+    github_token: str,
+) -> None:
+    """Passing settings with no_sandbox=True + verify_all=True must exit(1) without mutating settings."""
+    caller_settings = Settings(
+        no_sandbox=False,
+        gemini_api_key="placeholder",
+        github_token=github_token,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo="test-owner/repo",
+            verify_all=True,
+            no_sandbox=True,
+            settings=caller_settings,
+        )
+    assert exc_info.value.code == 1
+    assert caller_settings.no_sandbox is False
+
+
+@pytest.mark.asyncio
+async def test_prepare_agent_environment_isolates_concurrent_workspaces(github_token: str) -> None:
+    """Two runs for the same repo must get distinct workspaces without deleting each other."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder"
+    settings.no_sandbox = True
+
+    ws1: str | None = None
+    ws2: str | None = None
+    try:
+        ws1, _, _ = await _prepare_agent_environment("test-owner/same-repo", settings, dry_run=True)
+        sentinel = Path(ws1) / "in-flight.txt"
+        await asyncio.to_thread(sentinel.write_text, "run-1")
+
+        ws2, _, _ = await _prepare_agent_environment("test-owner/same-repo", settings, dry_run=True)
+
+        assert ws1 != ws2
+        assert await asyncio.to_thread(Path(ws1).is_dir)
+        assert await asyncio.to_thread(Path(ws2).is_dir)
+        assert await asyncio.to_thread(sentinel.read_text) == "run-1"
+    finally:
+        for ws in (ws1, ws2):
+            if ws:
+                await asyncio.to_thread(shutil.rmtree, ws, True)
+
+
+@pytest.mark.asyncio
+async def test_prepare_agent_environment_cleans_up_workspace_on_setup_failure(
+    github_token: str,
+) -> None:
+    """If create_run_command_tool fails, _prepare_agent_environment must remove the temp dir."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder"
+    settings.no_sandbox = False
+
+    created: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        ws = real_mkdtemp(*args, **kwargs)
+        created.append(ws)
+        return ws
+
+    with (
+        patch("dependency_director.main.tempfile.mkdtemp", side_effect=tracking_mkdtemp),
+        patch(
+            "dependency_director.main.create_run_command_tool",
+            side_effect=OSError("sandbox init failed"),
+        ),
+        pytest.raises(OSError, match="sandbox init failed"),
+    ):
+        await _prepare_agent_environment("test-owner/failing-repo", settings, dry_run=True)
+
+    assert len(created) == 1
+    assert not await asyncio.to_thread(Path(created[0]).exists)

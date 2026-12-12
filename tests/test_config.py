@@ -215,14 +215,14 @@ async def test_repo_without_bot_prs_skips_workspace_and_sandbox_setup(
     settings.gemini_api_key = "placeholder-key"
     with (
         patch("dependency_director.main.create_run_command_tool") as mock_run_command_tool,
-        patch("dependency_director.main._prepare_workspace") as mock_prepare_workspace,
+        patch("dependency_director.main.tempfile.mkdtemp") as mock_mkdtemp,
     ):
         await run_agent_for_repo(
             repo="test-owner/test-repo",
             settings=settings,
             max_attempts=3,
         )
-    mock_prepare_workspace.assert_not_called()
+    mock_mkdtemp.assert_not_called()
     mock_run_command_tool.assert_not_called()
     mock_agent_class.assert_not_called()
 
@@ -453,35 +453,48 @@ def test_dry_run_push_guard_handles_unparseable_quoting() -> None:
 
 
 @pytest.mark.asyncio
-async def test_workspace_cleanup_on_start(
+async def test_workspace_isolated_and_cleaned_up(
     mock_agent_class: MagicMock,
     async_fs: type[AsyncFSHelper],
     github_token: str,
 ) -> None:
-    """Verify that run_agent_for_repo cleans up stale workspace directories."""
-    _ = mock_agent_class
+    """Verify run_agent_for_repo uses a unique workspace, preserves siblings, and cleans up on exit."""
     settings = Settings()
     settings.github_token = github_token
     settings.gemini_api_key = "placeholder-key"
     repo = "test-owner/test-repo"
     repo_hash = hashlib.sha256(repo.encode()).hexdigest()[:8]
-    workspace_dir = str(Path(tempfile.gettempdir()) / f"dependency-director-{repo_hash}")
-    await async_fs.mkdir(Path(workspace_dir) / "stale-clone")
-    stale_file = str(Path(workspace_dir) / "stale-clone" / "file.txt")
-    await async_fs.write_text(stale_file, "leftover")
-    assert await async_fs.exists(stale_file)
-    await run_agent_for_repo(
-        repo=repo,
-        settings=settings,
-        max_attempts=3,
-        dry_run=False,
-        auto_merge=False,
-        verify_all=False,
-        standalone_fix=False,
-        review_wait=0,
-    )
-    assert not await async_fs.exists(stale_file)
-    assert not await async_fs.exists(workspace_dir)
+    other_workspace = tempfile.mkdtemp(prefix=f"dependency-director-{repo_hash}-")
+    sibling_file = str(Path(other_workspace) / "in-use.txt")
+    await async_fs.write_text(sibling_file, "active run")
+    created_workspaces: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        ws = real_mkdtemp(*args, **kwargs)
+        created_workspaces.append(ws)
+        return ws
+
+    try:
+        with patch("dependency_director.main.tempfile.mkdtemp", side_effect=tracking_mkdtemp):
+            await run_agent_for_repo(
+                repo=repo,
+                settings=settings,
+                max_attempts=3,
+                dry_run=False,
+                auto_merge=False,
+                verify_all=False,
+                standalone_fix=False,
+                review_wait=0,
+            )
+        _ = mock_agent_class
+        assert len(created_workspaces) == 1
+        assert created_workspaces[0] != other_workspace
+        assert not await async_fs.exists(created_workspaces[0])
+        assert await async_fs.exists(sibling_file)
+    finally:
+        await async_fs.unlink(sibling_file)
+        await async_fs.rmdir(other_workspace)
 
 
 def test_bot_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:

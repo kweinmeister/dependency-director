@@ -8,7 +8,12 @@ import pytest
 from click.testing import CliRunner
 
 from dependency_director.github_client import GitHubNotFoundError
-from dependency_director.main import GITHUB_HOSTS, _validate_repo_accessibility, cli
+from dependency_director.main import (
+    GITHUB_HOSTS,
+    _check_sandbox_requirements,
+    _validate_repo_accessibility,
+    cli,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +65,8 @@ def test_cli_target_owner_repo(mock_run_agent: MagicMock) -> None:
             review_wait=0,
             hint=None,
             no_sandbox=False,
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -92,6 +99,8 @@ def test_cli_model_option(mock_run_agent: MagicMock) -> None:
             hint=None,
             no_sandbox=False,
             model="gemini-3.6-pro",
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -122,6 +131,8 @@ def test_cli_target_owner_only(mock_run_agent: MagicMock) -> None:
             review_wait=0,
             hint=None,
             no_sandbox=False,
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -176,6 +187,8 @@ def test_cli_target_formats(
             review_wait=0,
             hint=None,
             no_sandbox=False,
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -279,6 +292,8 @@ def test_cli_no_target_uses_env(mock_run_agent: MagicMock) -> None:
             review_wait=0,
             hint=None,
             no_sandbox=False,
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -341,6 +356,8 @@ def test_cli_all_overrides(mock_run_agent: MagicMock) -> None:
             review_wait=5,
             hint=None,
             no_sandbox=False,
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -385,6 +402,8 @@ def test_cli_short_flags_overrides(mock_run_agent: MagicMock) -> None:
             review_wait=5,
             hint=None,
             no_sandbox=False,
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -445,6 +464,8 @@ def test_cli_review_wait_default_from_env(mock_run_agent: MagicMock) -> None:
             review_wait=7,
             hint=None,
             no_sandbox=False,
+            settings=mock_settings,
+            _sandbox_validated=True,
         )
 
 
@@ -686,3 +707,49 @@ async def test_validate_repo_accessibility_exits_on_errors(
 
     assert exc_info.value.code == 1
     mock_client.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_srt_calls", "expected_no_sandbox_warnings"),
+    [
+        ([], 1, 0),
+        (["--no-sandbox"], 0, 1),
+    ],
+    ids=["sandboxed", "no-sandbox"],
+)
+def test_cli_runs_startup_checks_once(
+    github_token: str,
+    extra_args: list[str],
+    expected_srt_calls: int,
+    expected_no_sandbox_warnings: int,
+) -> None:
+    """Verify invoking cli loads Settings and runs sandbox checks (and warnings) only once."""
+    runner = CliRunner()
+    with (
+        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch(
+            "dependency_director.main._check_sandbox_requirements",
+            wraps=_check_sandbox_requirements,
+        ) as mock_check_sandbox,
+        patch("dependency_director.main.is_srt_available", return_value=True) as mock_srt,
+        patch("dependency_director.main._validate_repo_accessibility", new_callable=AsyncMock),
+        patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock) as mock_run_repo,
+    ):
+        mock_settings = mock_settings_cls.return_value
+        mock_settings.concurrency = 1
+        mock_settings.max_fix_attempts = 3
+        mock_settings.review_wait = 0
+        mock_settings.no_sandbox = False
+        mock_settings.vertex = False
+        mock_settings.gemini_api_key = "placeholder-key"
+        mock_settings.github_token = github_token
+
+        result = runner.invoke(cli, ["test-owner/some-repo", "--dry-run", *extra_args])
+
+        assert result.exit_code == 0
+        assert mock_settings_cls.call_count == 1
+        assert mock_check_sandbox.call_count == 1
+        assert mock_srt.call_count == expected_srt_calls
+        assert result.output.count("Running in --no-sandbox mode") == expected_no_sandbox_warnings
+        assert mock_settings.no_sandbox is bool(expected_no_sandbox_warnings)
+        mock_run_repo.assert_awaited_once()

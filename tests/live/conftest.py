@@ -65,19 +65,29 @@ def run_live(
     seeded: dict[str, Path] = {}
     preserved = tmp_path / "pushed.git"
 
-    def seeding_prepare(workspace_dir: str) -> None:
-        # Mirrors the production behaviour it replaces, then plants the clone
-        # so the agent finds the repository already checked out.
-        path = Path(workspace_dir)
-        if path.exists():
-            shutil.rmtree(path)
-        path.mkdir(parents=True, exist_ok=True)
+    orig_prepare = dd_main._prepare_agent_environment
+
+    async def seeding_prepare(
+        repo: str,
+        settings: Settings,
+        *,
+        dry_run: bool,
+    ) -> tuple[str, list[Any], Any]:
+        # Run the real environment setup, then plant the clone so the agent
+        # finds the repository already checked out.
+        workspace_tmp, policies, run_command = await orig_prepare(
+            repo,
+            settings,
+            dry_run=dry_run,
+        )
+        path = Path(workspace_tmp)
         seeded["workspace"] = path
         seeded["bare"], seeded["checkout"] = seed_workspace_clone(
             path,
             scenario_repo.bare,
             REPO_NAME,
         )
+        return workspace_tmp, policies, run_command
 
     def preserving_cleanup(workspace_dir: str) -> None:
         # The run deletes its workspace on the way out, which would take the
@@ -102,7 +112,7 @@ def run_live(
         kwargs.update(overrides)
         with (
             patch.object(dd_main, "GitHubClient", return_value=fake),
-            patch.object(dd_main, "_prepare_workspace", side_effect=seeding_prepare),
+            patch.object(dd_main, "_prepare_agent_environment", side_effect=seeding_prepare),
             patch.object(dd_main, "_cleanup_workspace", side_effect=preserving_cleanup),
         ):
             await dd_main.run_agent_for_repo(REPO, live_settings, **kwargs)
