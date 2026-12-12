@@ -579,14 +579,74 @@ async def test_github_client_comment_on_pr(github_token: str) -> None:
 @pytest.mark.asyncio
 async def test_github_client_get_pr_reviews(github_token: str) -> None:
     """Verify GitHub client retrieves PR reviews correctly."""
-    mock_response = MagicMock()
-    mock_response.json.return_value = [{"state": "APPROVED"}]
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = mock_response
-        c = GitHubClient(token=github_token)
-        reviews = await c.get_pr_reviews("o", "r", 1)
-        assert len(reviews) == 1
-        await c.close()
+    client, _ = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json=[{"state": "APPROVED"}]),
+            httpx_mod.Response(200, json=[]),
+        ],
+        token=github_token,
+    )
+    try:
+        reviews = await client.get_pr_reviews("o", "r", 1)
+    finally:
+        await client.close()
+    assert len(reviews) == 1
+    assert reviews[0]["state"] == "APPROVED"
+
+
+@pytest.mark.asyncio
+async def test_github_client_get_pr_reviews_paginates(github_token: str) -> None:
+    """Verify GitHubClient.get_pr_reviews hits pulls/{n}/reviews and collects all pages."""
+    responses = [
+        httpx_mod.Response(200, json=[{"id": 1, "state": "COMMENTED"}]),
+        httpx_mod.Response(200, json=[{"id": 2, "state": "APPROVED"}]),
+        httpx_mod.Response(200, json=[]),
+    ]
+    client, transport = make_client_with_responses(responses, token=github_token)
+    try:
+        reviews = await client.get_pr_reviews("owner", "repo", 42)
+    finally:
+        await client.close()
+
+    assert [r["id"] for r in reviews] == [1, 2]
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    assert all(req.url.path == "/repos/owner/repo/pulls/42/reviews" for req in requests)
+    assert [req.url.params["page"] for req in requests] == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_github_client_check_repo_accessible(github_token: str) -> None:
+    """Verify check_repo_accessible validates params, hits /repos/{owner}/{repo}, and retries rate limits."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(429, headers={"Retry-After": "1"}),
+            httpx_mod.Response(200, json={"full_name": "owner/repo"}),
+        ],
+        token=github_token,
+    )
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            await client.check_repo_accessible("owner", "repo")
+    finally:
+        await client.close()
+
+    mock_sleep.assert_awaited_once_with(1.0)
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    assert len(requests) == 2
+    assert all(req.url.path == "/repos/owner/repo" for req in requests)
+
+
+@pytest.mark.asyncio
+async def test_github_client_check_repo_accessible_invalid_params(github_token: str) -> None:
+    """Verify check_repo_accessible rejects invalid owner or repo names before issuing a request."""
+    client = GitHubClient(token=github_token)
+    try:
+        with pytest.raises(ValueError, match="Invalid owner name"):
+            await client.check_repo_accessible("../bad", "repo")
+        with pytest.raises(ValueError, match="Invalid repository name"):
+            await client.check_repo_accessible("owner", "bad/repo")
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -648,11 +708,14 @@ async def test_github_client_parameter_validation_denied(github_token: str) -> N
 
 @pytest.mark.asyncio
 async def test_github_client_fail_fast_401() -> None:
-    """Verify GitHub client fails fast on authentication errors."""
+    """Verify GitHub client fails fast on authentication errors and references GITHUB_TOKEN."""
     c = make_client_with_status(401, "https://api.github.com/repos/owner/repo/pulls/1")
     with pytest.raises(GitHubAuthenticationError) as exc_info:
         await c.get_pr_author("owner", "repo", 1)
-    assert "GitHub API error 401" in str(exc_info.value)
+    msg = str(exc_info.value)
+    assert "GitHub API error 401" in msg
+    assert "GITHUB_TOKEN" in msg
+    assert "DEPDIRECTOR_GITHUB_TOKEN" not in msg
     await c.close()
 
 
@@ -791,6 +854,32 @@ async def test_repository_listing_retries_a_rate_limited_page(github_token: str)
     mock_sleep.assert_awaited_once_with(3.0)
     assert transport.handle_async_request.await_count == 4
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_github_client_org_repositories_pagination_uses_type_sources(github_token: str) -> None:
+    """Verify org repo fallback keeps type=sources on page 1 and all subsequent pages."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "not-my-org"}),
+            httpx_mod.Response(404, json={"message": "Not Found"}),
+            httpx_mod.Response(200, json=[{"name": "org-repo-1", "fork": False}]),
+            httpx_mod.Response(200, json=[{"name": "org-repo-2", "fork": False}]),
+            httpx_mod.Response(200, json=[]),
+        ],
+        token=github_token,
+    )
+    try:
+        repos = await client.get_repositories("my-org")
+    finally:
+        await client.close()
+
+    assert repos == ["my-org/org-repo-1", "my-org/org-repo-2"]
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    org_requests = [req for req in requests if req.url.path == "/orgs/my-org/repos"]
+    assert len(org_requests) == 3
+    assert [req.url.params["page"] for req in org_requests] == ["1", "2", "3"]
+    assert all(req.url.params["type"] == "sources" for req in org_requests)
 
 
 # --- wait_for_ci tests (TDD) ---

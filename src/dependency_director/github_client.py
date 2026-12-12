@@ -178,7 +178,7 @@ class GitHubClient:
 
                 msg = f"GitHub API error {response.status_code} on {response.url}"
                 if response.status_code == HTTPStatus.UNAUTHORIZED:
-                    msg += " - Unauthorized. Please verify your DEPDIRECTOR_GITHUB_TOKEN."
+                    msg += " - Unauthorized. Please verify your GITHUB_TOKEN."
                     raise GitHubAuthenticationError(msg)
                 if response.status_code == HTTPStatus.FORBIDDEN:
                     msg += " - Forbidden/Rate Limited. Please verify your token scopes and rate limits."
@@ -408,6 +408,10 @@ class GitHubClient:
             return None
         return PullRequest.model_validate(data[0])
 
+    async def check_repo_accessible(self, owner: str, repo: str) -> None:
+        """Verify that a repository exists and is accessible with the current token."""
+        await self._get("", owner, repo)
+
     async def get_default_branch(self, owner: str, repo: str) -> str:
         """Fetch the repository's default branch, falling back to ``main``."""
         response = await self._get("", owner, repo)
@@ -438,8 +442,7 @@ class GitHubClient:
         pr_number: int,
     ) -> list[dict[str, Any]]:
         """Fetch all reviews and comments on a pull request."""
-        response = await self._get(f"pulls/{pr_number}/reviews", owner, repo)
-        return cast("list[dict[str, Any]]", response.json())
+        return [r async for r in self._list_paginated(f"pulls/{pr_number}/reviews", owner, repo)]
 
     async def get_pr_details(
         self,
@@ -709,6 +712,8 @@ class GitHubClient:
     ) -> tuple[bool, str, list[dict[str, Any]]]:
         if is_authenticated_user:
             url = f"{endpoint_prefix}?affiliation=owner&per_page=100&page={page}"
+        elif "/orgs/" in endpoint_prefix:
+            url = f"{endpoint_prefix}?type=sources&per_page=100&page={page}"
         else:
             url = f"{endpoint_prefix}?type=owner&per_page=100&page={page}"
 
@@ -735,13 +740,10 @@ class GitHubClient:
                 not is_authenticated_user
                 and status_code == HTTPStatus.NOT_FOUND
                 and page == 1
-                and "users" in endpoint_prefix
+                and "/users/" in endpoint_prefix
             ):
                 endpoint_prefix = f"https://api.github.com/orgs/{owner}/repos"
-                url = f"{endpoint_prefix}?type=sources&per_page=100&page={page}"
-                response = await self._send_with_backoff(functools.partial(self.client.get, url, headers=self.headers))
-                response.raise_for_status()
-                return is_authenticated_user, endpoint_prefix, response.json()
+                return await self._fetch_repos_page(owner, endpoint_prefix, page, is_authenticated_user=False)
             raise
 
     async def get_repositories(self, owner: str) -> list[str]:
