@@ -89,14 +89,6 @@ async def get_repositories(owner: str, token: str) -> list[str]:
         await client.close()
 
 
-def _prepare_workspace(workspace_dir: str) -> None:
-    """Prepare a clean workspace directory synchronously."""
-    path = Path(workspace_dir)
-    if path.exists():
-        shutil.rmtree(path)
-    path.mkdir(parents=True, exist_ok=True)
-
-
 def _cleanup_workspace(workspace_dir: str) -> None:
     """Clean up a workspace directory synchronously."""
     path = Path(workspace_dir)
@@ -238,9 +230,11 @@ async def _prepare_agent_environment(
 
     repo_hash = hashlib.sha256(repo.encode()).hexdigest()[:8]
     workspace_tmp = str(
-        Path(tempfile.gettempdir()) / f"dependency-director-{repo_hash}",
+        await asyncio.to_thread(
+            tempfile.mkdtemp,
+            prefix=f"dependency-director-{repo_hash}-",
+        ),
     )
-    await asyncio.to_thread(_prepare_workspace, workspace_tmp)
 
     # srt only sandboxes run_command_sandboxed. The SDK's own view/edit/create
     # file tools bypass it, so under allow("*") they can reach any path on the
@@ -499,6 +493,15 @@ async def _validate_repo_accessibility(repo: str, token: str | None) -> None:
         await client.close()
 
 
+def _load_and_validate_settings(*, verify_all: bool, no_sandbox: bool) -> Settings:
+    """Load settings, apply the --no-sandbox override, and validate sandbox requirements."""
+    settings = Settings()
+    if no_sandbox:
+        settings.no_sandbox = True
+    _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
+    return settings
+
+
 async def run_agent(
     owner: str,
     concurrency: int,
@@ -514,14 +517,20 @@ async def run_agent(
     hint: str | None = None,
     no_sandbox: bool = False,
     model: str | None = None,
+    settings: Settings | None = None,
+    _sandbox_validated: bool = False,
 ) -> None:
     """Run dependency-director triage and patch execution across repositories."""
     click.secho("⚙️  Initializing dependency-director configuration...", fg="cyan")
-    settings = Settings()
-    if no_sandbox:
-        settings.no_sandbox = True
+    if settings is None:
+        settings = _load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
+    else:
+        if no_sandbox and not settings.no_sandbox:
+            settings = settings.model_copy(update={"no_sandbox": True})
+            _sandbox_validated = False
+        if not _sandbox_validated:
+            _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
 
-    _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
     _check_api_keys(settings)
 
     if not settings.github_token:
@@ -839,10 +848,7 @@ def cli(
     If omitted, uses DEPDIRECTOR_OWNER from env.
     """
     print_banner()
-    settings = Settings()
-
-    no_sandbox_val = no_sandbox or settings.no_sandbox
-    _check_sandbox_requirements(verify_all=verify_all, no_sandbox=no_sandbox_val)
+    settings = _load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
     owner, repo = _resolve_target(target, settings.owner)
 
     concurrency_val = concurrency if concurrency is not None else settings.concurrency
@@ -858,7 +864,9 @@ def cli(
             "fix_base": fix_base,
             "review_wait": review_wait_val,
             "hint": hint,
-            "no_sandbox": no_sandbox_val,
+            "no_sandbox": settings.no_sandbox,
+            "settings": settings,
+            "_sandbox_validated": True,
         }
         if model is not None:
             run_kwargs["model"] = model
