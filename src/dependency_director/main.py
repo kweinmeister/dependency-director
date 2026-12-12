@@ -487,10 +487,8 @@ async def _validate_repo_accessibility(repo: str, token: str | None) -> None:
     owner_name, repo_name = repo.split("/", 1)
     client = GitHubClient(token=token)
     try:
-        url = f"https://api.github.com/repos/{owner_name}/{repo_name}"
-        response = await client.client.get(url, headers=client.headers)
-        response.raise_for_status()
-    except (httpx.HTTPError, GitHubClientError) as e:
+        await client.check_repo_accessible(owner_name, repo_name)
+    except (httpx.HTTPError, GitHubClientError, ValueError) as e:
         click.secho(
             f"❌ Failed to access repository '{repo}': {e}",
             fg="red",

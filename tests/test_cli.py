@@ -3,10 +3,12 @@
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
-from dependency_director.main import GITHUB_HOSTS, cli
+from dependency_director.github_client import GitHubNotFoundError
+from dependency_director.main import GITHUB_HOSTS, _validate_repo_accessibility, cli
 
 
 @pytest.fixture(autouse=True)
@@ -642,3 +644,45 @@ def test_cli_fix_base_reaches_run_agent() -> None:
     with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run:
         CliRunner().invoke(cli, ["owner/repo", "--dry-run", "--fix-base"])
     assert mock_run.call_args.kwargs["fix_base"] is True
+
+
+@pytest.mark.asyncio
+async def test_validate_repo_accessibility_uses_github_client(github_token: str) -> None:
+    """Verify _validate_repo_accessibility delegates to GitHubClient.check_repo_accessible."""
+    mock_client = MagicMock()
+    mock_client.check_repo_accessible = AsyncMock()
+    mock_client.close = AsyncMock()
+    with patch("dependency_director.main.GitHubClient", return_value=mock_client) as mock_cls:
+        await _validate_repo_accessibility("owner/repo", github_token)
+
+    mock_cls.assert_called_once_with(token=github_token)
+    mock_client.check_repo_accessible.assert_awaited_once_with("owner", "repo")
+    mock_client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        GitHubNotFoundError("GitHub API error 404"),
+        httpx.ConnectError("network down"),
+        ValueError("Invalid owner name: '../bad'"),
+    ],
+    ids=["github-client-error", "httpx-error", "value-error"],
+)
+async def test_validate_repo_accessibility_exits_on_errors(
+    error: Exception,
+    github_token: str,
+) -> None:
+    """Verify _validate_repo_accessibility exits cleanly and closes the client on failure."""
+    mock_client = MagicMock()
+    mock_client.check_repo_accessible = AsyncMock(side_effect=error)
+    mock_client.close = AsyncMock()
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        await _validate_repo_accessibility("owner/repo", github_token)
+
+    assert exc_info.value.code == 1
+    mock_client.close.assert_awaited_once()
