@@ -422,6 +422,7 @@ depdirector --help
 | `-w, --review-wait`  | Minutes to wait for review comments after pushing a fix (overrides env).                                     |
 | `-H, --hint`         | Extra context appended to the agent prompt (e.g. skip a PR or supply target guidance).                       |
 | `--no-sandbox`       | Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).         |
+| `--model`            | Gemini model identifier override (defaults to `DEPDIRECTOR_MODEL` / `gemini-4-hydrogen`).                    |
 
 <!-- markdownlint-enable MD013 MD060 -->
 

@@ -667,7 +667,8 @@ def _check_sandbox_requirements(*, verify_all: bool, no_sandbox: bool) -> None:
 
     if no_sandbox:
         click.secho(
-            "⚠️ Warning: Running in --no-sandbox mode. Commands will run with host privileges.",
+            "⚠️ Warning: Running in --no-sandbox mode. "
+            "Restricted to GitHub-only API operations (no shell command execution).",
             fg="yellow",
         )
 
@@ -778,12 +779,14 @@ def _resolve_target(target: str | None, default_owner: str | None) -> tuple[str,
     "--verify-all",
     "-v",
     is_flag=True,
-    help="Always verify fixes locally by executing tests, even if bot-authored verification succeeded.",
+    help="Force local test verification of all PRs, including green ones, before merging.",
 )
 @click.option(
     "--standalone-fix",
     is_flag=True,
-    help="Run in standalone fix mode (bypasses dependency checker and attempts directly).",
+    help=(
+        "Create fixes on a new branch with a separate PR instead of pushing to the original dependency update branch."
+    ),
 )
 @click.option(
     "--fix-base",
@@ -810,7 +813,7 @@ def _resolve_target(target: str | None, default_owner: str | None) -> tuple[str,
 @click.option(
     "--no-sandbox",
     is_flag=True,
-    help="Disable sandbox-runtime (srt) sandboxing (runs with host privileges).",
+    help="Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).",
 )
 @click.option(
     "--model",
