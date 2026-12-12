@@ -1278,3 +1278,40 @@ def test_co_upgrade_dry_run_example_includes_system_flag(
     """uv pip install --dry-run needs --system when run before a local .venv exists."""
     workflow = _section_content(instructions, "workflow")
     assert "uv pip install --dry-run --system" in workflow
+
+
+# --- Prompt-seeded bot PRs, pre-merge base CI check, and shell operator guardrails ---
+
+
+@pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
+def test_workflow_uses_presupplied_bot_prs_without_redundant_list_call(no_sandbox: bool) -> None:
+    """Step 1 should use bot PRs seeded in the prompt and only fall back to list_bot_prs if absent."""
+    workflow = _section_content(_get_instructions(no_sandbox=no_sandbox), "workflow")
+    step1 = workflow.split("\n", 1)[0].lower()
+    assert "provided in the prompt" in step1
+    assert "only call 'list_bot_prs(owner, repo)' if not already provided" in step1
+
+
+def test_workflow_checks_base_ci_before_green_merges_when_red_prs_exist(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """When RED PRs exist, base CI must be checked before GREEN merges put base_ref into PENDING."""
+    workflow = _section_content(instructions, "workflow")
+    assert workflow.index("get_branch_ci_status") < workflow.index("merge_bot_pr")
+    step2 = workflow[: workflow.index("3. Process PRs")]
+    assert "get_branch_ci_status(owner, repo, base_ref)" in step2
+    assert "base_ref targeted by those RED PRs" in step2
+    assert "BEFORE merging any GREEN PRs" in step2
+    assert "PENDING" in step2
+    assert "reuse that pre-merge verdict" in step2
+
+
+def test_guardrails_document_shell_operator_restrictions(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Sandboxed guardrails must warn that ';', '|', and '&' are blocked while '&&' and '||' work."""
+    guardrails = _section_content(instructions, "guardrails")
+    assert "';', '|', '&'" in guardrails
+    assert "blocked by 'run_command_sandboxed'" in guardrails
+    assert "'&&' and '||'" in guardrails
+    assert "piping" in guardrails.lower()

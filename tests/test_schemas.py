@@ -441,3 +441,33 @@ def test_commit_response_github_login(raw_commit: dict[str, object], expected_lo
     """Verify CommitResponse.github_login extracts top-level GitHub login or defaults to empty string."""
     parsed = CommitResponse.model_validate(raw_commit)
     assert parsed.github_login == expected_login
+
+
+def test_bot_pr_list_from_pull_requests() -> None:
+    """Verify BotPrList.from_pull_requests projects inbound PullRequest models to compact summaries."""
+    prs = [
+        PullRequest.model_validate(
+            {
+                "number": 7,
+                "title": "Bump pytest from 9.1.0 to 9.2.0",
+                "user": {"login": "dependabot[bot]"},
+                "created_at": "2026-06-08T00:00:00Z",
+                "base": {"ref": "develop"},
+                "head": {"ref": "dependabot/pip/pytest-9.2.0"},
+            },
+        ),
+    ]
+
+    result = BotPrList.from_pull_requests(prs)
+
+    assert result.count == 1
+    assert result.bot_prs == [
+        BotPrSummary(
+            number=7,
+            title="Bump pytest from 9.1.0 to 9.2.0",
+            author="dependabot[bot]",
+            created_at="2026-06-08T00:00:00Z",
+            base_ref="develop",
+            head_ref="dependabot/pip/pytest-9.2.0",
+        ),
+    ]

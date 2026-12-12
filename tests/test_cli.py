@@ -1,5 +1,6 @@
 """Tests for the dependency-director command-line interface."""
 
+import json
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7,13 +8,16 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
+from dependency_director.config import Settings
 from dependency_director.github_client import GitHubNotFoundError
 from dependency_director.main import (
     GITHUB_HOSTS,
+    _build_agent_prompt,
     _check_sandbox_requirements,
     _validate_repo_accessibility,
     cli,
 )
+from dependency_director.schemas import PullRequest
 
 
 @pytest.fixture(autouse=True)
@@ -753,3 +757,63 @@ def test_cli_runs_startup_checks_once(
         assert result.output.count("Running in --no-sandbox mode") == expected_no_sandbox_warnings
         assert mock_settings.no_sandbox is bool(expected_no_sandbox_warnings)
         mock_run_repo.assert_awaited_once()
+
+
+def test_build_agent_prompt_seeds_bot_prs_json() -> None:
+    """_build_agent_prompt embeds serialized BotPrList JSON when bot_prs is provided."""
+    settings = Settings()
+    prs = [
+        PullRequest.model_validate(
+            {
+                "number": 42,
+                "title": "Bump ruff from 0.8.0 to 0.9.0",
+                "user": {"login": "dependabot[bot]"},
+                "created_at": "2026-06-08T00:00:00Z",
+                "base": {"ref": "main"},
+                "head": {"ref": "dependabot/pip/ruff-0.9.0"},
+            },
+        ),
+    ]
+
+    prompt = _build_agent_prompt(
+        "test-owner",
+        "test-repo",
+        settings,
+        "/tmp/ws",
+        dry_run=False,
+        hint=None,
+        bot_prs=prs,
+    )
+
+    assert "Initial open bot PRs" in prompt
+    json_blob = prompt.split("Initial open bot PRs (equivalent to list_bot_prs):\n", 1)[1]
+    parsed = json.loads(json_blob)
+    assert parsed == {
+        "bot_prs": [
+            {
+                "number": 42,
+                "title": "Bump ruff from 0.8.0 to 0.9.0",
+                "author": "dependabot[bot]",
+                "created_at": "2026-06-08T00:00:00Z",
+                "base_ref": "main",
+                "head_ref": "dependabot/pip/ruff-0.9.0",
+            },
+        ],
+        "count": 1,
+    }
+
+
+def test_build_agent_prompt_omits_bot_prs_when_none() -> None:
+    """_build_agent_prompt omits the initial bot PRs block when bot_prs is None."""
+    settings = Settings()
+    prompt = _build_agent_prompt(
+        "test-owner",
+        "test-repo",
+        settings,
+        "/tmp/ws",
+        dry_run=False,
+        hint=None,
+    )
+
+    assert "Initial open bot PRs" not in prompt
+    assert '"bot_prs"' not in prompt

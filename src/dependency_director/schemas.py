@@ -18,7 +18,7 @@ strings with no schema, and validating them would be ceremony.
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Self
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
@@ -344,6 +344,22 @@ class BotPrList(BaseModel):
 
     bot_prs: list[BotPrSummary]
     count: int
+
+    @classmethod
+    def from_pull_requests(cls, prs: Sequence[PullRequest]) -> Self:
+        """Build a compact outbound PR list from inbound ``PullRequest`` models."""
+        summaries = [
+            BotPrSummary(
+                number=pr.number,
+                title=pr.title,
+                author=pr.author,
+                created_at=pr.created_at,
+                base_ref=pr.base.ref,
+                head_ref=pr.head.ref,
+            )
+            for pr in prs
+        ]
+        return cls(bot_prs=summaries, count=len(summaries))
 
 
 class OpenPrSummary(BaseModel):
