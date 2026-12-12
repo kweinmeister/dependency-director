@@ -396,6 +396,8 @@ def test_dry_run_git_push_substring() -> None:
         ("env -u SSH_AUTH_SOCK git push origin main", True),
         ("env -- git push origin main", True),
         ("/usr/bin/env GIT_TERMINAL_PROMPT=0 git push origin main", True),
+        ("env env git push origin main", True),
+        ("env FOO=1 env BAR=2 git push origin main", True),
         # --- Bare KEY=val prefixes ---
         ("GIT_AUTHOR_NAME=x git push origin main", True),
         ("A=1 B=2 git push origin main", True),

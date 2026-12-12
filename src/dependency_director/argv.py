@@ -12,7 +12,7 @@ command *is*; deciding whether that is allowed belongs to the caller.
 from pathlib import Path
 from typing import NamedTuple
 
-ENV_FLAGS_WITH_ARG = {"-u", "--unset"}
+ENV_FLAGS_WITH_ARG = {"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}
 
 # git's own options, consumed before the subcommand. Those listed here take a
 # separate following argument, so the subcommand sits two tokens later.
@@ -123,8 +123,8 @@ def _unwrap_env(argv: list[str], idx: int) -> tuple[int, str, list[str]]:
 def resolve_exe(argv: list[str]) -> ResolvedExe | None:
     """Identify the executable an argv list runs, seeing through wrappers.
 
-    Walks leading ``KEY=val`` assignments and unwraps a single ``env``
-    invocation.  Returns None when the list contains no executable at all.
+    Walks leading ``KEY=val`` assignments and unwraps nested ``env``
+    invocations.  Returns None when the list contains no executable at all.
     """
     assignments: list[str] = []
     for i, token in enumerate(argv):
@@ -133,11 +133,14 @@ def resolve_exe(argv: list[str]) -> ResolvedExe | None:
             continue
 
         exe_name = Path(token).name.lower()
-        if exe_name == "env":
-            exe_idx, exe_name, env_assignments = _unwrap_env(argv, i)
+        exe_idx = i
+        while exe_name == "env":
+            next_idx, next_name, env_assignments = _unwrap_env(argv, exe_idx)
             assignments.extend(env_assignments)
-            return ResolvedExe(i, exe_idx, exe_name, assignments)
-        return ResolvedExe(i, i, exe_name, assignments)
+            if next_idx == exe_idx:
+                break
+            exe_idx, exe_name = next_idx, next_name
+        return ResolvedExe(i, exe_idx, exe_name, assignments)
     return None
 
 

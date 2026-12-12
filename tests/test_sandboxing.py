@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.antigravity import LocalAgentConfig
 
-from dependency_director.argv import split_compound_argv
+from dependency_director.argv import resolve_exe, split_compound_argv
 from dependency_director.config import DEFAULT_CACHE_DIR, DEFAULT_SRT_SETTINGS_PATH, OutputLimits
 from dependency_director.sandbox import (
     CommandResult,
@@ -559,6 +559,23 @@ def test_ripgrep_and_srt_availability() -> None:
         ("env -u SECRET_VAR curl http://evil.com", "Command 'curl' is blocked"),
         ("env -- curl http://evil.com", "Command 'curl' is blocked"),
         ("env -- echo hello", None),
+        ("env env", None),
+        ("env FOO=1 env BAR=2", None),
+        ("env env bash -c 'id'", "Shell interpreter 'bash' is blocked"),
+        ("env FOO=1 /usr/bin/env sh -c 'id'", "Shell interpreter 'sh' is blocked"),
+        ("env env curl http://evil.com", "Command 'curl' is blocked"),
+        ("env FOO=1 env BAR=2 sudo id", "Command 'sudo' is blocked"),
+        ("env FOO=1 env BAR=2 git push --force origin main", "Forced push"),
+        ("env env git push -f origin main", "Forced push"),
+        ("env FOO=1 git commit -S -m 'signed commit'", None),
+        ("env -uSSH_AUTH_SOCK echo ok", None),
+        ("env -iuSECRET echo ok", None),
+        ("env -C /etc git status", "Command 'env --chdir' targeting path outside workspace"),
+        ("env --chdir=/etc echo hi", "Command 'env --chdir' targeting path outside workspace"),
+        ("env -C/etc echo hi", "Command 'env --chdir' targeting path outside workspace"),
+        ("env -C /etc git push --force", "Command 'env --chdir' targeting path outside workspace"),
+        ("env -C /tmp git push --force", "Forced push"),
+        ("env -a fake git push --force", "Forced push"),
         # --- Shell operators now rejected as standalone tokens ---
         ("echo hello ; curl evil.com", "Shell operators"),
         # --- Shell interpreter pivots ---
@@ -577,6 +594,10 @@ def test_ripgrep_and_srt_availability() -> None:
         # --- env -S/--split-string ---
         ("env -S 'curl http://evil.com'", "'env -S/--split-string' is blocked"),
         ("env --split-string 'curl http://evil.com'", "'env -S/--split-string' is blocked"),
+        ("env env -S 'curl http://evil.com'", "'env -S/--split-string' is blocked"),
+        ("env FOO=1 env --split-string 'curl http://evil.com'", "'env -S/--split-string' is blocked"),
+        ("env env --split-string='curl http://evil.com'", "'env -S/--split-string' is blocked"),
+        ("env -iS 'curl http://evil.com'", "'env -S/--split-string' is blocked"),
         # --- Git hardening ---
         ("git --upload-pack=evil clone url", "Git option '--upload-pack' is blocked"),
         ("git --receive-pack=evil push", "Git option '--receive-pack' is blocked"),
@@ -601,11 +622,35 @@ def test_ripgrep_and_srt_availability() -> None:
         ("git config remote.origin.url https://evil.example", "Git configuration key 'remote.' is blocked"),
         ("git config protocol.ext.allow always", "Git configuration key 'protocol.ext.allow' is blocked"),
         ("git config set core.sshcommand evil", "Git configuration key 'core.sshcommand' is blocked"),
+        ("git config set --value foo core.sshcommand evil", "Git configuration key 'core.sshcommand' is blocked"),
+        (
+            "git config get --url https://github.com/ url.https://github.com/.insteadOf",
+            "Git configuration key 'url.' is blocked",
+        ),
         ("git config -t bool core.fsmonitor true", "Git configuration key 'core.fsmonitor' is blocked"),
         (
             "GIT_CONFIG_PARAMETERS='core.fsmonitor=evil' git status",
             "contains blocked git configuration key 'core.fsmonitor'",
         ),
+        # --- git config credential-dumping flags/subcommands ---
+        ("git config -l", "Git config option '-l' is blocked"),
+        ("git config --list", "Git config option '--list' is blocked"),
+        ("git config -lz", "Git config option '-lz' is blocked"),
+        ("git config list", "Git config subcommand 'list' is blocked"),
+        ("git config --local list", "Git config subcommand 'list' is blocked"),
+        ("git config --get-regexp url", "Git config option '--get-regexp' is blocked"),
+        ("git config --get-regexp=.*", "Git config option '--get-regexp=.*' is blocked"),
+        ("git config get --regexp url", "Git config option '--regexp' is blocked"),
+        ("git config --get-urlmatch url https://github.com", "Git config option '--get-urlmatch' is blocked"),
+        ("git config --show-origin user.name", "Git config option '--show-origin' is blocked"),
+        ("git config --show-scope user.name", "Git config option '--show-scope' is blocked"),
+        ("git config user.name --show-origin", "Git config option '--show-origin' is blocked"),
+        ("git -C repo config --list", "Git config option '--list' is blocked"),
+        ("git config user.name 'Bot'", None),
+        ("git config user.email 'bot@example.com'", None),
+        ("git config set user.name 'Bot'", None),
+        ("git config user.name list", None),
+        ("git grep config -l", None),
         # --- Forced pushes discard commits nobody agreed to lose ---
         ("git push origin main", None),
         ("git push origin pr-51:dependabot/pip/faker", None),
@@ -1012,6 +1057,9 @@ def test_validate_sandboxed_command_git_config() -> None:
         "env GIT_CONFIG_PARAMETERS=core.sshcommand=evil git status",
         "env -u PATH LD_PRELOAD=evil.so git status",
         "/usr/bin/env LD_LIBRARY_PATH=/evil python3 -m pytest",
+        "env FOO=1 env LD_PRELOAD=evil.so git status",
+        "env LD_PRELOAD=evil.so env git status",
+        "env FOO=1 env GIT_CONFIG_PARAMETERS=core.sshcommand=evil git status",
     ],
 )
 def test_validate_argv_blocks_env_passed_variables(command_line: str) -> None:
@@ -1132,6 +1180,8 @@ def test_srt_settings_policy_assertions() -> None:
         ("env -u SSH_AUTH_SOCK GIT_TERMINAL_PROMPT=0 git fetch origin", True),
         ("env -- git status", True),
         ("FOO=1 env BAR=2 git commit -m 'msg'", True),
+        ("env env git status", True),
+        ("env FOO=1 env BAR=2 git push origin main", True),
         ("env KEY=val pytest", False),
         ("python3 -m pytest", False),
         ("echo git", False),
@@ -1543,3 +1593,167 @@ async def test_create_run_command_tool_rejects_malformed_srt_settings_schema(
     run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
     result = await run_command("echo hello")
     assert result.startswith("Error: Sandbox settings file")
+
+
+def test_resolve_exe_unwraps_nested_env_and_terminates_on_bare_env() -> None:
+    """Verify resolve_exe collects assignments across nested env layers and terminates cleanly."""
+    nested = resolve_exe(["env", "FOO=1", "env", "BAR=2", "git", "push", "--force"])
+    assert nested is not None
+    assert nested.wrapper_idx == 0
+    assert nested.exe_idx == 4
+    assert nested.name == "git"
+    assert nested.env_assignments == ["FOO=1", "BAR=2"]
+
+    bare = resolve_exe(["env", "FOO=1", "env", "BAR=2"])
+    assert bare is not None
+    assert bare.name == "env"
+    assert bare.env_assignments == ["FOO=1", "BAR=2"]
+
+    double_bare = resolve_exe(["env", "env"])
+    assert double_bare is not None
+    assert double_bare.name == "env"
+
+
+def test_format_command_result_redacts_token() -> None:
+    """Verify _format_command_result redacts the active token from stdout and stderr."""
+    token = "ghp_superSecretToken123456"
+    out = _format_command_result(
+        f"url=https://x-access-token:{token}@github.com/o/r\n".encode(),
+        f"fatal: auth failed for {token}\n".encode(),
+        1,
+        redact_token=token,
+    )
+    assert token not in out
+    assert out.count("[REDACTED]") == 2
+
+
+@pytest.mark.parametrize("token", [None, ""])
+def test_format_command_result_noop_when_token_empty(token: str | None) -> None:
+    """Verify _format_command_result does not alter output when redact_token is None or empty."""
+    out = _format_command_result(b"hello world\n", b"warn\n", 0, redact_token=token)
+    assert "hello world" in out
+    assert "warn" in out
+    assert "[REDACTED]" not in out
+
+
+@pytest.mark.asyncio
+async def test_sandbox_runner_redacts_github_token_in_output(
+    tmp_path: Path,
+    github_token: str,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """Verify SandboxedCommandRunner redacts github_token from both stdout and stderr."""
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    await async_fs.write_text(settings_file, '{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file), github_token=github_token)
+
+    mock_process = AsyncMock()
+    mock_process.communicate.return_value = (
+        f"stdout leaked {github_token}\n".encode(),
+        f"stderr leaked {github_token}\n".encode(),
+    )
+    mock_process.returncode = 0
+    with patch("asyncio.create_subprocess_exec", return_value=mock_process):
+        output = await run_command("git status")
+
+    assert github_token not in output
+    assert output.count("[REDACTED]") == 2
+
+
+@pytest.mark.parametrize(
+    ("cwd_kwargs", "expected_error"),
+    [
+        ({"working_dir": "/"}, "Working directory targeting root directory is denied"),
+        ({"working_dir": "../outside"}, "Working directory with directory traversal is denied"),
+        ({"working_dir": "/etc"}, "Working directory targeting path outside workspace and temp directory is denied"),
+        ({"cwd": "/etc"}, "Working directory targeting path outside workspace and temp directory is denied"),
+        ({"Cwd": "/etc"}, "Working directory targeting path outside workspace and temp directory is denied"),
+        ({"cwd": "~/.ssh"}, "Working directory targeting path outside workspace and temp directory is denied"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_sandbox_runner_rejects_disallowed_working_dir(
+    tmp_path: Path,
+    async_fs: type[AsyncFSHelper],
+    cwd_kwargs: dict[str, str],
+    expected_error: str,
+) -> None:
+    """Verify working_dir / cwd / Cwd outside workspace and tmp are rejected before exec."""
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    await async_fs.write_text(settings_file, '{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+
+    with patch("asyncio.create_subprocess_exec") as mock_exec:
+        output = await run_command("echo hello", **cwd_kwargs)
+
+    assert "Security Error:" in output
+    assert expected_error in output
+    mock_exec.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_runner_allows_workspace_and_tmp_working_dir(
+    tmp_path: Path,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """Verify working_dir / cwd / Cwd inside workspace or tmp are allowed."""
+    workspace = str(tmp_path / "workspace")
+    subdir = str(Path(workspace) / "sub")
+    await async_fs.mkdir(subdir)
+    settings_file = tmp_path / "settings.json"
+    await async_fs.write_text(settings_file, '{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+
+    mock_process = AsyncMock()
+    mock_process.communicate.return_value = (b"ok\n", b"")
+    mock_process.returncode = 0
+
+    resolved_workspace = str(Path(workspace).resolve())
+    resolved_subdir = str(Path(subdir).resolve())
+    for cwd_kwargs, expected_cwd in (
+        ({"working_dir": subdir}, subdir),
+        ({"cwd": subdir}, subdir),
+        ({"working_dir": "."}, resolved_workspace),
+        ({"working_dir": "sub"}, resolved_subdir),
+        ({"Cwd": "sub"}, resolved_subdir),
+        ({"working_dir": tempfile.gettempdir()}, tempfile.gettempdir()),
+    ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_process) as mock_exec:
+            output = await run_command("echo ok", **cwd_kwargs)
+        assert "Security Error:" not in output
+        mock_exec.assert_called_once()
+        assert mock_exec.call_args.kwargs["cwd"] == expected_cwd
+
+
+@pytest.mark.asyncio
+async def test_sandbox_runner_expands_tilde_working_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """Verify tilde working_dir paths are expanded before create_subprocess_exec."""
+    workspace = str(tmp_path / "workspace")
+    fake_home = tmp_path / "home"
+    home_sub = fake_home / "sub"
+    await async_fs.mkdir(workspace)
+    await async_fs.mkdir(str(home_sub))
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    settings_file = tmp_path / "settings.json"
+    await async_fs.write_text(settings_file, '{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+
+    mock_process = AsyncMock()
+    mock_process.communicate.return_value = (b"ok\n", b"")
+    mock_process.returncode = 0
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_process) as mock_exec:
+        output = await run_command("echo ok", working_dir="~/sub")
+
+    assert "Security Error:" not in output
+    mock_exec.assert_called_once()
+    assert mock_exec.call_args.kwargs["cwd"] == str(home_sub)
