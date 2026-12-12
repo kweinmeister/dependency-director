@@ -236,23 +236,27 @@ async def _prepare_agent_environment(
         ),
     )
 
-    # srt only sandboxes run_command_sandboxed. The SDK's own view/edit/create
-    # file tools bypass it, so under allow("*") they can reach any path on the
-    # host. This policy puts them under workspace containment, which the
-    # harness enforces against the config's workspace list.
-    policies = [*policy.workspace_only(_agent_workspaces(workspace_tmp)), *policies]
+    try:
+        # srt only sandboxes run_command_sandboxed. The SDK's own view/edit/create
+        # file tools bypass it, so under allow("*") they can reach any path on the
+        # host. This policy puts them under workspace containment, which the
+        # harness enforces against the config's workspace list.
+        policies = [*policy.workspace_only(_agent_workspaces(workspace_tmp)), *policies]
 
-    if settings.no_sandbox:
-        run_command = None
-    else:
-        run_command = create_run_command_tool(
-            workspace_tmp,
-            srt_settings_path=settings.srt_settings,
-            github_token=settings.github_token,
-            command_timeout=settings.command_timeout,
-            output_limits=settings.output_limits,
-            cache_dir=settings.cache_dir,
-        )
+        if settings.no_sandbox:
+            run_command = None
+        else:
+            run_command = create_run_command_tool(
+                workspace_tmp,
+                srt_settings_path=settings.srt_settings,
+                github_token=settings.github_token,
+                command_timeout=settings.command_timeout,
+                output_limits=settings.output_limits,
+                cache_dir=settings.cache_dir,
+            )
+    except BaseException:
+        await asyncio.to_thread(_cleanup_workspace, workspace_tmp)
+        raise
     return workspace_tmp, policies, run_command
 
 

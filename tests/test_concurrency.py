@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import shutil
+import tempfile
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any, Never
@@ -827,3 +828,35 @@ async def test_prepare_agent_environment_isolates_concurrent_workspaces(github_t
         for ws in (ws1, ws2):
             if ws:
                 await asyncio.to_thread(shutil.rmtree, ws, True)
+
+
+@pytest.mark.asyncio
+async def test_prepare_agent_environment_cleans_up_workspace_on_setup_failure(
+    github_token: str,
+) -> None:
+    """If create_run_command_tool fails, _prepare_agent_environment must remove the temp dir."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder"
+    settings.no_sandbox = False
+
+    created: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        ws = real_mkdtemp(*args, **kwargs)
+        created.append(ws)
+        return ws
+
+    with (
+        patch("dependency_director.main.tempfile.mkdtemp", side_effect=tracking_mkdtemp),
+        patch(
+            "dependency_director.main.create_run_command_tool",
+            side_effect=OSError("sandbox init failed"),
+        ),
+        pytest.raises(OSError, match="sandbox init failed"),
+    ):
+        await _prepare_agent_environment("test-owner/failing-repo", settings, dry_run=True)
+
+    assert len(created) == 1
+    assert not await asyncio.to_thread(Path(created[0]).exists)
