@@ -255,3 +255,13 @@ def test_strip_ephemeral_file_links_leaves_code_fences_alone() -> None:
     """Leave markdown inside fenced code blocks untouched."""
     fenced = "```\n[example](file:///tmp/example.py)\n```\n"
     assert _strip_ephemeral_file_links(fenced) == fenced
+
+
+@pytest.mark.asyncio
+async def test_bullet_status_lines_each_get_their_own_line() -> None:
+    """Ensure consecutive '•' status bullets render on separate lines, not one paragraph."""
+    bullets = (
+        "• #39: bump ruff from 0.8 to 0.9\n• #40: bump pytest from 8.2 to 8.3\n• #41: bump httpx from 0.27 to 0.28"
+    )
+    output = await _render(bullets)
+    assert sum("bump " in line for line in output.splitlines()) == 3
