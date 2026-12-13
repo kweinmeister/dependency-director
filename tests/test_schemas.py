@@ -202,6 +202,143 @@ def test_summarize_checks_labels_legacy_statuses_by_context() -> None:
     assert checks == [CheckSummary(name="ci/circleci", status="completed", conclusion="failure")]
 
 
+def test_summarize_checks_deduplicates_reruns_within_same_check_suite() -> None:
+    """Verify a newer attempt in the same check suite supersedes a stale attempt-1 failure."""
+    ci_pending, checks_pending = summarize_checks(
+        CheckRunsResponse.model_validate(
+            {
+                "check_runs": [
+                    {
+                        "id": 100,
+                        "name": "review / review",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "started_at": "2026-11-27T23:13:37Z",
+                        "check_suite": {"id": 500},
+                    },
+                    {
+                        "id": 200,
+                        "name": "review / review",
+                        "status": "in_progress",
+                        "conclusion": None,
+                        "started_at": "2026-12-13T07:00:00Z",
+                        "check_suite": {"id": 500},
+                    },
+                ],
+            },
+        ),
+        CommitStatusResponse.model_validate({}),
+    )
+    assert ci_pending == "PENDING"
+    assert checks_pending == [CheckSummary(name="review / review", status="in_progress", conclusion=None)]
+
+    ci_green, checks_green = summarize_checks(
+        CheckRunsResponse.model_validate(
+            {
+                "check_runs": [
+                    {
+                        "id": 100,
+                        "name": "review / review",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "started_at": "2026-11-27T23:13:37Z",
+                        "check_suite": {"id": 500},
+                    },
+                    {
+                        "id": 201,
+                        "name": "review / review",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-12-13T07:05:00Z",
+                        "check_suite": {"id": 500},
+                    },
+                ],
+            },
+        ),
+        CommitStatusResponse.model_validate({}),
+    )
+    assert ci_green == "GREEN"
+    assert checks_green == [CheckSummary(name="review / review", status="completed", conclusion="success")]
+
+
+def test_summarize_checks_queued_rerun_with_null_started_at_supersedes_stale_failure() -> None:
+    """Verify a queued attempt-2 check (started_at=None) beats a stale attempt-1 failure by id."""
+    ci_status, checks = summarize_checks(
+        CheckRunsResponse.model_validate(
+            {
+                "check_runs": [
+                    {
+                        "id": 200,
+                        "name": "review / review",
+                        "status": "queued",
+                        "conclusion": None,
+                        "started_at": None,
+                        "check_suite": {"id": 500},
+                    },
+                    {
+                        "id": 100,
+                        "name": "review / review",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "started_at": "2026-11-27T23:13:37Z",
+                        "check_suite": {"id": 500},
+                    },
+                ],
+            },
+        ),
+        CommitStatusResponse.model_validate({}),
+    )
+    assert ci_status == "PENDING"
+    assert checks == [CheckSummary(name="review / review", status="queued", conclusion=None)]
+
+
+def test_summarize_checks_preserves_same_job_name_across_distinct_check_suites() -> None:
+    """Verify identically named jobs from different workflows/suites are not collapsed."""
+    ci_status, checks = summarize_checks(
+        CheckRunsResponse.model_validate(
+            {
+                "check_runs": [
+                    {
+                        "id": 10,
+                        "name": "Test",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "started_at": "2026-11-27T23:13:00Z",
+                        "check_suite": {"id": 1},
+                    },
+                    {
+                        "id": 11,
+                        "name": "Test",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-11-27T23:14:00Z",
+                        "check_suite": {"id": 2},
+                    },
+                ],
+            },
+        ),
+        CommitStatusResponse.model_validate({}),
+    )
+    assert ci_status == "RED"
+    assert len(checks) == 2
+
+
+def test_workflow_run_parses_run_attempt_and_status_with_defaults() -> None:
+    """Verify WorkflowRun parses run_attempt and status, defaulting cleanly when omitted."""
+    runs = WorkflowRunsResponse.model_validate(
+        {
+            "workflow_runs": [
+                {"id": 1, "name": "CI"},
+                {"id": 2, "name": "Review", "status": "completed", "conclusion": "failure", "run_attempt": 2},
+            ],
+        },
+    ).workflow_runs
+    assert runs[0].run_attempt == 1
+    assert runs[0].status is None
+    assert runs[1].run_attempt == 2
+    assert runs[1].status == "completed"
+
+
 # --- Outbound: the agent-facing key names are the contract ---
 
 

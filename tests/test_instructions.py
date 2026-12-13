@@ -1403,3 +1403,16 @@ def test_immediate_rebase_on_post_merge_conflict_or_behind(
     assert "before advancing to the next" in lowered
     assert "bot-only" in lowered
     assert "human-edited" in lowered
+
+
+def test_transient_runner_error_triggers_async_rerun_and_step6_recheck(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Transient runner/action failures should trigger rerun_failed_workflow_jobs asynchronously."""
+    workflow = _section_content(instructions, "workflow")
+    assert "rerun_failed_workflow_jobs(owner, repo, pr_number)" in workflow
+    assert "do NOT call 'wait_for_ci' immediately" in workflow
+    step6 = workflow[workflow.index("6. Rebase & re-run re-check") :]
+    assert "had failed jobs re-run" in step6
+    assert "get_pr_status" in step6
+    assert "merge_bot_pr" in step6

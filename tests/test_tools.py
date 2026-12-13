@@ -1784,6 +1784,7 @@ async def test_get_pr_diff_handles_empty_diff(
         "sandbox",
         "schemas",
         "tools",
+        "workflow_tools",
     ],
 )
 def test_decomposed_modules_exist_and_stay_under_1000_lines(mod_name: str) -> None:
@@ -1816,3 +1817,245 @@ def test_pull_request_review_dedup_key_prefers_id_and_falls_back() -> None:
     )
     assert with_id.dedup_key(0) == 42
     assert without_id.dedup_key(3) == ("bot", "COMMENTED", "lgtm", 3)
+
+
+# --- rerun_failed_workflow_jobs ---
+
+
+@pytest.mark.asyncio
+async def test_github_client_rerun_workflow_run_failed_jobs(github_token: str) -> None:
+    """Verify rerun_workflow_run_failed_jobs POSTs to the rerun-failed-jobs endpoint without parsing JSON."""
+    mock_response = MagicMock()
+    mock_response.status_code = 201
+    mock_response.json.side_effect = AssertionError("201 empty body must not be JSON-decoded")
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = mock_response
+        c = GitHubClient(token=github_token)
+        try:
+            await c.rerun_workflow_run_failed_jobs("owner", "repo", 46081265893)
+        finally:
+            await c.close()
+        mock_post.assert_called_once_with(
+            "https://api.github.com/repos/owner/repo/actions/runs/46081265893/rerun-failed-jobs",
+            headers=c.headers,
+        )
+
+
+@pytest.mark.asyncio
+async def test_rerun_failed_workflow_jobs_triggers_eligible_and_skips_ineligible() -> None:
+    """Verify rerun_failed_workflow_jobs enforces attempt, age, and active-status guardrails."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    recent = (now - timedelta(days=2)).isoformat()
+    stale = (now - timedelta(days=31)).isoformat()
+
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.get_pr_details = AsyncMock(
+        return_value={
+            "user": {"login": "dependabot[bot]"},
+            "head": {"sha": "abc123", "ref": "dependabot/actions/token"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={
+            "workflow_runs": [
+                {
+                    "id": 101,
+                    "name": "Review",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 1,
+                    "created_at": recent,
+                },
+                {
+                    "id": 102,
+                    "name": "AlreadyRetried",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 2,
+                    "created_at": recent,
+                },
+                {
+                    "id": 103,
+                    "name": "TooOld",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 1,
+                    "created_at": stale,
+                },
+                {
+                    "id": 104,
+                    "name": "InFlight",
+                    "status": "in_progress",
+                    "conclusion": None,
+                    "run_attempt": 1,
+                    "created_at": recent,
+                },
+                {
+                    "id": 105,
+                    "name": "Tests",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "run_attempt": 1,
+                    "created_at": recent,
+                },
+            ],
+        },
+    )
+    mock_client.rerun_workflow_run_failed_jobs = AsyncMock(return_value=None)
+
+    tools = _make_write_tools(mock_client, DEFAULT_BOTS, dry_run=False, review_wait=0)
+    result = await tools.rerun_failed_workflow_jobs("owner", "repo", 141)
+
+    mock_client.rerun_workflow_run_failed_jobs.assert_awaited_once_with("owner", "repo", 101)
+    assert "Requested re-run of failed jobs for PR #141" in result
+    assert "Review (run 101)" in result
+    assert "AlreadyRetried (run 102): already re-run (attempt 2)" in result
+    assert "TooOld (run 103): older than GitHub's 30-day re-run limit" in result
+    assert "InFlight (run 104): already in_progress" in result
+    assert "Tests" not in result
+
+
+@pytest.mark.asyncio
+async def test_rerun_failed_workflow_jobs_dry_run_and_non_bot_block() -> None:
+    """Verify dry-run simulates without POSTing and non-bot PRs raise PermissionError."""
+    from datetime import UTC, datetime
+
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.get_pr_details = AsyncMock(
+        return_value={
+            "user": {"login": "dependabot[bot]"},
+            "head": {"sha": "abc123"},
+        },
+    )
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={
+            "workflow_runs": [
+                {
+                    "id": 201,
+                    "name": "Review",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 1,
+                    "created_at": datetime.now(UTC).isoformat(),
+                },
+            ],
+        },
+    )
+    mock_client.rerun_workflow_run_failed_jobs = AsyncMock(return_value=None)
+
+    dry_tools = _make_write_tools(mock_client, DEFAULT_BOTS, dry_run=True, review_wait=0)
+    dry_result = await dry_tools.rerun_failed_workflow_jobs("owner", "repo", 141)
+    assert dry_result.startswith("[DRY-RUN] Would have requested re-run of failed jobs")
+    mock_client.rerun_workflow_run_failed_jobs.assert_not_awaited()
+
+    mock_client.get_pr_details = AsyncMock(return_value={"user": {"login": "human"}, "head": {"sha": "abc123"}})
+    live_tools = _make_write_tools(mock_client, DEFAULT_BOTS, dry_run=False, review_wait=0)
+    with pytest.raises(PermissionError, match="Security Block"):
+        await live_tools.rerun_failed_workflow_jobs("owner", "repo", 141)
+
+
+@pytest.mark.asyncio
+async def test_rerun_failed_workflow_jobs_degrades_gracefully_on_403_404_and_422_but_raises_401() -> None:
+    """Verify 403/404/422 degrade gracefully while 401 Unauthorized still fails fast."""
+    from datetime import UTC, datetime
+
+    import httpx
+
+    from dependency_director.github_client import GitHubForbiddenError, GitHubNotFoundError
+
+    recent = datetime.now(UTC).isoformat()
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.get_pr_details = AsyncMock(
+        return_value={"user": {"login": "dependabot[bot]"}, "head": {"sha": "abc123"}},
+    )
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={
+            "workflow_runs": [
+                {
+                    "id": 301,
+                    "name": "ForbiddenRun",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 1,
+                    "created_at": recent,
+                },
+                {
+                    "id": 302,
+                    "name": "UnprocessableRun",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 1,
+                    "created_at": recent,
+                },
+                {
+                    "id": 303,
+                    "name": "",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 1,
+                    "created_at": recent,
+                },
+            ],
+        },
+    )
+    req = httpx.Request("POST", "https://api.github.com/repos/owner/repo/actions/runs/302/rerun-failed-jobs")
+    resp_422 = httpx.Response(422, request=req)
+    errors_by_run: dict[int, Exception] = {
+        301: GitHubForbiddenError("403 Forbidden"),
+        302: httpx.HTTPStatusError("422: Run is older than 30 days", request=req, response=resp_422),
+        303: GitHubNotFoundError("404 Not Found"),
+    }
+
+    async def _fail_by_run(_owner: str, _repo: str, run_id: int) -> None:
+        raise errors_by_run[run_id]
+
+    mock_client.rerun_workflow_run_failed_jobs = AsyncMock(side_effect=_fail_by_run)
+
+    tools = _make_write_tools(mock_client, DEFAULT_BOTS, dry_run=False, review_wait=0)
+    result = await tools.rerun_failed_workflow_jobs("owner", "repo", 141)
+    assert "ForbiddenRun (run 301): forbidden" in result
+    assert "actions: write" in result
+    assert "UnprocessableRun (run 302): refused by GitHub (422)" in result
+    assert "Run is older than 30 days" in result
+    assert "run 303: workflow run not found" in result
+
+    # 401 Unauthorized must propagate rather than being misreported as a missing-scope 403.
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={
+            "workflow_runs": [
+                {
+                    "id": 304,
+                    "name": "UnauthorizedRun",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "run_attempt": 1,
+                    "created_at": recent,
+                },
+            ],
+        },
+    )
+    mock_client.rerun_workflow_run_failed_jobs = AsyncMock(side_effect=GitHubAuthenticationError("401 Unauthorized"))
+    with pytest.raises(GitHubAuthenticationError, match="401 Unauthorized"):
+        await tools.rerun_failed_workflow_jobs("owner", "repo", 141)
+
+
+@pytest.mark.asyncio
+async def test_github_client_maps_403_to_forbidden_and_401_to_auth_error(github_token: str) -> None:
+    """Verify 403 raises GitHubForbiddenError while 401 raises GitHubAuthenticationError."""
+    from dependency_director.github_client import GitHubForbiddenError
+
+    client, _ = make_client_with_responses(
+        [httpx_mod.Response(403), httpx_mod.Response(401)],
+        token=github_token,
+    )
+    try:
+        with pytest.raises(GitHubForbiddenError):
+            await client.rerun_workflow_run_failed_jobs("owner", "repo", 101)
+        with pytest.raises(GitHubAuthenticationError) as exc_info:
+            await client.rerun_workflow_run_failed_jobs("owner", "repo", 102)
+        assert not isinstance(exc_info.value, GitHubForbiddenError)
+    finally:
+        await client.close()

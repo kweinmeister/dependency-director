@@ -927,7 +927,7 @@ async def test_agent_config_no_mcp_servers(mock_agent_class: MagicMock, github_t
 
 @pytest.mark.asyncio
 async def test_agent_config_registers_all_host_tools(mock_agent_class: MagicMock, github_token: str) -> None:
-    """All 17 host tools (+ optional run_command) should be registered."""
+    """All 18 host tools (+ optional run_command) should be registered."""
     settings = Settings()
     settings.github_token = github_token
     settings.gemini_api_key = "placeholder-key"
@@ -959,6 +959,7 @@ async def test_agent_config_registers_all_host_tools(mock_agent_class: MagicMock
         "list_commits",
         "merge_bot_pr",
         "rebase_bot_pr",
+        "rerun_failed_workflow_jobs",
         "run_command_sandboxed",
         "wait_for_ci",
         "wait_for_reviews",
