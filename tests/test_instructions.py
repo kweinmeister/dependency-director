@@ -1282,6 +1282,24 @@ def test_co_upgrade_dry_run_example_includes_system_flag(
     assert "uv pip install --dry-run --system" in workflow
 
 
+def test_workflow_runs_dependency_conflict_dry_run_before_cloning(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """When CI logs already show an unsatisfiable dependency conflict, dry-run co-upgrade before cloning."""
+    workflow = _section_content(instructions, "workflow")
+    pre_clone = workflow[: workflow.index("Clone (if not already)")]
+    assert "ResolutionImpossible" in pre_clone
+    assert "unsatisfiable" in pre_clone
+    assert "Because ... depends on ..." in pre_clone
+    assert "working_dir='<workspace_dir>'" in pre_clone
+    assert "--dry-run" in pre_clone
+    assert "if it fails with a resolution conflict" in pre_clone
+    assert "upstream <constraining-pkg> constrains <bumped-pkg> < <version>" in pre_clone
+    assert "skip cloning" in pre_clone
+    assert "network error/401" in pre_clone
+    assert "registry-unavailable" in pre_clone
+
+
 # --- Prompt-seeded bot PRs, pre-merge base CI check, and shell operator guardrails ---
 
 

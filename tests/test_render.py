@@ -25,6 +25,7 @@ from dependency_director.render import (
     _strip_ephemeral_file_links,
     build_run_summary_panel,
     build_token_usage_panel,
+    format_tool_call,
 )
 
 STATUS_LINES = (
@@ -230,20 +231,75 @@ async def test_render_tool_call_shortens_workspace_and_skill_paths() -> None:
             args={"file_path": f"{SKILLS_PATH}/code-review-and-quality/SKILL.md"},
         ),
         types.ToolCall(
-            name="run_command_sandboxed",
-            args={"command_line": "git clone ...", "working_dir": workspace},
+            name="list_dir",
+            args={"working_dir": workspace},
         ),
         types.ToolCall(
-            name="run_command_sandboxed",
-            args={"command_line": "ls", "working_dir": f"{workspace}/"},
+            name="list_dir",
+            args={"working_dir": f"{workspace}/"},
         ),
     ]
     output = await _render(*calls, console_width=140, workspace_tmp=workspace)
     assert "voting-agent/frontend/main.py" in output
-    assert "working_dir='voting-agent'" in output
-    assert "skills/code-review-and-quality/SKILL.md" in output
+    assert "  $ uv run ty check" in output
+    assert "  📄 skills/code-review-and-quality/SKILL.md" in output
     assert output.count("working_dir='.'") == 2
     assert "/var/folders/" not in output
+
+
+@pytest.mark.asyncio
+async def test_render_compact_run_command_and_view_file_with_and_without_repo_label() -> None:
+    """Render run_command_sandboxed as '$ cmd' and view_file as '📄 path', falling back to 🔧."""
+    workspace = "/tmp/ws-demo"
+    calls = [
+        types.ToolCall(
+            name="run_command_sandboxed",
+            args={"command_line": "uv run pytest tests/", "working_dir": f"{workspace}/demo"},
+        ),
+        types.ToolCall(
+            name="view_file",
+            args={"file_path": f"{workspace}/demo/pyproject.toml"},
+        ),
+        types.ToolCall(
+            name="merge_bot_pr",
+            args={"owner": "org", "repo": "demo", "pr_number": 42.0},
+        ),
+    ]
+
+    plain = await _render(*calls, console_width=120, workspace_tmp=workspace)
+    assert "  $ uv run pytest tests/" in plain
+    assert "run_command_sandboxed" not in plain
+    assert "  📄 demo/pyproject.toml" in plain
+    assert "view_file" not in plain
+    assert "  🔧 merge_bot_pr(pr_number=42)" in plain
+
+    labeled = await _render(*calls, console_width=120, workspace_tmp=workspace, repo_label="demo")
+    assert "  [demo] $ uv run pytest tests/" in labeled
+    assert "  [demo] 📄 demo/pyproject.toml" in labeled
+    assert "  [demo] 🔧 merge_bot_pr(pr_number=42)" in labeled
+
+
+def test_format_tool_call_falls_back_to_generic_when_expected_key_missing() -> None:
+    """Fall back to generic 🔧 rendering if run_command_sandboxed/view_file lack a non-empty primary key."""
+    cmd_text = format_tool_call("run_command_sandboxed", {"working_dir": "."})
+    assert cmd_text.plain == "  🔧 run_command_sandboxed(working_dir='.')"
+    empty_cmd_text = format_tool_call("run_command_sandboxed", {"command_line": "   "})
+    assert empty_cmd_text.plain == "  🔧 run_command_sandboxed(command_line='   ')"
+    view_text = format_tool_call("view_file", {"start_line": 1})
+    assert view_text.plain == "  🔧 view_file(start_line=1)"
+    empty_view_text = format_tool_call("view_file", {"file_path": ""})
+    assert empty_view_text.plain == "  🔧 view_file(file_path='')"
+
+
+def test_format_tool_call_normalizes_multiline_command_line() -> None:
+    """Collapse embedded newlines, blank lines, and indentation in run_command_sandboxed commands."""
+    text = format_tool_call(
+        "run_command_sandboxed",
+        {"command_line": "\n  uv sync  \n\n  uv run pytest tests/\n  "},
+        repo_label="demo",
+    )
+    assert text.plain == "  [demo] $ uv sync uv run pytest tests/"
+    assert "\n" not in text.plain
 
 
 @pytest.mark.asyncio

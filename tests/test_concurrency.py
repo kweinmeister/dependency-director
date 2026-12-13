@@ -905,8 +905,36 @@ async def test_run_agent_for_repo_seeds_bot_prs_into_chat_prompt(
     assert '"base_ref": "main"' in prompt_arg
 
     stdout = capsys.readouterr().out
-    assert "Agent Prompt:" in stdout
+    assert "Agent Prompt:" not in stdout
+    assert "dry-run" in stdout
     assert "Initial open bot PRs" not in stdout
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_omits_prompt_boilerplate_and_dry_run_by_default(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Default run_agent_for_repo omits Agent Prompt boilerplate and dry-run tag in header."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+    settings.no_sandbox = True
+
+    await run_agent_for_repo(
+        repo="test-owner/test-repo",
+        settings=settings,
+        max_attempts=3,
+        dry_run=False,
+    )
+
+    mock_agent_class.return_value.chat.assert_awaited_once()
+    stdout = capsys.readouterr().out
+    assert "test-owner/test-repo" in stdout
+    assert "Agent Prompt:" not in stdout
+    assert "dry-run" not in stdout
+    assert "Hint:" not in stdout
 
 
 @pytest.mark.asyncio
@@ -915,7 +943,7 @@ async def test_run_agent_for_repo_preserves_multiparagraph_hint_in_console_log(
     github_token: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Console prompt display splits on the seeded-PR header so multi-paragraph hints are not truncated."""
+    """Non-default hint is printed cleanly with multi-paragraph text intact and no prompt boilerplate."""
     settings = Settings()
     settings.github_token = github_token
     settings.gemini_api_key = "placeholder-key"
@@ -931,8 +959,8 @@ async def test_run_agent_for_repo_preserves_multiparagraph_hint_in_console_log(
 
     mock_agent_class.return_value.chat.assert_awaited_once()
     stdout = capsys.readouterr().out
-    assert "First paragraph." in stdout
-    assert "Second paragraph." in stdout
+    assert "Agent Prompt:" not in stdout
+    assert "💡 Hint: First paragraph.\n\nSecond paragraph." in stdout
     assert "Initial open bot PRs" not in stdout
 
 

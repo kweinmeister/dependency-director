@@ -184,6 +184,13 @@ def get_system_instructions(
             "reading logs if the earlier failure was a transient runner error (such as a "
             "one-off timeout or OOM on a test/build check), as another PR failing that check "
             "may have a real code failure. "
+            "Similarly, if the CI logs already show an unsatisfiable dependency resolution "
+            "conflict (e.g. 'ResolutionImpossible', 'unsatisfiable', or 'Because ... depends on ...'), "
+            "run the single '--dry-run' co-upgrade check with working_dir='<workspace_dir>' (e.g. "
+            '\'uv pip install --dry-run --system "<constraining-pkg>" "<bumped-pkg>==<version>"\') '
+            "BEFORE cloning — if it fails with a resolution conflict, log "
+            "'⚠ #<n> not fixed: upstream <constraining-pkg> constrains <bumped-pkg> < <version>' "
+            "and skip cloning (if it fails from network error/401, skip with the registry-unavailable log). "
             "Clone (if not already) to '<workspace_dir>/<repo_name>', "
             "then 'git fetch origin pull/<pr_number>/head:pr-<pr_number>' "
             "and 'git checkout pr-<pr_number>' (two separate calls). "

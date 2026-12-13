@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from rich.console import Console
 
 from dependency_director.config import DEFAULT_BOTS
 from dependency_director.fast_path import try_merge_green_prs_fast_path
@@ -104,9 +105,49 @@ async def test_fast_path_merges_all_green_prs_in_order(capsys: pytest.CaptureFix
         ("owner", "repo", 3),
     ]
     stdout = capsys.readouterr().out
+    assert "owner/repo" in stdout
+    assert "fast path" in stdout
+    assert "0 LLM tokens" in stdout
+    assert "• #1 bump pkg-1 — GREEN" in stdout
+    assert "• #2 bump pkg-2 — GREEN" in stdout
+    assert "• #3 bump pkg-3 — GREEN" in stdout
+    assert stdout.index("• #1 bump pkg-1 — GREEN") < stdout.index("→ Merging #1 (green)")
     assert "→ Merging #1 (green)" in stdout
     assert "✓ #1 merged" in stdout
     assert "✓ #3 merged" in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_prints_progress_prefix_and_repo_label(capsys: pytest.CaptureFixture[str]) -> None:
+    """Fast path renders progress prefix in header and prefixes PR lines with [repo_label]."""
+    prs = [_make_pr(1), _make_pr(2)]
+    client = _make_mock_client()
+    mock_check_ci = AsyncMock(side_effect=[_status_tuple(1), _status_tuple(2)])
+    mock_wait_for_ci = AsyncMock(side_effect=[_status_tuple(2)[2]])
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "my-repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            progress_prefix="[2/5]",
+            repo_label="my-repo",
+        )
+
+    assert remaining == []
+    stdout = capsys.readouterr().out
+    assert "[2/5] owner/my-repo" in stdout
+    assert "fast path · 0 LLM tokens" in stdout
+    assert "  [my-repo] • #1 bump pkg-1 — GREEN" in stdout
+    assert "  [my-repo] • #2 bump pkg-2 — GREEN" in stdout
+    assert "  [my-repo] → Merging #1 (green)" in stdout
+    assert "  [my-repo] ✓ #1 merged" in stdout
 
 
 @pytest.mark.asyncio
@@ -149,6 +190,7 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
     """--dry-run simulates merges without calling wait_for_ci or mutating GitHub."""
     prs = [_make_pr(1), _make_pr(2)]
     client = _make_mock_client()
+    recording_console = Console(width=120, record=True, no_color=True, highlight=False)
 
     mock_check_ci = AsyncMock(side_effect=[_status_tuple(1), _status_tuple(2)])
     mock_wait_for_ci = AsyncMock()
@@ -164,12 +206,14 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
             client,
             DEFAULT_BOTS,
             dry_run=True,
+            console=recording_console,
         )
 
     assert remaining == []
     client.merge_pr.assert_not_awaited()
     mock_wait_for_ci.assert_not_awaited()
     assert client.get_pr_author.await_count == 2
+    assert "0 LLM tokens · dry-run" in recording_console.export_text()
     stdout = capsys.readouterr().out
     assert "[DRY-RUN] Would have merged PR #1 in owner/repo." in stdout
     assert "[DRY-RUN] Would have merged PR #2 in owner/repo." in stdout

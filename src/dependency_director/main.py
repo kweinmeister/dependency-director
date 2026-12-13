@@ -7,7 +7,6 @@ import logging
 import shutil
 import sys
 import tempfile
-import textwrap
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -38,7 +37,6 @@ from dependency_director.render import (
     _build_display_path_prefixes,
     _extract_token_usage,
     _format_error,
-    _format_tool_args,
     _preserve_status_line_breaks,
     _print_run_summary,
     _split_policy_denial,
@@ -212,12 +210,14 @@ async def _render_agent_response(
                 text_buffer.append(text)
             case types.ToolCall(name=name, args=args):
                 _flush_text()
-                args_str = _format_tool_args(
+                render_tool_call(
+                    console,
+                    name,
                     args,
                     path_prefixes=path_prefixes,
                     omit_keys=("owner", "repo"),
+                    repo_label=repo_label,
                 )
-                render_tool_call(console, name, args_str, repo_label=repo_label)
     _flush_text()
 
 
@@ -355,6 +355,9 @@ async def run_agent_for_repo(
                 client,
                 settings.bots,
                 dry_run=dry_run,
+                progress_prefix=progress_prefix or "",
+                repo_label=repo_label,
+                console=console,
             )
             if not remaining_prs:
                 msg = (
@@ -421,7 +424,11 @@ async def run_agent_for_repo(
         )
 
         mode_str = "Vertex AI" if settings.vertex else "Developer API"
+        if dry_run:
+            mode_str = f"{mode_str} · dry-run"
         render_repo_header(console, repo, effective_model, mode_str, progress_prefix=progress_prefix)
+        if hint:
+            click.secho(f"💡 Hint: {hint}", fg="blue")
         async with Agent(config=config) as agent:
             prompt = _build_agent_prompt(
                 owner,
@@ -432,14 +439,6 @@ async def run_agent_for_repo(
                 hint=hint,
                 bot_prs=remaining_prs,
             )
-            prompt_display = prompt.split(_SEEDED_BOT_PRS_HEADER, 1)[0]
-            wrapped_prompt = textwrap.fill(
-                prompt_display,
-                width=max(40, min(console.width, 100)),
-                initial_indent="💬 Agent Prompt: ",
-                subsequent_indent="                 ",
-            )
-            click.secho(wrapped_prompt, fg="blue")
 
             issues = _SdkIssueCollector(repo)
             root_logger = logging.getLogger()
