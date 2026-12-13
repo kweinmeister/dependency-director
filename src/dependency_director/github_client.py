@@ -201,13 +201,14 @@ class GitHubClient:
         bounded exponential backoff, giving up once the attempts run out or the
         requested wait exceeds the ceiling. Always retries ``ConnectError``,
         ``ConnectTimeout``, and ``PoolTimeout`` (failed before any bytes left
-        the client, so safe for all HTTP methods), and retries all
-        ``TimeoutException`` subclasses only when ``retry_on_read_timeout`` is
-        True so mutating requests are not duplicated. Every other failure
-        propagates untouched on the first attempt.
+        the client, so safe for all HTTP methods), and retries mid-response
+        ``ReadError`` and all ``TimeoutException`` subclasses only when
+        ``retry_on_read_timeout`` is True so mutating requests are not
+        duplicated. Every other failure propagates untouched on the first
+        attempt.
         """
         retryable: tuple[type[Exception], ...] = (
-            (GitHubRateLimitError, httpx.ConnectError, httpx.TimeoutException)
+            (GitHubRateLimitError, httpx.ConnectError, httpx.ReadError, httpx.TimeoutException)
             if retry_on_read_timeout
             else (GitHubRateLimitError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
         )

@@ -856,13 +856,21 @@ async def test_repository_listing_retries_a_rate_limited_page(github_token: str)
     await client.close()
 
 
+@pytest.mark.parametrize(
+    "error_cls",
+    [httpx_mod.ReadTimeout, httpx_mod.ReadError],
+    ids=["read-timeout", "read-error"],
+)
 @pytest.mark.asyncio
-async def test_github_client_get_retries_on_read_timeout_and_succeeds(github_token: str) -> None:
-    """GET requests retry transient ReadTimeout errors with exponential backoff."""
+async def test_github_client_get_retries_on_read_failure_and_succeeds(
+    error_cls: type[httpx_mod.TransportError],
+    github_token: str,
+) -> None:
+    """GET requests retry transient ReadTimeout and ReadError failures with exponential backoff."""
     client, transport = make_client_with_responses(
         [
-            httpx_mod.ReadTimeout("read timed out"),
-            httpx_mod.ReadTimeout("read timed out again"),
+            error_cls("first read failure"),
+            error_cls("second read failure"),
             httpx_mod.Response(200, json=_pr_payload()),
         ],
         token=github_token,
@@ -934,17 +942,25 @@ async def test_github_client_post_retries_connect_failures(
     mock_sleep.assert_awaited_once_with(RATE_LIMIT_BASE_DELAY_SECONDS)
 
 
+@pytest.mark.parametrize(
+    "error_cls",
+    [httpx_mod.ReadTimeout, httpx_mod.ReadError],
+    ids=["read-timeout", "read-error"],
+)
 @pytest.mark.asyncio
-async def test_github_client_post_does_not_retry_read_timeout(github_token: str) -> None:
-    """POST requests do not retry ReadTimeout to avoid creating duplicate PRs or comments."""
+async def test_github_client_post_does_not_retry_read_failure(
+    error_cls: type[httpx_mod.TransportError],
+    github_token: str,
+) -> None:
+    """POST requests do not retry ReadTimeout or ReadError to avoid duplicate PRs or comments."""
     client, transport = make_client_with_responses(
-        [httpx_mod.ReadTimeout("timed out waiting for response")],
+        [error_cls("failed while reading response")],
         token=github_token,
     )
     try:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
-            pytest.raises(httpx_mod.ReadTimeout, match="timed out waiting for response"),
+            pytest.raises(error_cls, match="failed while reading response"),
         ):
             await client.comment_on_pr("owner", "repo", 1, "hello")
     finally:
