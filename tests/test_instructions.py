@@ -1291,13 +1291,56 @@ def test_workflow_runs_dependency_conflict_dry_run_before_cloning(
     assert "ResolutionImpossible" in pre_clone
     assert "unsatisfiable" in pre_clone
     assert "Because ... depends on ..." in pre_clone
+    assert "ERESOLVE" in pre_clone
+    assert "Conflicting peer dependency" in pre_clone
     assert "working_dir='<workspace_dir>'" in pre_clone
     assert "--dry-run" in pre_clone
+    assert "npm install --dry-run --no-save" in pre_clone
     assert "if it fails with a resolution conflict" in pre_clone
     assert "upstream <constraining-pkg> constrains <bumped-pkg> < <version>" in pre_clone
     assert "skip cloning" in pre_clone
     assert "network error/401" in pre_clone
     assert "registry-unavailable" in pre_clone
+
+
+def test_workflow_triages_logs_before_fetching_pr_diff_files_or_body(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Runner errors and dependency conflicts in CI logs must short-circuit before fetching diff/files/body."""
+    workflow = _section_content(instructions, "workflow")
+    logs_idx = workflow.index("get_pr_workflow_run_logs")
+    conflict_idx = workflow.index("ERESOLVE")
+    # The scope-inspection call to get_pr_diff/get_pr_files/get_pr_body comes after log triage.
+    scope_idx = workflow.index("Only once logs confirm a fixable PR failure")
+    clone_idx = workflow.index("Clone (if not already)")
+    assert logs_idx < conflict_idx < scope_idx < clone_idx
+    scope_window = workflow[scope_idx:clone_idx]
+    assert "get_pr_diff" in scope_window
+    assert "get_pr_files" in scope_window
+    assert "get_pr_body" in scope_window
+
+
+def test_workflow_skips_dry_run_when_bumped_package_upper_bound_conflicts_with_existing(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """When the bumped package imposes < X on an existing package at >= X, co-upgrading cannot help."""
+    workflow = _section_content(instructions, "workflow")
+    clone_idx = workflow.index("Clone (if not already)")
+    pre_clone = workflow[:clone_idx]
+    post_clone = workflow[clone_idx:]
+
+    assert "bumped package itself imposes an upper bound" in pre_clone
+    assert "skip '--dry-run' and skip cloning immediately" in pre_clone
+    assert "upstream <bumped-pkg>@<version> constrains <other-pkg> < <X>" in pre_clone
+    assert "never run both unversioned and '@latest'" in pre_clone
+    assert "only call 'get_pr_diff' first if the PR title and logs do not identify" in pre_clone
+
+    assert "bumped package itself imposes an upper bound" in post_clone
+    assert "do NOT test downgrades or co-upgrading that existing package" in post_clone
+    assert "upstream <bumped-pkg>@<version> constrains <other-pkg> < <X>" in post_clone
+    assert "never run both unversioned and '@latest'" in post_clone
+    assert "if a pre-clone '--dry-run' already verified" in post_clone
+    assert "skip repeating it" in post_clone
 
 
 # --- Prompt-seeded bot PRs, pre-merge base CI check, and shell operator guardrails ---
