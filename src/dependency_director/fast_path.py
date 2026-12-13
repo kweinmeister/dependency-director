@@ -6,9 +6,11 @@ from collections.abc import Sequence
 import click
 import httpx
 from pydantic import ValidationError
+from rich.console import Console
 
 from dependency_director.config import BotConfig
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
+from dependency_director.render import render_repo_header
 from dependency_director.schemas import PrStatus, PullRequest
 from dependency_director.tools import _check_ci, _make_merge_bot_pr, _make_wait_for_ci
 
@@ -36,6 +38,9 @@ async def try_merge_green_prs_fast_path(
     bots: list[BotConfig],
     *,
     dry_run: bool,
+    progress_prefix: str = "",
+    repo_label: str | None = None,
+    console: Console | None = None,
 ) -> list[PullRequest]:
     """Deterministically merge open bot PRs when every PR is immediately green and clean.
 
@@ -56,6 +61,19 @@ async def try_merge_green_prs_fast_path(
     if not all(_is_green_and_clean(ci_status, merge_status) for ci_status, merge_status, _ in initial_statuses):
         return list(bot_prs)
 
+    active_console = console or Console(highlight=False)
+    mode_str = "0 LLM tokens · dry-run" if dry_run else "0 LLM tokens"
+    render_repo_header(
+        active_console,
+        f"{owner}/{repo_name}",
+        "fast path",
+        mode_str,
+        progress_prefix=progress_prefix,
+    )
+    label_prefix = f"[{repo_label}] " if repo_label else ""
+    for pr in bot_prs:
+        click.echo(f"  {label_prefix}• #{pr.number} {pr.title} — GREEN")
+
     merge_bot_pr = _make_merge_bot_pr(client, bots, dry_run=dry_run)
     wait_for_ci = _make_wait_for_ci(client)
 
@@ -70,26 +88,26 @@ async def try_merge_green_prs_fast_path(
                 parsed = _parse_pr_status(status_payload)
                 is_ready = parsed is not None and _is_green_and_clean(parsed.ci_status, parsed.merge_status)
             if not is_ready:
-                click.echo(f"  ↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.")
+                click.echo(f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.")
                 return list(bot_prs[idx:])
 
         if dry_run:
-            click.echo(f"  → [DRY-RUN] Merging #{pr.number} (green)")
+            click.echo(f"  {label_prefix}→ [DRY-RUN] Merging #{pr.number} (green)")
         else:
-            click.echo(f"  → Merging #{pr.number} (green)")
+            click.echo(f"  {label_prefix}→ Merging #{pr.number} (green)")
 
         try:
             merge_result = await merge_bot_pr(owner, repo_name, pr.number)
         except (httpx.HTTPStatusError, PermissionError, GitHubNotFoundError) as exc:
-            click.echo(f"  ↪ #{pr.number} merge failed ({exc}); handing remaining PRs to agent.")
+            click.echo(f"  {label_prefix}↪ #{pr.number} merge failed ({exc}); handing remaining PRs to agent.")
             return list(bot_prs[idx:])
         if not dry_run and not merge_result.startswith("Successfully merged"):
-            click.echo(f"  ↪ #{pr.number} could not be merged; handing remaining PRs to agent.")
+            click.echo(f"  {label_prefix}↪ #{pr.number} could not be merged; handing remaining PRs to agent.")
             return list(bot_prs[idx:])
 
         if dry_run:
-            click.echo(f"  {merge_result}")
+            click.echo(f"  {label_prefix}{merge_result}")
         else:
-            click.echo(f"  ✓ #{pr.number} merged")
+            click.echo(f"  {label_prefix}✓ #{pr.number} merged")
 
     return []

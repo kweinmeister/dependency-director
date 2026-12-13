@@ -341,11 +341,17 @@ def render_repo_header(
     )
 
 
-def build_tool_call_line(name: str, args_str: str, *, repo_label: str | None = None) -> Text:
-    """Build a single-line Rich Text renderable for a tool invocation."""
-    tool_line = Text("  ", overflow="ellipsis", no_wrap=True)
+def _prefixed_line(repo_label: str | None = None) -> Text:
+    """Create a single-line Rich Text with indent and optional ``[repo_label]`` prefix."""
+    line = Text("  ", overflow="ellipsis", no_wrap=True)
     if repo_label:
-        tool_line.append(f"[{repo_label}] ", style="dim")
+        line.append(f"[{repo_label}] ", style="dim")
+    return line
+
+
+def build_tool_call_line(name: str, args_str: str, *, repo_label: str | None = None) -> Text:
+    """Build a single-line Rich Text renderable for a generic tool invocation."""
+    tool_line = _prefixed_line(repo_label)
     tool_line.append("🔧 ")
     tool_line.append(name, style="tool.name")
     tool_line.append("(")
@@ -354,16 +360,56 @@ def build_tool_call_line(name: str, args_str: str, *, repo_label: str | None = N
     return tool_line
 
 
+def format_tool_call(
+    name: str,
+    args: dict[str, Any],
+    *,
+    path_prefixes: Sequence[tuple[str, str]] = (),
+    omit_keys: Collection[str] = (),
+    repo_label: str | None = None,
+) -> Text:
+    """Build a compact single-line Rich Text renderable for a tool invocation."""
+    if name == "run_command_sandboxed":
+        cmd = args.get("command_line")
+        if isinstance(cmd, str) and cmd.strip():
+            single_line_cmd = " ".join(cmd.splitlines())
+            tool_line = _prefixed_line(repo_label)
+            tool_line.append("$", style="tool.name")
+            tool_line.append(" ")
+            tool_line.append(single_line_cmd, style="tool.args")
+            return tool_line
+
+    if name == "view_file":
+        file_path = args.get("file_path")
+        if isinstance(file_path, str) and file_path.strip():
+            short_path = _shorten_path_str(file_path, path_prefixes) if path_prefixes else file_path
+            tool_line = _prefixed_line(repo_label)
+            tool_line.append("📄 ")
+            tool_line.append(short_path, style="tool.args")
+            return tool_line
+
+    args_str = _format_tool_args(args, path_prefixes=path_prefixes, omit_keys=omit_keys)
+    return build_tool_call_line(name, args_str, repo_label=repo_label)
+
+
 def render_tool_call(
     target_console: Console,
     name: str,
-    args_str: str,
+    args: dict[str, Any],
     *,
+    path_prefixes: Sequence[tuple[str, str]] = (),
+    omit_keys: Collection[str] = (),
     repo_label: str | None = None,
 ) -> None:
     """Print a single-line tool call with ellipsis truncation."""
     target_console.print(
-        build_tool_call_line(name, args_str, repo_label=repo_label),
+        format_tool_call(
+            name,
+            args,
+            path_prefixes=path_prefixes,
+            omit_keys=omit_keys,
+            repo_label=repo_label,
+        ),
         overflow="ellipsis",
         no_wrap=True,
     )
@@ -371,9 +417,7 @@ def render_tool_call(
 
 def build_policy_denial_line(policy_name: str, *, repo_label: str | None = None) -> Text:
     """Build a single-line Rich Text renderable for a policy refusal."""
-    denial_line = Text("  ", overflow="ellipsis", no_wrap=True)
-    if repo_label:
-        denial_line.append(f"[{repo_label}] ", style="dim")
+    denial_line = _prefixed_line(repo_label)
     denial_line.append("⏭ ")
     denial_line.append(f"blocked by policy '{policy_name}'", style="tool.args")
     return denial_line

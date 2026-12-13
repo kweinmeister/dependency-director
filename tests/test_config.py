@@ -348,7 +348,7 @@ async def test_agent_spawn_status_output(
         model="gemini-4-hydrogen",
     )
     captured = capsys.readouterr()
-    assert "test-owner/test-repo  (gemini-4-hydrogen · Developer API)" in captured.out
+    assert "test-owner/test-repo  (gemini-4-hydrogen · Developer API · dry-run)" in captured.out
 
 
 @pytest.mark.parametrize(
