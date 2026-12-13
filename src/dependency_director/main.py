@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -260,6 +261,9 @@ async def _prepare_agent_environment(
     return workspace_tmp, policies, run_command
 
 
+_SEEDED_BOT_PRS_HEADER = "\n\nInitial open bot PRs (JSON):"
+
+
 def _build_agent_prompt(
     owner: str,
     repo_name: str,
@@ -268,7 +272,7 @@ def _build_agent_prompt(
     *,
     dry_run: bool,
     hint: str | None,
-    bot_prs: list[PullRequest] | None = None,
+    bot_prs: Sequence[PullRequest] | None = None,
 ) -> str:
     """Build the prompt string to send to the agent."""
     bot_names = ", ".join(b.author for b in settings.bots)
@@ -281,7 +285,7 @@ def _build_agent_prompt(
         prompt += f" Additional context: {hint}"
     if bot_prs is not None:
         payload = json_payload(BotPrList.from_pull_requests(bot_prs))
-        prompt += f"\n\nInitial open bot PRs (equivalent to list_bot_prs):\n{payload}"
+        prompt += f"{_SEEDED_BOT_PRS_HEADER}\n```json\n{payload}\n```"
     return prompt
 
 
@@ -396,9 +400,9 @@ async def run_agent_for_repo(
                 hint=hint,
                 bot_prs=bot_prs,
             )
-            prompt_headline = prompt.split("\n\n", 1)[0]
+            prompt_display = prompt.split(_SEEDED_BOT_PRS_HEADER, 1)[0]
             wrapped_prompt = textwrap.fill(
-                prompt_headline,
+                prompt_display,
                 width=100,
                 initial_indent="💬 Agent Prompt: ",
                 subsequent_indent="                 ",

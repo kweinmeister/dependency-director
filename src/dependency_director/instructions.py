@@ -187,7 +187,7 @@ def get_system_instructions(
             "Clone (if not already) to '<workspace_dir>/<repo_name>', "
             "then 'git fetch origin pull/<pr_number>/head:pr-<pr_number>' "
             "and 'git checkout pr-<pr_number>' (two separate calls). "
-            "Use the PR's 'head_ref' from 'list_bot_prs' or 'get_pr_status' as the remote branch name "
+            "Use the PR's 'head_ref' from the initial prompt, 'list_bot_prs', or 'get_pr_status' as the remote branch name "
             "for pushing (only call 'list_branches(owner, repo)' matching prefixes "
             f"({bot_prefixes_quoted}) as a fallback if 'head_ref' is unavailable), "
             "and strip any 'origin/' prefix for the push target. "

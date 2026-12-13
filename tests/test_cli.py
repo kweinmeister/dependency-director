@@ -785,8 +785,10 @@ def test_build_agent_prompt_seeds_bot_prs_json() -> None:
         bot_prs=prs,
     )
 
-    assert "Initial open bot PRs" in prompt
-    json_blob = prompt.split("Initial open bot PRs (equivalent to list_bot_prs):\n", 1)[1]
+    assert "Initial open bot PRs (JSON):\n```json\n" in prompt
+    fenced_body = prompt.split("Initial open bot PRs (JSON):\n```json\n", 1)[1]
+    assert fenced_body.endswith("\n```")
+    json_blob = fenced_body.removesuffix("\n```")
     parsed = json.loads(json_blob)
     assert parsed == {
         "bot_prs": [

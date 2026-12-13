@@ -1123,6 +1123,7 @@ def test_red_pr_branch_lookup_prefers_head_ref(
     """Verify RED PR instructions direct the agent to use head_ref directly, with list_branches as fallback."""
     workflow = _section_content(instructions, "workflow")
     assert "head_ref" in workflow
+    assert "from the initial prompt, 'list_bot_prs', or 'get_pr_status'" in workflow
     assert "list_branches" in workflow
     assert workflow.index("head_ref") < workflow.index("list_branches")
 
