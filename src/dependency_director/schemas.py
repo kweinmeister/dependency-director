@@ -148,12 +148,21 @@ class PullRequestReview(_Inbound):
 # --- Inbound: checks, statuses, and workflow runs ---
 
 
+class CheckSuiteRef(_Inbound):
+    """Minimal reference to the check suite owning a check run."""
+
+    id: int = 0
+
+
 class CheckRun(_Inbound):
     """One check run reported through the modern checks API."""
 
+    id: int = 0
     name: str = ""
     status: str | None = None
     conclusion: str | None = None
+    started_at: UtcTimestamp = _OLDEST
+    check_suite: CheckSuiteRef | None = None
 
 
 class CheckRunsResponse(_Inbound):
@@ -181,7 +190,9 @@ class WorkflowRun(_Inbound):
 
     id: int = 0
     name: str = ""
+    status: str | None = None
     conclusion: str | None = None
+    run_attempt: int = 1
     created_at: UtcTimestamp = _OLDEST
 
 
@@ -449,6 +460,31 @@ class CommitDetails(BaseModel):
     files: list[PatchedFile]
 
 
+def _dedupe_check_runs(runs: Sequence[CheckRun]) -> list[CheckRun]:
+    """Keep only the newest check run per ``(name, check_suite.id)`` pair.
+
+    Re-running a failed GitHub Actions job creates a new check run inside the
+    same check suite. Keeping the newest entry per ``(name, check_suite.id)``
+    prevents a stale attempt-1 failure from poisoning an in-progress or
+    passing attempt-2 check while preserving identically named jobs from
+    distinct workflows/suites.
+    """
+    latest_by_key: dict[tuple[str, int], CheckRun] = {}
+    passthrough: list[CheckRun] = []
+
+    for run in runs:
+        suite_id = run.check_suite.id if run.check_suite else 0
+        if not run.name or not suite_id:
+            passthrough.append(run)
+            continue
+        key = (run.name, suite_id)
+        existing = latest_by_key.get(key)
+        if existing is None or (run.id, run.started_at) >= (existing.id, existing.started_at):
+            latest_by_key[key] = run
+
+    return [*latest_by_key.values(), *passthrough]
+
+
 def summarize_checks(
     check_runs: CheckRunsResponse,
     commit_status: CommitStatusResponse,
@@ -459,8 +495,9 @@ def summarize_checks(
     legacy commit-status API are folded together because a repository may
     report through either, and the caller compares check names across refs.
     """
+    deduped = _dedupe_check_runs(check_runs.check_runs)
     checks: list[CheckSummary] = [
-        CheckSummary(name=run.name, status=run.status, conclusion=run.conclusion) for run in check_runs.check_runs
+        CheckSummary(name=run.name, status=run.status, conclusion=run.conclusion) for run in deduped
     ]
 
     legacy_state = commit_status.state if commit_status.statuses else None

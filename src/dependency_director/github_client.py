@@ -39,6 +39,10 @@ class GitHubAuthenticationError(GitHubClientError):
     """Exception raised for 401/403 errors."""
 
 
+class GitHubForbiddenError(GitHubAuthenticationError):
+    """Exception raised specifically for 403 Forbidden (non-rate-limit) errors."""
+
+
 class GitHubNotFoundError(GitHubClientError):
     """Exception raised for 404 errors."""
 
@@ -182,7 +186,7 @@ class GitHubClient:
                     raise GitHubAuthenticationError(msg)
                 if response.status_code == HTTPStatus.FORBIDDEN:
                     msg += " - Forbidden/Rate Limited. Please verify your token scopes and rate limits."
-                    raise GitHubAuthenticationError(msg)
+                    raise GitHubForbiddenError(msg)
                 if response.status_code == HTTPStatus.NOT_FOUND:
                     msg += " - Not Found. Please verify the owner/repository names exist and your token has access."
                     raise GitHubNotFoundError(msg)
@@ -503,12 +507,13 @@ class GitHubClient:
         repo: str,
         ref: str,
     ) -> dict[str, Any]:
-        """Fetch all check runs for a commit reference across pages."""
+        """Fetch the latest check runs for a commit reference across pages."""
         return await self._get_paginated_envelope(
             f"commits/{ref}/check-runs",
             owner,
             repo,
             "check_runs",
+            params={"filter": "latest"},
         )
 
     async def get_commit_status(
@@ -542,13 +547,22 @@ class GitHubClient:
         repo: str,
         run_id: int,
     ) -> dict[str, Any]:
-        """Fetch all jobs for a workflow run across pages."""
+        """Fetch the latest jobs for a workflow run across pages."""
         return await self._get_paginated_envelope(
             f"actions/runs/{run_id}/jobs",
             owner,
             repo,
             "jobs",
+            params={"filter": "latest"},
         )
+
+    async def rerun_workflow_run_failed_jobs(self, owner: str, repo: str, run_id: int) -> None:
+        """Re-run only the failed jobs of an existing workflow run.
+
+        GitHub returns ``201 Created`` with an empty body; the response is not
+        JSON-decoded.
+        """
+        await self._post(f"actions/runs/{run_id}/rerun-failed-jobs", owner, repo)
 
     async def get_job_logs(self, owner: str, repo: str, job_id: int) -> str:
         """Fetch raw log text for a workflow run job."""

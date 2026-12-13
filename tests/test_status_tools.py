@@ -63,7 +63,7 @@ async def test_github_client_get_commit_check_runs(github_token: str) -> None:
         mock_get.assert_called_once_with(
             "https://api.github.com/repos/owner/repo/commits/sha123/check-runs",
             headers=c.headers,
-            params={"per_page": 100, "page": 1},
+            params={"filter": "latest", "per_page": 100, "page": 1},
         )
         await c.close()
 
@@ -176,7 +176,7 @@ async def test_github_client_get_workflow_run_jobs(github_token: str) -> None:
         mock_get.assert_called_once_with(
             "https://api.github.com/repos/owner/repo/actions/runs/98765/jobs",
             headers=c.headers,
-            params={"per_page": 100, "page": 1},
+            params={"filter": "latest", "per_page": 100, "page": 1},
         )
         await c.close()
 
