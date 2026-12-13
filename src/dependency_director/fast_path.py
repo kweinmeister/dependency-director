@@ -8,7 +8,7 @@ import httpx
 from pydantic import ValidationError
 
 from dependency_director.config import BotConfig
-from dependency_director.github_client import GitHubClient
+from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.schemas import PrStatus, PullRequest
 from dependency_director.tools import _check_ci, _make_merge_bot_pr, _make_wait_for_ci
 
@@ -80,7 +80,7 @@ async def try_merge_green_prs_fast_path(
 
         try:
             merge_result = await merge_bot_pr(owner, repo_name, pr.number)
-        except (httpx.HTTPStatusError, PermissionError) as exc:
+        except (httpx.HTTPStatusError, PermissionError, GitHubNotFoundError) as exc:
             click.echo(f"  ↪ #{pr.number} merge failed ({exc}); handing remaining PRs to agent.")
             return list(bot_prs[idx:])
         if not dry_run and not merge_result.startswith("Successfully merged"):

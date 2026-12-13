@@ -8,7 +8,11 @@ import pytest
 
 from dependency_director.config import DEFAULT_BOTS
 from dependency_director.fast_path import try_merge_green_prs_fast_path
-from dependency_director.github_client import GitHubClient
+from dependency_director.github_client import (
+    GitHubAuthenticationError,
+    GitHubClient,
+    GitHubNotFoundError,
+)
 from dependency_director.schemas import PrStatus, PullRequest, json_payload
 
 
@@ -380,3 +384,65 @@ async def test_fast_path_mid_sequence_permission_error_hands_off_remaining() -> 
 
     assert [pr.number for pr in remaining] == [2, 3]
     client.merge_pr.assert_awaited_once_with("owner", "repo", 1)
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_not_found_error_hands_off_remaining() -> None:
+    """When merging PR #2 raises GitHubNotFoundError (deleted/closed externally), hand off [#2, #3]."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+
+    async def merge_side_effect(_owner: str, _repo: str, pr_number: int) -> dict[str, Any]:
+        if pr_number == 2:
+            msg = "PR #2 not found"
+            raise GitHubNotFoundError(msg)
+        return {"message": "Pull Request successfully merged"}
+
+    client.merge_pr = AsyncMock(side_effect=merge_side_effect)
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(return_value=_status_tuple(2)[2])
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2, 3]
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fast_path_auth_error_propagates() -> None:
+    """GitHubAuthenticationError during merge must propagate rather than handing off."""
+    prs = [_make_pr(1)]
+    client = _make_mock_client()
+    client.merge_pr = AsyncMock(side_effect=GitHubAuthenticationError("bad token"))
+
+    mock_check_ci = AsyncMock(return_value=_status_tuple(1))
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        pytest.raises(GitHubAuthenticationError, match="bad token"),
+    ):
+        await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
