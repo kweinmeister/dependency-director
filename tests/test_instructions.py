@@ -1333,11 +1333,14 @@ def test_workflow_skips_dry_run_when_bumped_package_upper_bound_conflicts_with_e
     assert "skip '--dry-run' and skip cloning immediately" in pre_clone
     assert "upstream <bumped-pkg>@<version> constrains <other-pkg> < <X>" in pre_clone
     assert "never run both unversioned and '@latest'" in pre_clone
+    assert "only call 'get_pr_diff' first if the PR title and logs do not identify" in pre_clone
 
     assert "bumped package itself imposes an upper bound" in post_clone
     assert "do NOT test downgrades or co-upgrading that existing package" in post_clone
     assert "upstream <bumped-pkg>@<version> constrains <other-pkg> < <X>" in post_clone
     assert "never run both unversioned and '@latest'" in post_clone
+    assert "if a pre-clone '--dry-run' already verified" in post_clone
+    assert "skip repeating it" in post_clone
 
 
 # --- Prompt-seeded bot PRs, pre-merge base CI check, and shell operator guardrails ---
