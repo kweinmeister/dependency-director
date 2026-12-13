@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from urllib.parse import urlparse
@@ -47,7 +48,7 @@ from dependency_director.sandbox import (
     is_ripgrep_available,
     is_srt_available,
 )
-from dependency_director.schemas import PullRequest
+from dependency_director.schemas import BotPrList, PullRequest, json_payload
 from dependency_director.tools import create_agent_tools
 
 # The hosts a target may name. Everything we do runs against api.github.com,
@@ -263,6 +264,9 @@ async def _prepare_agent_environment(
     return workspace_tmp, policies, run_command
 
 
+_SEEDED_BOT_PRS_HEADER = "\n\nInitial open bot PRs (JSON):"
+
+
 def _build_agent_prompt(
     owner: str,
     repo_name: str,
@@ -271,6 +275,7 @@ def _build_agent_prompt(
     *,
     dry_run: bool,
     hint: str | None,
+    bot_prs: Sequence[PullRequest] | None = None,
 ) -> str:
     """Build the prompt string to send to the agent."""
     bot_names = ", ".join(b.author for b in settings.bots)
@@ -281,6 +286,9 @@ def _build_agent_prompt(
         prompt += " Perform this run in DRY-RUN mode (simulate all merge and push actions)."
     if hint:
         prompt += f" Additional context: {hint}"
+    if bot_prs is not None:
+        payload = json_payload(BotPrList.from_pull_requests(bot_prs))
+        prompt += f"{_SEEDED_BOT_PRS_HEADER}\n```json\n{payload}\n```"
     return prompt
 
 
@@ -452,9 +460,11 @@ async def run_agent_for_repo(
                 workspace_tmp,
                 dry_run=dry_run,
                 hint=hint,
+                bot_prs=bot_prs,
             )
+            prompt_display = prompt.split(_SEEDED_BOT_PRS_HEADER, 1)[0]
             wrapped_prompt = textwrap.fill(
-                prompt,
+                prompt_display,
                 width=100,
                 initial_indent="💬 Agent Prompt: ",
                 subsequent_indent="                 ",

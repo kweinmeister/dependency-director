@@ -26,7 +26,6 @@ from dependency_director.sandbox import truncate_middle
 from dependency_director.schemas import (
     FAILING_CONCLUSIONS,
     BotPrList,
-    BotPrSummary,
     BranchCiStatus,
     CheckRunsResponse,
     CheckSummary,
@@ -759,19 +758,8 @@ def _make_list_bot_prs(client: GitHubClient, bots: list[BotConfig]) -> ToolFn:
         """
         allowed_authors = {b.author for b in bots}
         all_prs = await client.list_open_prs(owner, repo)
-        bot_prs = [
-            BotPrSummary(
-                number=pr.number,
-                title=pr.title,
-                author=pr.author,
-                created_at=pr.created_at,
-                base_ref=pr.base.ref,
-                head_ref=pr.head.ref,
-            )
-            for pr in all_prs
-            if pr.author in allowed_authors
-        ]
-        return json_payload(BotPrList(bot_prs=bot_prs, count=len(bot_prs)))
+        matching_prs = [pr for pr in all_prs if pr.author in allowed_authors]
+        return json_payload(BotPrList.from_pull_requests(matching_prs))
 
     return list_bot_prs
 

@@ -71,8 +71,9 @@ def get_system_instructions(
         )
 
     base_health_check = (
-        "FIRST, before pulling any logs, call 'get_branch_ci_status(owner, repo, branch)' with branch set to "
-        "the 'base_ref' that 'list_bot_prs' reported for this PR — never omit it, since the "
+        "FIRST, before pulling any logs, reuse the pre-merge 'get_branch_ci_status(owner, repo, branch)' "
+        "result from step 2 (or call it now if not yet checked) with branch set to "
+        "the 'base_ref' that 'list_bot_prs' or the initial prompt reported for this PR — never omit it, since the "
         "tool then falls back to the repository default, which is the wrong branch for any PR "
         "targeting elsewhere. Call it ONCE per distinct base_ref and reuse that one result for "
         "every RED PR sharing that base — do NOT re-check the same base per PR. "
@@ -104,7 +105,8 @@ def get_system_instructions(
             "the host environment, files, or directories (e.g. tests, conftest.py, .env)."
         )
         workflow_content = (
-            "1. Call 'list_bot_prs(owner, repo)' to list open dependency-bot PRs. "
+            "1. Use the initial open dependency-bot PRs provided in the prompt "
+            "(only call 'list_bot_prs(owner, repo)' if not already provided in the prompt). "
             "If none are found, halt immediately and exit.\n"
             "2. Check status via 'get_pr_status(owner, repo, pr_number)'.\n"
             f"{status_classification}"
@@ -127,6 +129,9 @@ def get_system_instructions(
             "- For file tools ('view_file', 'edit_file'), always specify absolute paths under "
             "'<workspace_dir>/<repo_name>' (relative paths resolve outside the workspace and are denied).\n"
             "- Use 'run_command_sandboxed' for all shell commands (built-in 'run_command' is disabled).\n"
+            "- Shell operators (';', '|', '&') are blocked by 'run_command_sandboxed' "
+            "('&&' and '||' are supported) — use dedicated flags (e.g. 'git diff --stat') "
+            "or separate calls instead of piping to 'grep'.\n"
             "- To set environment variables for a command, use 'env KEY=val cmd args...', "
             "not 'KEY=val cmd args...' (the latter is shell syntax that srt's argv mode does not support).\n"
             "- Network is restricted to package registries (PyPI, npm, crates.io) and GitHub.\n"
@@ -136,10 +141,16 @@ def get_system_instructions(
             "the host environment, files, or directories (e.g. tests, conftest.py, .env)."
         )
         workflow_content = (
-            "1. Call 'list_bot_prs(owner, repo)'. If none, halt and exit.\n"
+            "1. Use the initial open bot PRs provided in the prompt "
+            "(only call 'list_bot_prs(owner, repo)' if not already provided in the prompt). "
+            "If none, halt and exit.\n"
             "2. Check status via 'get_pr_status(owner, repo, pr_number)'. "
             "Do NOT retrieve logs here (only for RED PRs).\n"
             f"{status_classification}"
+            "   - If any PR is RED, call 'get_branch_ci_status(owner, repo, branch=<base_ref>)' ONCE per distinct "
+            "base_ref targeted by those RED PRs BEFORE merging any GREEN PRs into that branch "
+            "(merging a GREEN PR puts base_ref CI into PENDING), and reuse that pre-merge verdict "
+            "when processing RED PRs.\n"
             "3. Process PRs in state-first order (oldest-to-newest within each group):\n"
             "   - GREEN: Call merge_bot_pr first (no cloning needed; fast wins and advances base_ref before rebases). "
             "Stop on failure.\n"
@@ -176,7 +187,7 @@ def get_system_instructions(
             "Clone (if not already) to '<workspace_dir>/<repo_name>', "
             "then 'git fetch origin pull/<pr_number>/head:pr-<pr_number>' "
             "and 'git checkout pr-<pr_number>' (two separate calls). "
-            "Use the PR's 'head_ref' from 'list_bot_prs' or 'get_pr_status' as the remote branch name "
+            "Use the PR's 'head_ref' from the initial prompt, 'list_bot_prs', or 'get_pr_status' as the remote branch name "
             "for pushing (only call 'list_branches(owner, repo)' matching prefixes "
             f"({bot_prefixes_quoted}) as a fallback if 'head_ref' is unavailable), "
             "and strip any 'origin/' prefix for the push target. "
