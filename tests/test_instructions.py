@@ -1316,3 +1316,28 @@ def test_guardrails_document_shell_operator_restrictions(
     assert "blocked by 'run_command_sandboxed'" in guardrails
     assert "'&&' and '||'" in guardrails
     assert "piping" in guardrails.lower()
+
+
+# --- Immediate rebase on post-merge CONFLICT / BEHIND ---
+
+
+@pytest.mark.parametrize("section", ["post_action_checks", "merging_green_prs"])
+def test_immediate_rebase_on_post_merge_conflict_or_behind(
+    instructions: types.TemplatedSystemInstructions,
+    section: str,
+) -> None:
+    """Post-merge CONFLICT or BEHIND on a bot-only PR must trigger rebase_bot_pr immediately.
+
+    Deferring rebase_bot_pr until after remaining GREEN merges wastes Dependabot's
+    asynchronous rebase window before the final re-check, while human-edited
+    branches must remain excluded from rebase_bot_pr.
+    """
+    content = _section_content(instructions, section)
+    lowered = content.lower()
+    assert "CONFLICT" in content
+    assert "BEHIND" in content
+    assert "rebase_bot_pr" in content
+    assert "immediately" in lowered
+    assert "before advancing to the next" in lowered
+    assert "bot-only" in lowered
+    assert "human-edited" in lowered
