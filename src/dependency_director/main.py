@@ -18,6 +18,7 @@ from google.antigravity import Agent, LocalAgentConfig, types
 from google.antigravity.hooks import hooks, policy
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.theme import Theme
 
@@ -33,9 +34,9 @@ from dependency_director.github_client import (
 )
 from dependency_director.instructions import get_system_instructions
 from dependency_director.render import (
+    TokenUsage,
     _build_display_path_prefixes,
     _format_error,
-    _format_token_usage,
     _format_tool_args,
     _preserve_status_line_breaks,
     _split_policy_denial,
@@ -288,25 +289,27 @@ class RepoRunResult(NamedTuple):
 
     repo: str
     status: Literal["completed", "no_prs", "failed"]
-    input_tokens: int = 0
-    cached_tokens: int = 0
-    output_tokens: int = 0
-    thinking_tokens: int = 0
-    total_tokens: int = 0
+    usage: TokenUsage = TokenUsage()
     error: str = ""
 
 
-def _extract_token_usage(agent: Any) -> tuple[int, int, int, int, int]:
-    """Read (input, cached, output, thinking, total) token counts from an agent conversation."""
+def _extract_token_usage(agent: Any) -> TokenUsage:
+    """Read token counts from an agent conversation into a TokenUsage."""
     usage = getattr(getattr(agent, "conversation", None), "total_usage", None)
     if usage is None:
-        return (0, 0, 0, 0, 0)
+        return TokenUsage()
     input_tokens = getattr(usage, "prompt_token_count", None) or 0
     cached = getattr(usage, "cached_content_token_count", None) or 0
     output_tokens = getattr(usage, "candidates_token_count", None) or 0
     thinking = getattr(usage, "thoughts_token_count", None) or 0
     total = getattr(usage, "total_token_count", None) or (input_tokens + output_tokens)
-    return (input_tokens, cached, output_tokens, thinking, total)
+    return TokenUsage(
+        input_tokens=input_tokens,
+        cached_tokens=cached,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking,
+        total_tokens=total,
+    )
 
 
 def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
@@ -315,11 +318,7 @@ def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
     skipped = [r for r in results if r.status == "no_prs"]
     failed = [r for r in results if r.status == "failed"]
 
-    total_input = sum(r.input_tokens for r in results)
-    total_cached = sum(r.cached_tokens for r in results)
-    total_output = sum(r.output_tokens for r in results)
-    total_thinking = sum(r.thinking_tokens for r in results)
-    total_tokens = sum(r.total_tokens for r in results)
+    total_usage = TokenUsage.sum(r.usage for r in results)
 
     lines = [
         (
@@ -328,7 +327,7 @@ def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
             f"Skipped (no open bot PRs): {len(skipped)}  |  "
             f"Failed: {len(failed)}"
         ),
-        f"Total tokens — {_format_token_usage(total_input, total_cached, total_output, total_thinking, total_tokens)}",
+        f"Total tokens — {total_usage.format()}",
     ]
     if failed:
         failed_list = ", ".join(r.repo for r in failed)
@@ -337,7 +336,7 @@ def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
     console.print(
         Panel(
             "\n".join(lines),
-            title=f"Run Summary — {owner}",
+            title=f"Run Summary — {escape_markup(owner)}",
             style="bold cyan" if not failed else "bold yellow",
         ),
     )
@@ -474,15 +473,10 @@ async def run_agent_for_repo(
                 console.print(
                     f"\n[bold red]❌ Agent execution failed for {repo} (see log above).[/bold red]",
                 )
-                input_tokens, cached, output_tokens, thinking, total = _extract_token_usage(agent)
                 return RepoRunResult(
                     repo=repo,
                     status="failed",
-                    input_tokens=input_tokens,
-                    cached_tokens=cached,
-                    output_tokens=output_tokens,
-                    thinking_tokens=thinking,
-                    total_tokens=total,
+                    usage=_extract_token_usage(agent),
                     error=_format_error(e),
                 )
             finally:
@@ -509,23 +503,15 @@ async def run_agent_for_repo(
                     f"\n[bold green]✨ Agent execution completed for {repo}.[/bold green]",
                 )
 
-            input_tokens, cached, output_tokens, thinking, total = _extract_token_usage(agent)
+            token_usage = _extract_token_usage(agent)
             console.print(
                 Panel(
-                    _format_token_usage(input_tokens, cached, output_tokens, thinking, total),
+                    token_usage.format(),
                     title=f"Token Usage — {repo}",
                     style="dim cyan",
                 ),
             )
-            return RepoRunResult(
-                repo=repo,
-                status="completed",
-                input_tokens=input_tokens,
-                cached_tokens=cached,
-                output_tokens=output_tokens,
-                thinking_tokens=thinking,
-                total_tokens=total,
-            )
+            return RepoRunResult(repo=repo, status="completed", usage=token_usage)
     finally:
         await client.close()
         cleanup_sandbox = getattr(run_command, "cleanup", None)
@@ -564,7 +550,7 @@ async def _validate_repo_accessibility(repo: str, token: str | None) -> None:
         await client.check_repo_accessible(owner_name, repo_name)
     except (httpx.HTTPError, GitHubClientError, ValueError) as e:
         click.secho(
-            f"❌ Failed to access repository '{repo}': {e}",
+            f"❌ Failed to access repository '{repo}': {_format_error(e)}",
             fg="red",
             bold=True,
         )

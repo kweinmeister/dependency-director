@@ -21,6 +21,7 @@ from dependency_director.main import (
     run_agent,
     run_agent_for_repo,
 )
+from dependency_director.render import TokenUsage
 
 
 @pytest.mark.asyncio
@@ -924,19 +925,34 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
     mock_get_repos.return_value = [
         "test-owner/repo-ok",
         "test-owner/repo-idle",
+        "test-owner/repo-partial-fail",
         "test-owner/repo-timeout",
     ]
     mock_run_agent_for_repo.side_effect = [
         RepoRunResult(
             repo="test-owner/repo-ok",
             status="completed",
-            input_tokens=1_000,
-            cached_tokens=400,
-            output_tokens=250,
-            thinking_tokens=100,
-            total_tokens=1_250,
+            usage=TokenUsage(
+                input_tokens=1_000,
+                cached_tokens=400,
+                output_tokens=250,
+                thinking_tokens=100,
+                total_tokens=1_250,
+            ),
         ),
         RepoRunResult(repo="test-owner/repo-idle", status="no_prs"),
+        RepoRunResult(
+            repo="test-owner/repo-partial-fail",
+            status="failed",
+            usage=TokenUsage(
+                input_tokens=300,
+                cached_tokens=100,
+                output_tokens=75,
+                thinking_tokens=25,
+                total_tokens=375,
+            ),
+            error="RuntimeError: mid-run failure",
+        ),
         httpx_mod.ReadTimeout(""),
     ]
     with patch("dependency_director.main.Settings") as mock_settings_cls:
@@ -954,22 +970,25 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
         )
 
     output = capsys.readouterr().out
-    assert "[1/3] Starting processing for repository: test-owner/repo-ok" in output
-    assert "✅ [1/3] Finished processing for repository: test-owner/repo-ok" in output
-    assert "⏭ [2/3] test-owner/repo-idle — no open bot PRs" in output
+    assert "[1/4] Starting processing for repository: test-owner/repo-ok" in output
+    assert "✅ [1/4] Finished processing for repository: test-owner/repo-ok" in output
+    assert "⏭ [2/4] test-owner/repo-idle — no open bot PRs" in output
     assert "Open Pull Requests (Initial List)" not in output
-    assert "❌ [3/3] Error processing repository test-owner/repo-timeout: ReadTimeout" in output
+    assert (
+        "❌ [3/4] Failed processing repository: test-owner/repo-partial-fail: RuntimeError: mid-run failure" in output
+    )
+    assert "❌ [4/4] Error processing repository test-owner/repo-timeout: ReadTimeout" in output
 
-    # Final rollup summary panel
+    # Final rollup summary panel (sums both completed and partial-fail token spend)
     assert "Run Summary — test-owner" in output
-    assert "Repositories scanned: 3" in output
+    assert "Repositories scanned: 4" in output
     assert "Completed: 1" in output
     assert "Skipped (no open bot PRs): 1" in output
-    assert "Failed: 1" in output
-    assert "Input: 1,000 (Cached: 400)" in output
-    assert "Output: 250 (Thinking: 100)" in output
-    assert "Total: 1,250" in output
-    assert "Failed repositories: test-owner/repo-timeout" in output
+    assert "Failed: 2" in output
+    assert "Input: 1,300 (Cached: 500)" in output
+    assert "Output: 325 (Thinking: 125)" in output
+    assert "Total: 1,625" in output
+    assert "Failed repositories: test-owner/repo-partial-fail, test-owner/repo-timeout" in output
 
 
 @pytest.mark.asyncio
@@ -1012,11 +1031,13 @@ async def test_run_agent_for_repo_returns_structured_results(
     assert res_failed == RepoRunResult(
         repo="test-owner/fail",
         status="failed",
-        input_tokens=120,
-        cached_tokens=40,
-        output_tokens=30,
-        thinking_tokens=10,
-        total_tokens=150,
+        usage=TokenUsage(
+            input_tokens=120,
+            cached_tokens=40,
+            output_tokens=30,
+            thinking_tokens=10,
+            total_tokens=150,
+        ),
         error="ReadTimeout",
     )
 
@@ -1039,9 +1060,11 @@ async def test_run_agent_for_repo_returns_structured_results(
     assert res_ok == RepoRunResult(
         repo="test-owner/ok",
         status="completed",
-        input_tokens=500,
-        cached_tokens=200,
-        output_tokens=150,
-        thinking_tokens=50,
-        total_tokens=650,
+        usage=TokenUsage(
+            input_tokens=500,
+            cached_tokens=200,
+            output_tokens=150,
+            thinking_tokens=50,
+            total_tokens=650,
+        ),
     )

@@ -1,9 +1,9 @@
 """Terminal text and tool-argument formatting helpers for dependency-director."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple, Self
 
 MAX_ARGS_DISPLAY_LEN = 80
 
@@ -160,16 +160,31 @@ def _format_error(exc: Exception) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-def _format_token_usage(
-    input_tokens: int,
-    cached_tokens: int,
-    output_tokens: int,
-    thinking_tokens: int,
-    total_tokens: int,
-) -> str:
-    """Format token counts into the standard single-line breakdown."""
-    return (
-        f"Input: {input_tokens:,} (Cached: {cached_tokens:,})  |  "
-        f"Output: {output_tokens:,} (Thinking: {thinking_tokens:,})  |  "
-        f"Total: {total_tokens:,}"
-    )
+class TokenUsage(NamedTuple):
+    """Token accounting breakdown for one or more agent runs."""
+
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    total_tokens: int = 0
+
+    def format(self) -> str:
+        """Format token counts into the standard single-line breakdown."""
+        return (
+            f"Input: {self.input_tokens:,} (Cached: {self.cached_tokens:,})  |  "
+            f"Output: {self.output_tokens:,} (Thinking: {self.thinking_tokens:,})  |  "
+            f"Total: {self.total_tokens:,}"
+        )
+
+    @classmethod
+    def sum(cls, usages: Iterable[Self]) -> Self:
+        """Sum an iterable of TokenUsage records into a single rollup."""
+        items = list(usages)
+        return cls(
+            input_tokens=sum(u.input_tokens for u in items),
+            cached_tokens=sum(u.cached_tokens for u in items),
+            output_tokens=sum(u.output_tokens for u in items),
+            thinking_tokens=sum(u.thinking_tokens for u in items),
+            total_tokens=sum(u.total_tokens for u in items),
+        )
