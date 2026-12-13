@@ -11,10 +11,10 @@ from dependency_director.github_client import GitHubNotFoundError
 from dependency_director.main import (
     GITHUB_HOSTS,
     _check_sandbox_requirements,
-    _format_error,
     _validate_repo_accessibility,
     cli,
 )
+from dependency_director.render import _format_error
 
 
 @pytest.fixture(autouse=True)

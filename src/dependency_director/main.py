@@ -288,7 +288,7 @@ class RepoRunResult(NamedTuple):
     """Outcome and token accounting for a single repository run."""
 
     repo: str
-    status: Literal["completed", "no_prs", "failed"]
+    status: Literal["completed", "incomplete", "no_prs", "failed"]
     usage: TokenUsage = TokenUsage()
     error: str = ""
 
@@ -315,29 +315,28 @@ def _extract_token_usage(agent: Any) -> TokenUsage:
 def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
     """Print a rollup summary panel after a multi-repo scan completes."""
     completed = [r for r in results if r.status == "completed"]
+    incomplete = [r for r in results if r.status == "incomplete"]
     skipped = [r for r in results if r.status == "no_prs"]
     failed = [r for r in results if r.status == "failed"]
 
     total_usage = TokenUsage.sum(r.usage for r in results)
 
-    lines = [
-        (
-            f"Repositories scanned: {len(results)}  |  "
-            f"Completed: {len(completed)}  |  "
-            f"Skipped (no open bot PRs): {len(skipped)}  |  "
-            f"Failed: {len(failed)}"
-        ),
-        f"Total tokens — {total_usage.format()}",
-    ]
+    counts = [f"Repositories scanned: {len(results)}", f"Completed: {len(completed)}"]
+    if incomplete:
+        counts.append(f"Incomplete: {len(incomplete)}")
+    counts.extend([f"Skipped (no open bot PRs): {len(skipped)}", f"Failed: {len(failed)}"])
+
+    lines = ["  |  ".join(counts), f"Total tokens — {total_usage.format()}"]
+    if incomplete:
+        lines.append(f"Incomplete repositories: {', '.join(r.repo for r in incomplete)}")
     if failed:
-        failed_list = ", ".join(r.repo for r in failed)
-        lines.append(f"Failed repositories: {failed_list}")
+        lines.append(f"Failed repositories: {', '.join(r.repo for r in failed)}")
 
     console.print(
         Panel(
             "\n".join(lines),
             title=f"Run Summary — {escape_markup(owner)}",
-            style="bold cyan" if not failed else "bold yellow",
+            style="bold cyan" if not (failed or incomplete) else "bold yellow",
         ),
     )
 
@@ -511,7 +510,10 @@ async def run_agent_for_repo(
                     style="dim cyan",
                 ),
             )
-            return RepoRunResult(repo=repo, status="completed", usage=token_usage)
+            run_status: Literal["completed", "incomplete"] = (
+                "incomplete" if (stopped_early or issues.messages) else "completed"
+            )
+            return RepoRunResult(repo=repo, status=run_status, usage=token_usage)
     finally:
         await client.close()
         cleanup_sandbox = getattr(run_command, "cleanup", None)
@@ -689,6 +691,12 @@ async def run_agent(
                     click.secho(
                         f"❌ [{idx}/{total_repos}] Failed processing repository: {r}{err_suffix}",
                         fg="red",
+                        bold=True,
+                    )
+                elif result.status == "incomplete":
+                    click.secho(
+                        f"⚠️  [{idx}/{total_repos}] Finished with warnings (incomplete): {r}",
+                        fg="yellow",
                         bold=True,
                     )
                 else:

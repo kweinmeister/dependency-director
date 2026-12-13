@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx as httpx_mod
 import pytest
+from google.antigravity import types
 
 from dependency_director.config import Settings
 from dependency_director.github_client import GitHubAuthenticationError, GitHubClient
@@ -1068,3 +1069,86 @@ async def test_run_agent_for_repo_returns_structured_results(
             total_tokens=650,
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_returns_incomplete_on_early_stop_or_sdk_issues(
+    mock_agent_class: MagicMock,
+    github_token: str,
+) -> None:
+    """Verify run_agent_for_repo returns status='incomplete' when stopped early or SDK issues occur."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+
+    # 1. Early stop_reason
+    early_response = MagicMock()
+    early_response.chunks = _no_chunks()
+    early_response.stop_reason = types.StopReason.MAX_TOOL_CALLS_EXCEEDED
+    mock_agent_class.return_value.chat = AsyncMock(return_value=early_response)
+
+    res_early = await run_agent_for_repo(
+        repo="test-owner/early-stop",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    assert res_early.status == "incomplete"
+
+    # 2. SDK-logged warning without early stop_reason
+    async def _chat_with_sdk_warning(_prompt: str) -> MagicMock:
+        logging.getLogger().warning("System step error (HTTP 0): loop detected")
+        resp = MagicMock()
+        resp.chunks = _no_chunks()
+        resp.stop_reason = types.StopReason.UNSPECIFIED
+        return resp
+
+    mock_agent_class.return_value.chat = AsyncMock(side_effect=_chat_with_sdk_warning)
+    res_logged = await run_agent_for_repo(
+        repo="test-owner/sdk-warn",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    assert res_logged.status == "incomplete"
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.is_srt_available", return_value=True)
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
+async def test_run_agent_worker_and_summary_report_incomplete_runs(
+    mock_get_repos: MagicMock,
+    mock_run_agent_for_repo: MagicMock,
+    _mock_srt: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Incomplete runs must print a yellow warning instead of 'Finished' and appear in the summary."""
+    mock_get_repos.return_value = ["test-owner/repo-partial"]
+    mock_run_agent_for_repo.return_value = RepoRunResult(
+        repo="test-owner/repo-partial",
+        status="incomplete",
+        usage=TokenUsage(input_tokens=400, cached_tokens=100, output_tokens=80, thinking_tokens=20, total_tokens=480),
+    )
+    with patch("dependency_director.main.Settings") as mock_settings_cls:
+        mock_settings = mock_settings_cls.return_value
+        mock_settings.gemini_api_key = "placeholder"
+        mock_settings.github_token = github_token
+        mock_settings.no_sandbox = False
+        mock_settings.vertex = False
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=True,
+        )
+
+    output = capsys.readouterr().out
+    assert "✅" not in output
+    assert "⚠️  [1/1] Finished with warnings (incomplete): test-owner/repo-partial" in output
+    assert "Incomplete: 1" in output
+    assert "Incomplete repositories: test-owner/repo-partial" in output
+    assert "Input: 400 (Cached: 100)" in output
+    assert "Total: 480" in output
