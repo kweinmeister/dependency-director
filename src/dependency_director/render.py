@@ -372,7 +372,7 @@ def format_tool_call(
     if name == "run_command_sandboxed":
         cmd = args.get("command_line")
         if isinstance(cmd, str) and cmd.strip():
-            single_line_cmd = " ".join(cmd.splitlines())
+            single_line_cmd = " ".join(part.strip() for part in cmd.splitlines() if part.strip())
             tool_line = _prefixed_line(repo_label)
             tool_line.append("$", style="tool.name")
             tool_line.append(" ")

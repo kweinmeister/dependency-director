@@ -292,10 +292,10 @@ def test_format_tool_call_falls_back_to_generic_when_expected_key_missing() -> N
 
 
 def test_format_tool_call_normalizes_multiline_command_line() -> None:
-    """Collapse embedded newlines in run_command_sandboxed commands to stay single-line."""
+    """Collapse embedded newlines, blank lines, and indentation in run_command_sandboxed commands."""
     text = format_tool_call(
         "run_command_sandboxed",
-        {"command_line": "uv sync\nuv run pytest tests/"},
+        {"command_line": "\n  uv sync  \n\n  uv run pytest tests/\n  "},
         repo_label="demo",
     )
     assert text.plain == "  [demo] $ uv sync uv run pytest tests/"

@@ -1293,8 +1293,11 @@ def test_workflow_runs_dependency_conflict_dry_run_before_cloning(
     assert "Because ... depends on ..." in pre_clone
     assert "working_dir='<workspace_dir>'" in pre_clone
     assert "--dry-run" in pre_clone
+    assert "if it fails with a resolution conflict" in pre_clone
     assert "upstream <constraining-pkg> constrains <bumped-pkg> < <version>" in pre_clone
     assert "skip cloning" in pre_clone
+    assert "network error/401" in pre_clone
+    assert "registry-unavailable" in pre_clone
 
 
 # --- Prompt-seeded bot PRs, pre-merge base CI check, and shell operator guardrails ---
