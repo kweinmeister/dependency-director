@@ -1,13 +1,16 @@
 """Terminal text and tool-argument formatting helpers for dependency-director."""
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, Self
 
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
 
 MAX_ARGS_DISPLAY_LEN = 80
 
@@ -149,9 +152,12 @@ def _format_tool_args(
     max_len: int = MAX_ARGS_DISPLAY_LEN,
     *,
     path_prefixes: Sequence[tuple[str, str]] = (),
+    omit_keys: Collection[str] = (),
 ) -> str:
     """Format tool argument dict for console display, normalizing whole floats to ints."""
-    args_str = ", ".join(f"{k}={_normalize_tool_arg(v, path_prefixes)!r}" for k, v in args.items())
+    args_str = ", ".join(
+        f"{k}={_normalize_tool_arg(v, path_prefixes)!r}" for k, v in args.items() if k not in omit_keys
+    )
     if len(args_str) > max_len:
         return args_str[: max_len - 3] + "..."
     return args_str
@@ -172,14 +178,6 @@ class TokenUsage(NamedTuple):
     output_tokens: int = 0
     thinking_tokens: int = 0
     total_tokens: int = 0
-
-    def format(self) -> str:
-        """Format token counts into the standard single-line breakdown."""
-        return (
-            f"Input: {self.input_tokens:,} (Cached: {self.cached_tokens:,})  |  "
-            f"Output: {self.output_tokens:,} (Thinking: {self.thinking_tokens:,})  |  "
-            f"Total: {self.total_tokens:,}"
-        )
 
     @classmethod
     def sum(cls, usages: Iterable[Self]) -> Self:
@@ -222,30 +220,206 @@ def _extract_token_usage(agent: Any) -> TokenUsage:
     )
 
 
-def _print_run_summary(console: Console, owner: str, results: list[RepoRunResult]) -> None:
-    """Print a rollup summary panel after a multi-repo scan completes."""
-    completed = [r for r in results if r.status == "completed"]
-    incomplete = [r for r in results if r.status == "incomplete"]
-    skipped = [r for r in results if r.status == "no_prs"]
-    failed = [r for r in results if r.status == "failed"]
+def build_token_usage_panel(repo: str, usage: TokenUsage) -> Panel:
+    """Build a compact, 80-col-safe token usage panel for a single repository run."""
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column()
+    grid.add_column()
+    grid.add_row(
+        f"Input: {usage.input_tokens:,} (Cached: {usage.cached_tokens:,})",
+        "",
+    )
+    grid.add_row(
+        f"Output: {usage.output_tokens:,} (Thinking: {usage.thinking_tokens:,})",
+        f"Total: {usage.total_tokens:,}",
+    )
+    return Panel(
+        grid,
+        title=f"Token Usage — {escape_markup(repo)}",
+        style="dim cyan",
+    )
 
-    total_usage = TokenUsage.sum(r.usage for r in results)
 
-    counts = [f"Repositories scanned: {len(results)}", f"Completed: {len(completed)}"]
+def build_run_summary_panel(
+    owner: str,
+    *,
+    scanned: int,
+    completed: int,
+    incomplete: Sequence[str],
+    skipped: int,
+    failed: Sequence[str],
+    total_usage: TokenUsage,
+) -> Panel:
+    """Build an 80-col-safe rollup summary panel for a multi-repo scan."""
+    counts = [f"{scanned} scanned", f"{completed} completed"]
     if incomplete:
-        counts.append(f"Incomplete: {len(incomplete)}")
-    counts.extend([f"Skipped (no open bot PRs): {len(skipped)}", f"Failed: {len(failed)}"])
+        counts.append(f"{len(incomplete)} incomplete")
+    counts.extend([f"{skipped} skipped", f"{len(failed)} failed"])
 
-    lines = ["  |  ".join(counts), f"Total tokens — {total_usage.format()}"]
-    if incomplete:
-        lines.append(f"Incomplete repositories: {', '.join(r.repo for r in incomplete)}")
-    if failed:
-        lines.append(f"Failed repositories: {', '.join(r.repo for r in failed)}")
-
-    console.print(
-        Panel(
-            "\n".join(lines),
-            title=f"Run Summary — {escape_markup(owner)}",
-            style="bold cyan" if not (failed or incomplete) else "bold yellow",
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold")
+    grid.add_column()
+    grid.add_row("Repositories", ", ".join(counts))
+    grid.add_row(
+        "Tokens",
+        (
+            f"Input: {total_usage.input_tokens:,} (Cached: {total_usage.cached_tokens:,})\n"
+            f"Output: {total_usage.output_tokens:,} (Thinking: {total_usage.thinking_tokens:,})\n"
+            f"Total: {total_usage.total_tokens:,}"
         ),
     )
+    if incomplete:
+        grid.add_row("Incomplete", ", ".join(escape_markup(r) for r in incomplete))
+    if failed:
+        grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
+
+    return Panel(
+        grid,
+        title=f"Run Summary — {escape_markup(owner)}",
+        style="bold cyan" if not (failed or incomplete) else "bold yellow",
+    )
+
+
+def _print_run_summary(target_console: Console, owner: str, results: list[RepoRunResult]) -> None:
+    """Print a rollup summary panel after a multi-repo scan completes."""
+    completed = sum(1 for r in results if r.status == "completed")
+    incomplete = [r.repo for r in results if r.status == "incomplete"]
+    skipped = sum(1 for r in results if r.status == "no_prs")
+    failed = [r.repo for r in results if r.status == "failed"]
+
+    target_console.print(
+        build_run_summary_panel(
+            owner,
+            scanned=len(results),
+            completed=completed,
+            incomplete=incomplete,
+            skipped=skipped,
+            failed=failed,
+            total_usage=TokenUsage.sum(r.usage for r in results),
+        ),
+    )
+
+
+_BANNER_ART = r"""
+    ____                            __                      ____  _                __
+   / __ \___  ____  ___  ____  ____/ /__  ____  _______  __/ __ \(_)_______  _____/ /_____  _____
+  / / / / _ \/ __ \/ _ \/ __ \/ __  / _ \/ __ \/ ___/ / / / / / / / ___/ _ \/ ___/ __/ __ \/ ___/
+ / /_/ /  __/ /_/ /  __/ / / / /_/ /  __/ / / / /__/ /_/ / /_/ / / /  /  __/ /__/ /_/ /_/ / /
+/_____/\___/ .___/\___/_/ /_/\__,_/\___/_/ /_/\___/\__, /_____/_/_/   \___/\___/\__/\____/_/
+          /_/                                     /____/
+"""
+_BANNER_MIN_WIDTH: Final[int] = max(len(line) for line in _BANNER_ART.splitlines())
+
+
+def render_banner(target_console: Console) -> None:
+    """Render the responsive startup banner onto ``target_console``."""
+    if target_console.width >= _BANNER_MIN_WIDTH:
+        target_console.print(_BANNER_ART, style="banner", highlight=False)
+        target_console.print("Autonomous Dependency Triage Agent", style="status")
+    else:
+        target_console.print(
+            "[banner]dependency-director[/banner] — [status]Autonomous Dependency Triage Agent[/status]",
+        )
+    target_console.rule(style="dim")
+
+
+def render_repo_header(
+    target_console: Console,
+    repo: str,
+    model: str,
+    mode_str: str,
+    *,
+    progress_prefix: str | None = None,
+) -> None:
+    """Render the opening rule header for an active repository run."""
+    prefix = f"{progress_prefix} " if progress_prefix else ""
+    target_console.rule(
+        f"[bold cyan]{escape_markup(prefix)}{escape_markup(repo)}[/bold cyan]  "
+        f"[dim]({escape_markup(model)} · {mode_str})[/dim]",
+        align="left",
+        style="dim cyan",
+    )
+
+
+def build_tool_call_line(name: str, args_str: str, *, repo_label: str | None = None) -> Text:
+    """Build a single-line Rich Text renderable for a tool invocation."""
+    tool_line = Text("  ", overflow="ellipsis", no_wrap=True)
+    if repo_label:
+        tool_line.append(f"[{repo_label}] ", style="dim")
+    tool_line.append("🔧 ")
+    tool_line.append(name, style="tool.name")
+    tool_line.append("(")
+    tool_line.append(args_str, style="tool.args")
+    tool_line.append(")")
+    return tool_line
+
+
+def render_tool_call(
+    target_console: Console,
+    name: str,
+    args_str: str,
+    *,
+    repo_label: str | None = None,
+) -> None:
+    """Print a single-line tool call with ellipsis truncation."""
+    target_console.print(
+        build_tool_call_line(name, args_str, repo_label=repo_label),
+        overflow="ellipsis",
+        no_wrap=True,
+    )
+
+
+def build_policy_denial_line(policy_name: str, *, repo_label: str | None = None) -> Text:
+    """Build a single-line Rich Text renderable for a policy refusal."""
+    denial_line = Text("  ", overflow="ellipsis", no_wrap=True)
+    if repo_label:
+        denial_line.append(f"[{repo_label}] ", style="dim")
+    denial_line.append("⏭ ")
+    denial_line.append(f"blocked by policy '{policy_name}'", style="tool.args")
+    return denial_line
+
+
+def render_policy_denial(
+    target_console: Console,
+    policy_name: str,
+    *,
+    repo_label: str | None = None,
+) -> None:
+    """Print a single-line policy denial with ellipsis truncation."""
+    target_console.print(
+        build_policy_denial_line(policy_name, repo_label=repo_label),
+        overflow="ellipsis",
+        no_wrap=True,
+    )
+
+
+def render_cleaned_text(target_console: Console, cleaned: str, *, repo_label: str | None = None) -> None:
+    """Render cleaned agent output, prefixing status lines when ``repo_label`` is set."""
+    if not repo_label:
+        target_console.print(Markdown(cleaned))
+        return
+    md_lines: list[str] = []
+    in_fence = False
+
+    def _flush_md() -> None:
+        if md_lines:
+            block = "\n".join(md_lines)
+            md_lines.clear()
+            if block.strip():
+                target_console.print(Markdown(block))
+
+    for line in cleaned.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            md_lines.append(line)
+            continue
+        if not in_fence and stripped.startswith(STATUS_GLYPHS):
+            _flush_md()
+            status_line = Text()
+            status_line.append(f"[{repo_label}] ", style="dim")
+            status_line.append(stripped)
+            target_console.print(status_line)
+        else:
+            md_lines.append(line)
+    _flush_md()

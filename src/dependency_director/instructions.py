@@ -250,7 +250,10 @@ def get_system_instructions(
                 "- 'wait_for_ci' already returns the full PrStatus JSON (including ci_status and merge_status) — "
                 "do NOT follow 'wait_for_ci' with a redundant 'get_pr_status' call.\n"
                 "- Polls automatically with backoff — do NOT use 'sleep' or poll manually.\n"
-                "- CONFLICT after merge: rebase or fix. Still pending after timeout: log 'CI pending', proceed."
+                "- CONFLICT or BEHIND after merge: on a bot-only PR, call 'rebase_bot_pr' immediately "
+                "before advancing to the next PR so the bot rebases asynchronously while remaining PRs process "
+                "(for human-edited branches, do NOT call 'rebase_bot_pr' — handle per the workflow's CONFLICT rules). "
+                "Still pending after timeout: log 'CI pending', proceed."
             ),
         ),
     ]
@@ -271,6 +274,9 @@ def get_system_instructions(
                     "GREEN PRs: merge via 'merge_bot_pr' without cloning or testing. "
                     "Between merges, call 'wait_for_ci' on the next PR "
                     "(prior merge can introduce conflicts or reset CI). "
+                    "If 'wait_for_ci' reports CONFLICT or BEHIND on a bot-only PR, call 'rebase_bot_pr' "
+                    "immediately before advancing to the next GREEN PR (do NOT defer rebases until after "
+                    "all GREEN merges; do NOT call 'rebase_bot_pr' on human-edited branches). "
                     "Stop if merge fails for any reason other than a conflict."
                 ),
             ),
@@ -378,7 +384,8 @@ def get_system_instructions(
                 "- Minimize output. No reasoning, internal state, or plans — only CLI logs and final summary.\n"
                 "- Do NOT create artifact files (e.g. processing_summary.md). All output goes to stdout only.\n"
                 "- Emit output sequentially as you work (not as one block at the end). Format CLI output as:\n"
-                "  1. Initial list of open PRs with statuses (GREEN/RED/CONFLICT).\n"
+                "  1. Initial list of open PRs, one bullet per PR: "
+                "'• #<n> <title> — <GREEN|RED|CONFLICT|BEHIND|BLOCKED>'.\n"
                 "  2. Execution prefix: '→ Merging #12 (green)' or '→ Fixing #14 (failing CI)'.\n"
                 "  3. Completion prefix: '✓ #12 merged', '⏭ #23 skipped (rebase requested)', "
                 "'⚠ #14 not fixed: <reason>', or '✗ #14 failed after N attempts'.\n"
