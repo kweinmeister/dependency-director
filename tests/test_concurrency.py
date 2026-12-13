@@ -140,6 +140,8 @@ async def test_run_agent_concurrency(
             mock_settings,
             3,
             quiet_no_prs=True,
+            progress_prefix="[1/3]",
+            repo_label="repo-1",
             dry_run=True,
             auto_merge=True,
             verify_all=True,
@@ -153,6 +155,8 @@ async def test_run_agent_concurrency(
             mock_settings,
             3,
             quiet_no_prs=True,
+            progress_prefix="[2/3]",
+            repo_label="repo-2",
             dry_run=True,
             auto_merge=True,
             verify_all=True,
@@ -166,6 +170,8 @@ async def test_run_agent_concurrency(
             mock_settings,
             3,
             quiet_no_prs=True,
+            progress_prefix="[3/3]",
+            repo_label="repo-3",
             dry_run=True,
             auto_merge=True,
             verify_all=True,
@@ -1028,7 +1034,7 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
         )
 
     output = capsys.readouterr().out
-    assert "[1/4] Starting processing for repository: test-owner/repo-ok" in output
+    assert "Starting processing for repository" not in output
     assert "✅ [1/4] Finished processing for repository: test-owner/repo-ok" in output
     assert "⏭ [2/4] test-owner/repo-idle — no open bot PRs" in output
     assert "Open Pull Requests (Initial List)" not in output
@@ -1039,14 +1045,11 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
 
     # Final rollup summary panel (sums both completed and partial-fail token spend)
     assert "Run Summary — test-owner" in output
-    assert "Repositories scanned: 4" in output
-    assert "Completed: 1" in output
-    assert "Skipped (no open bot PRs): 1" in output
-    assert "Failed: 2" in output
+    assert "4 scanned, 1 completed, 1 skipped, 2 failed" in output
     assert "Input: 1,300 (Cached: 500)" in output
     assert "Output: 325 (Thinking: 125)" in output
     assert "Total: 1,625" in output
-    assert "Failed repositories: test-owner/repo-partial-fail, test-owner/repo-timeout" in output
+    assert "test-owner/repo-partial-fail, test-owner/repo-timeout" in output
 
 
 @pytest.mark.asyncio
@@ -1205,7 +1208,48 @@ async def test_run_agent_worker_and_summary_report_incomplete_runs(
     output = capsys.readouterr().out
     assert "✅" not in output
     assert "⚠️  [1/1] Finished with warnings (incomplete): test-owner/repo-partial" in output
-    assert "Incomplete: 1" in output
-    assert "Incomplete repositories: test-owner/repo-partial" in output
+    assert "1 incomplete" in output
+    assert "Incomplete" in output
+    assert "test-owner/repo-partial" in output
     assert "Input: 400 (Cached: 100)" in output
     assert "Total: 480" in output
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.is_srt_available", return_value=True)
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
+async def test_run_agent_pads_progress_indices_and_skips_idle_repos_in_one_line(
+    mock_get_repos: MagicMock,
+    mock_run_agent_for_repo: MagicMock,
+    _mock_srt: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Multi-repo worker right-aligns [ 1/12] indices and emits a single line for idle repos."""
+    repos = [f"test-owner/repo-{i}" for i in range(1, 13)]
+    mock_get_repos.return_value = repos
+    mock_run_agent_for_repo.side_effect = lambda r, *_args, **_kwargs: RepoRunResult(repo=r, status="no_prs")
+    with patch("dependency_director.main.Settings") as mock_settings_cls:
+        mock_settings = mock_settings_cls.return_value
+        mock_settings.gemini_api_key = "placeholder"
+        mock_settings.github_token = github_token
+        mock_settings.no_sandbox = False
+        mock_settings.vertex = False
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=True,
+        )
+
+    output = capsys.readouterr().out
+    assert "Starting processing" not in output
+    assert "⏭ [ 1/12] test-owner/repo-1 — no open bot PRs" in output
+    assert "⏭ [ 9/12] test-owner/repo-9 — no open bot PRs" in output
+    assert "⏭ [10/12] test-owner/repo-10 — no open bot PRs" in output
+    assert "⏭ [12/12] test-owner/repo-12 — no open bot PRs" in output
+    first_call_kwargs = mock_run_agent_for_repo.call_args_list[0].kwargs
+    assert first_call_kwargs["progress_prefix"] == "[ 1/12]"
+    assert first_call_kwargs["repo_label"] is None
