@@ -2040,3 +2040,22 @@ async def test_rerun_failed_workflow_jobs_degrades_gracefully_on_403_404_and_422
     mock_client.rerun_workflow_run_failed_jobs = AsyncMock(side_effect=GitHubAuthenticationError("401 Unauthorized"))
     with pytest.raises(GitHubAuthenticationError, match="401 Unauthorized"):
         await tools.rerun_failed_workflow_jobs("owner", "repo", 141)
+
+
+@pytest.mark.asyncio
+async def test_github_client_maps_403_to_forbidden_and_401_to_auth_error(github_token: str) -> None:
+    """Verify 403 raises GitHubForbiddenError while 401 raises GitHubAuthenticationError."""
+    from dependency_director.github_client import GitHubForbiddenError
+
+    client, _ = make_client_with_responses(
+        [httpx_mod.Response(403), httpx_mod.Response(401)],
+        token=github_token,
+    )
+    try:
+        with pytest.raises(GitHubForbiddenError):
+            await client.rerun_workflow_run_failed_jobs("owner", "repo", 101)
+        with pytest.raises(GitHubAuthenticationError) as exc_info:
+            await client.rerun_workflow_run_failed_jobs("owner", "repo", 102)
+        assert not isinstance(exc_info.value, GitHubForbiddenError)
+    finally:
+        await client.close()
