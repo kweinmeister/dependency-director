@@ -10,7 +10,7 @@ import tempfile
 import textwrap
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import click
@@ -27,20 +27,22 @@ from dependency_director.config import (
     get_dry_run_policies,
     get_safety_policies,
 )
+from dependency_director.fast_path import try_merge_green_prs_fast_path
 from dependency_director.github_client import (
     GitHubClient,
     GitHubClientError,
 )
 from dependency_director.instructions import get_system_instructions
 from dependency_director.render import (
-    TokenUsage,
+    RepoRunResult,
     _build_display_path_prefixes,
+    _extract_token_usage,
     _format_error,
     _format_tool_args,
     _preserve_status_line_breaks,
+    _print_run_summary,
     _split_policy_denial,
     _strip_ephemeral_file_links,
-    build_run_summary_panel,
     build_token_usage_panel,
     render_banner,
     render_cleaned_text,
@@ -300,54 +302,6 @@ def _build_agent_prompt(
     return prompt
 
 
-class RepoRunResult(NamedTuple):
-    """Outcome and token accounting for a single repository run."""
-
-    repo: str
-    status: Literal["completed", "incomplete", "no_prs", "failed"]
-    usage: TokenUsage = TokenUsage()
-    error: str = ""
-
-
-def _extract_token_usage(agent: Any) -> TokenUsage:
-    """Read token counts from an agent conversation into a TokenUsage."""
-    usage = getattr(getattr(agent, "conversation", None), "total_usage", None)
-    if usage is None:
-        return TokenUsage()
-    input_tokens = getattr(usage, "prompt_token_count", None) or 0
-    cached = getattr(usage, "cached_content_token_count", None) or 0
-    output_tokens = getattr(usage, "candidates_token_count", None) or 0
-    thinking = getattr(usage, "thoughts_token_count", None) or 0
-    total = getattr(usage, "total_token_count", None) or (input_tokens + output_tokens)
-    return TokenUsage(
-        input_tokens=input_tokens,
-        cached_tokens=cached,
-        output_tokens=output_tokens,
-        thinking_tokens=thinking,
-        total_tokens=total,
-    )
-
-
-def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
-    """Print a rollup summary panel after a multi-repo scan completes."""
-    completed = sum(1 for r in results if r.status == "completed")
-    incomplete = [r.repo for r in results if r.status == "incomplete"]
-    skipped = sum(1 for r in results if r.status == "no_prs")
-    failed = [r.repo for r in results if r.status == "failed"]
-
-    console.print(
-        build_run_summary_panel(
-            owner,
-            scanned=len(results),
-            completed=completed,
-            incomplete=incomplete,
-            skipped=skipped,
-            failed=failed,
-            total_usage=TokenUsage.sum(r.usage for r in results),
-        ),
-    )
-
-
 async def run_agent_for_repo(
     repo: str,
     settings: Settings,
@@ -391,6 +345,25 @@ async def run_agent_for_repo(
                 click.echo("Open Pull Requests (Initial List)\n")
                 click.echo(f" • No open dependency update PRs were found for {repo}.\n")
             return RepoRunResult(repo=repo, status="no_prs")
+
+        remaining_prs = bot_prs
+        if not verify_all and not hint:
+            remaining_prs = await try_merge_green_prs_fast_path(
+                owner,
+                repo_name,
+                bot_prs,
+                client,
+                settings.bots,
+                dry_run=dry_run,
+            )
+            if not remaining_prs:
+                msg = (
+                    f"[DRY-RUN] Fast-path simulated merging all green PRs for {repo} (0 LLM tokens)."
+                    if dry_run
+                    else f"Fast-path merged all green PRs for {repo} (0 LLM tokens)."
+                )
+                console.print(f"\n[bold green]✨ {msg}[/bold green]")
+                return RepoRunResult(repo=repo, status="completed")
 
         workspace_tmp, policies, run_command = await _prepare_agent_environment(
             repo,
@@ -457,7 +430,7 @@ async def run_agent_for_repo(
                 workspace_tmp,
                 dry_run=dry_run,
                 hint=hint,
-                bot_prs=bot_prs,
+                bot_prs=remaining_prs,
             )
             prompt_display = prompt.split(_SEEDED_BOT_PRS_HEADER, 1)[0]
             wrapped_prompt = textwrap.fill(
@@ -717,7 +690,7 @@ async def run_agent(
                 return result
 
         results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
-        _print_run_summary(owner, list(results))
+        _print_run_summary(console, owner, list(results))
 
 
 def print_banner() -> None:

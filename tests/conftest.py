@@ -164,6 +164,17 @@ def mock_list_open_prs() -> Generator[MagicMock]:
         yield mock
 
 
+@pytest.fixture(autouse=True)
+def mock_fast_path() -> Generator[AsyncMock]:
+    """Pass bot PRs through to the agent by default so existing agent tests do not hit GitHub."""
+    with patch(
+        "dependency_director.main.try_merge_green_prs_fast_path",
+        new_callable=AsyncMock,
+    ) as mock:
+        mock.side_effect = lambda _owner, _repo, bot_prs, *_args, **_kwargs: list(bot_prs)
+        yield mock
+
+
 @pytest.fixture
 def github_token() -> str:
     """Return a placeholder token to satisfy S106 security checks."""

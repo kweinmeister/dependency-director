@@ -3,7 +3,7 @@
 import re
 from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
-from typing import Any, Final, NamedTuple, Self
+from typing import Any, Final, Literal, NamedTuple, Self
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -192,6 +192,34 @@ class TokenUsage(NamedTuple):
         )
 
 
+class RepoRunResult(NamedTuple):
+    """Outcome and token accounting for a single repository run."""
+
+    repo: str
+    status: Literal["completed", "incomplete", "no_prs", "failed"]
+    usage: TokenUsage = TokenUsage()
+    error: str = ""
+
+
+def _extract_token_usage(agent: Any) -> TokenUsage:
+    """Read token counts from an agent conversation into a TokenUsage."""
+    usage = getattr(getattr(agent, "conversation", None), "total_usage", None)
+    if usage is None:
+        return TokenUsage()
+    input_tokens = getattr(usage, "prompt_token_count", None) or 0
+    cached = getattr(usage, "cached_content_token_count", None) or 0
+    output_tokens = getattr(usage, "candidates_token_count", None) or 0
+    thinking = getattr(usage, "thoughts_token_count", None) or 0
+    total = getattr(usage, "total_token_count", None) or (input_tokens + output_tokens)
+    return TokenUsage(
+        input_tokens=input_tokens,
+        cached_tokens=cached,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking,
+        total_tokens=total,
+    )
+
+
 def build_token_usage_panel(repo: str, usage: TokenUsage) -> Panel:
     """Build a compact, 80-col-safe token usage panel for a single repository run."""
     grid = Table.grid(padding=(0, 2))
@@ -249,6 +277,26 @@ def build_run_summary_panel(
         grid,
         title=f"Run Summary — {escape_markup(owner)}",
         style="bold cyan" if not (failed or incomplete) else "bold yellow",
+    )
+
+
+def _print_run_summary(target_console: Console, owner: str, results: list[RepoRunResult]) -> None:
+    """Print a rollup summary panel after a multi-repo scan completes."""
+    completed = sum(1 for r in results if r.status == "completed")
+    incomplete = [r.repo for r in results if r.status == "incomplete"]
+    skipped = sum(1 for r in results if r.status == "no_prs")
+    failed = [r.repo for r in results if r.status == "failed"]
+
+    target_console.print(
+        build_run_summary_panel(
+            owner,
+            scanned=len(results),
+            completed=completed,
+            incomplete=incomplete,
+            skipped=skipped,
+            failed=failed,
+            total_usage=TokenUsage.sum(r.usage for r in results),
+        ),
     )
 
 

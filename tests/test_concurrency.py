@@ -1216,6 +1216,138 @@ async def test_run_agent_worker_and_summary_report_incomplete_runs(
 
 
 @pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Pure-GREEN fast path merges all PRs with 0 Agent instantiations and 0 workspace creation."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+
+    with (
+        patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]),
+        patch("dependency_director.main._prepare_agent_environment", new_callable=AsyncMock) as mock_prepare,
+    ):
+        result = await run_agent_for_repo(
+            repo="test-owner/green-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=False,
+        )
+
+    assert result == RepoRunResult(repo="test-owner/green-repo", status="completed", usage=TokenUsage())
+    mock_agent_class.assert_not_called()
+    mock_prepare.assert_not_awaited()
+    output = capsys.readouterr().out
+    assert "Fast-path merged all green PRs for test-owner/green-repo (0 LLM tokens)." in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Dry-run fast path reports simulated merge completion rather than claiming PRs were merged."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+
+    with patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]):
+        result = await run_agent_for_repo(
+            repo="test-owner/green-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=True,
+        )
+
+    assert result == RepoRunResult(repo="test-owner/green-repo", status="completed", usage=TokenUsage())
+    mock_agent_class.assert_not_called()
+    output = capsys.readouterr().out
+    assert "[DRY-RUN] Fast-path simulated merging all green PRs for test-owner/green-repo (0 LLM tokens)." in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining_prs(
+    mock_agent_class: MagicMock,
+    github_token: str,
+) -> None:
+    """When fast path stops mid-sequence, only remaining PRs are seeded into the LLM agent prompt."""
+    from dependency_director.schemas import PullRequest
+
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+    settings.no_sandbox = True
+
+    pr1 = PullRequest.model_validate(
+        {"number": 1, "title": "bump a", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+    pr2 = PullRequest.model_validate(
+        {"number": 2, "title": "bump b", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+    pr3 = PullRequest.model_validate(
+        {"number": 3, "title": "bump c", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+
+    with (
+        patch("dependency_director.github_client.GitHubClient.list_open_prs", new_callable=AsyncMock) as mock_list,
+        patch(
+            "dependency_director.main.try_merge_green_prs_fast_path",
+            new_callable=AsyncMock,
+            return_value=[pr2, pr3],
+        ),
+    ):
+        mock_list.return_value = [pr1, pr2, pr3]
+        await run_agent_for_repo(
+            repo="test-owner/partial-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=False,
+        )
+
+    mock_agent_class.return_value.chat.assert_awaited_once()
+    prompt_arg = mock_agent_class.return_value.chat.call_args[0][0]
+    assert '"number": 1' not in prompt_arg
+    assert '"number": 2' in prompt_arg
+    assert '"number": 3' in prompt_arg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra_kwargs",),
+    [
+        ({"verify_all": True},),
+        ({"hint": "skip PR #5"},),
+    ],
+)
+async def test_run_agent_for_repo_bypasses_fast_path_for_verify_all_and_hint(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    extra_kwargs: dict[str, Any],
+) -> None:
+    """--verify-all and --hint must bypass the deterministic fast path and spawn the LLM agent."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+    settings.no_sandbox = True
+
+    with patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock) as mock_fast:
+        await run_agent_for_repo(
+            repo="test-owner/bypass-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=True,
+            **extra_kwargs,
+        )
+
+    mock_fast.assert_not_awaited()
+    mock_agent_class.return_value.chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @patch("dependency_director.main.is_srt_available", return_value=True)
 @patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
 @patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
