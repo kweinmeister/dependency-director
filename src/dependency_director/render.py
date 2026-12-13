@@ -3,7 +3,11 @@
 import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Final, NamedTuple, Self
+from typing import Any, Final, Literal, NamedTuple, Self
+
+from rich.console import Console
+from rich.markup import escape as escape_markup
+from rich.panel import Panel
 
 MAX_ARGS_DISPLAY_LEN = 80
 
@@ -188,3 +192,60 @@ class TokenUsage(NamedTuple):
             thinking_tokens=sum(u.thinking_tokens for u in items),
             total_tokens=sum(u.total_tokens for u in items),
         )
+
+
+class RepoRunResult(NamedTuple):
+    """Outcome and token accounting for a single repository run."""
+
+    repo: str
+    status: Literal["completed", "incomplete", "no_prs", "failed"]
+    usage: TokenUsage = TokenUsage()
+    error: str = ""
+
+
+def _extract_token_usage(agent: Any) -> TokenUsage:
+    """Read token counts from an agent conversation into a TokenUsage."""
+    usage = getattr(getattr(agent, "conversation", None), "total_usage", None)
+    if usage is None:
+        return TokenUsage()
+    input_tokens = getattr(usage, "prompt_token_count", None) or 0
+    cached = getattr(usage, "cached_content_token_count", None) or 0
+    output_tokens = getattr(usage, "candidates_token_count", None) or 0
+    thinking = getattr(usage, "thoughts_token_count", None) or 0
+    total = getattr(usage, "total_token_count", None) or (input_tokens + output_tokens)
+    return TokenUsage(
+        input_tokens=input_tokens,
+        cached_tokens=cached,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking,
+        total_tokens=total,
+    )
+
+
+def _print_run_summary(console: Console, owner: str, results: list[RepoRunResult]) -> None:
+    """Print a rollup summary panel after a multi-repo scan completes."""
+    completed = [r for r in results if r.status == "completed"]
+    incomplete = [r for r in results if r.status == "incomplete"]
+    skipped = [r for r in results if r.status == "no_prs"]
+    failed = [r for r in results if r.status == "failed"]
+
+    total_usage = TokenUsage.sum(r.usage for r in results)
+
+    counts = [f"Repositories scanned: {len(results)}", f"Completed: {len(completed)}"]
+    if incomplete:
+        counts.append(f"Incomplete: {len(incomplete)}")
+    counts.extend([f"Skipped (no open bot PRs): {len(skipped)}", f"Failed: {len(failed)}"])
+
+    lines = ["  |  ".join(counts), f"Total tokens — {total_usage.format()}"]
+    if incomplete:
+        lines.append(f"Incomplete repositories: {', '.join(r.repo for r in incomplete)}")
+    if failed:
+        lines.append(f"Failed repositories: {', '.join(r.repo for r in failed)}")
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"Run Summary — {escape_markup(owner)}",
+            style="bold cyan" if not (failed or incomplete) else "bold yellow",
+        ),
+    )
