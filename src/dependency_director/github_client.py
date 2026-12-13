@@ -70,7 +70,7 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
 
 
 def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
-    """Return the backoff delay in seconds for a rate-limited retry attempt."""
+    """Return the backoff delay in seconds for a retry attempt."""
     if retry_after is not None:
         return retry_after
     return float(RATE_LIMIT_BASE_DELAY_SECONDS * 2 ** (attempt - 1))
@@ -192,20 +192,34 @@ class GitHubClient:
     async def _send_with_backoff(
         self,
         send: Callable[[], Awaitable[httpx.Response]],
+        *,
+        retry_on_read_timeout: bool = False,
     ) -> httpx.Response:
-        """Issue a request, retrying while GitHub reports a rate limit.
+        """Issue a request, retrying rate limits and transient transport errors.
 
-        Honours the pause GitHub asks for and otherwise doubles its own, giving
-        up once the attempts run out or the requested wait exceeds the ceiling.
-        Every other failure propagates untouched on the first attempt.
+        Honours the pause GitHub asks for on rate limits and otherwise uses
+        bounded exponential backoff, giving up once the attempts run out or the
+        requested wait exceeds the ceiling. Always retries ``ConnectError``,
+        ``ConnectTimeout``, and ``PoolTimeout`` (failed before any bytes left
+        the client, so safe for all HTTP methods), and retries mid-response
+        ``ReadError`` and all ``TimeoutException`` subclasses only when
+        ``retry_on_read_timeout`` is True so mutating requests are not
+        duplicated. Every other failure propagates untouched on the first
+        attempt.
         """
+        retryable: tuple[type[Exception], ...] = (
+            (GitHubRateLimitError, httpx.ConnectError, httpx.ReadError, httpx.TimeoutException)
+            if retry_on_read_timeout
+            else (GitHubRateLimitError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+        )
         attempt = 0
         while True:
             try:
                 return await send()
-            except GitHubRateLimitError as exc:
+            except retryable as exc:
                 attempt += 1
-                wait = _retry_delay(attempt, exc.retry_after)
+                retry_after = exc.retry_after if isinstance(exc, GitHubRateLimitError) else None
+                wait = _retry_delay(attempt, retry_after)
                 if attempt >= RATE_LIMIT_MAX_ATTEMPTS or wait > RATE_LIMIT_MAX_DELAY_SECONDS:
                     raise
                 await asyncio.sleep(wait)
@@ -253,7 +267,7 @@ class GitHubClient:
                 kwargs["json"] = json_data
             send = functools.partial(self.client.request, method, url, **kwargs)
 
-        response = await self._send_with_backoff(send)
+        response = await self._send_with_backoff(send, retry_on_read_timeout=method_upper in ("GET", "HEAD"))
         _raise_for_status(response)
         return response
 
@@ -685,6 +699,7 @@ class GitHubClient:
                     "https://api.github.com/user",
                     headers=self.headers,
                 ),
+                retry_on_read_timeout=True,
             )
             response.raise_for_status()
             user_data = response.json()
@@ -718,7 +733,10 @@ class GitHubClient:
             url = f"{endpoint_prefix}?type=owner&per_page=100&page={page}"
 
         try:
-            response = await self._send_with_backoff(functools.partial(self.client.get, url, headers=self.headers))
+            response = await self._send_with_backoff(
+                functools.partial(self.client.get, url, headers=self.headers),
+                retry_on_read_timeout=True,
+            )
             response.raise_for_status()
             return is_authenticated_user, endpoint_prefix, response.json()
         except (httpx.HTTPStatusError, GitHubNotFoundError) as e:

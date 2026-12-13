@@ -856,6 +856,120 @@ async def test_repository_listing_retries_a_rate_limited_page(github_token: str)
     await client.close()
 
 
+@pytest.mark.parametrize(
+    "error_cls",
+    [httpx_mod.ReadTimeout, httpx_mod.ReadError],
+    ids=["read-timeout", "read-error"],
+)
+@pytest.mark.asyncio
+async def test_github_client_get_retries_on_read_failure_and_succeeds(
+    error_cls: type[httpx_mod.TransportError],
+    github_token: str,
+) -> None:
+    """GET requests retry transient ReadTimeout and ReadError failures with exponential backoff."""
+    client, transport = make_client_with_responses(
+        [
+            error_cls("first read failure"),
+            error_cls("second read failure"),
+            httpx_mod.Response(200, json=_pr_payload()),
+        ],
+        token=github_token,
+    )
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            author = await client.get_pr_author("owner", "repo", 1)
+    finally:
+        await client.close()
+
+    assert author == "dependabot[bot]"
+    assert transport.handle_async_request.await_count == 3
+    assert [call.args[0] for call in mock_sleep.await_args_list] == [
+        RATE_LIMIT_BASE_DELAY_SECONDS,
+        RATE_LIMIT_BASE_DELAY_SECONDS * 2,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_github_client_get_retries_connect_error_until_exhausted(github_token: str) -> None:
+    """GET requests retry ConnectError up to RATE_LIMIT_MAX_ATTEMPTS and then propagate it."""
+    client, transport = make_client_with_responses(
+        [httpx_mod.ConnectError("connection reset")],
+        token=github_token,
+    )
+    try:
+        with (
+            patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            pytest.raises(httpx_mod.ConnectError, match="connection reset"),
+        ):
+            await client.get_pr_author("owner", "repo", 1)
+    finally:
+        await client.close()
+
+    assert transport.handle_async_request.await_count == RATE_LIMIT_MAX_ATTEMPTS
+    assert mock_sleep.await_count == RATE_LIMIT_MAX_ATTEMPTS - 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx_mod.ConnectError("tls handshake failed"),
+        httpx_mod.ConnectTimeout("connect timed out"),
+        httpx_mod.PoolTimeout("connection pool exhausted"),
+    ],
+    ids=["connect-error", "connect-timeout", "pool-timeout"],
+)
+@pytest.mark.asyncio
+async def test_github_client_post_retries_connect_failures(
+    error: Exception,
+    github_token: str,
+) -> None:
+    """POST requests retry pre-send transport failures since no request reached the server."""
+    client, transport = make_client_with_responses(
+        [
+            error,
+            httpx_mod.Response(201, json={"id": 99, "body": "hello"}),
+        ],
+        token=github_token,
+    )
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            result = await client.comment_on_pr("owner", "repo", 1, "hello")
+    finally:
+        await client.close()
+
+    assert result["id"] == 99
+    assert transport.handle_async_request.await_count == 2
+    mock_sleep.assert_awaited_once_with(RATE_LIMIT_BASE_DELAY_SECONDS)
+
+
+@pytest.mark.parametrize(
+    "error_cls",
+    [httpx_mod.ReadTimeout, httpx_mod.ReadError],
+    ids=["read-timeout", "read-error"],
+)
+@pytest.mark.asyncio
+async def test_github_client_post_does_not_retry_read_failure(
+    error_cls: type[httpx_mod.TransportError],
+    github_token: str,
+) -> None:
+    """POST requests do not retry ReadTimeout or ReadError to avoid duplicate PRs or comments."""
+    client, transport = make_client_with_responses(
+        [error_cls("failed while reading response")],
+        token=github_token,
+    )
+    try:
+        with (
+            patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            pytest.raises(error_cls, match="failed while reading response"),
+        ):
+            await client.comment_on_pr("owner", "repo", 1, "hello")
+    finally:
+        await client.close()
+
+    assert transport.handle_async_request.await_count == 1
+    mock_sleep.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_github_client_org_repositories_pagination_uses_type_sources(github_token: str) -> None:
     """Verify org repo fallback keeps type=sources on page 1 and all subsequent pages."""
