@@ -906,15 +906,16 @@ async def test_github_client_get_retries_connect_error_until_exhausted(github_to
     [
         httpx_mod.ConnectError("tls handshake failed"),
         httpx_mod.ConnectTimeout("connect timed out"),
+        httpx_mod.PoolTimeout("connection pool exhausted"),
     ],
-    ids=["connect-error", "connect-timeout"],
+    ids=["connect-error", "connect-timeout", "pool-timeout"],
 )
 @pytest.mark.asyncio
 async def test_github_client_post_retries_connect_failures(
     error: Exception,
     github_token: str,
 ) -> None:
-    """POST requests retry ConnectError and ConnectTimeout since no request reached the server."""
+    """POST requests retry pre-send transport failures since no request reached the server."""
     client, transport = make_client_with_responses(
         [
             error,

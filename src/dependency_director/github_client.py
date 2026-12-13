@@ -193,23 +193,23 @@ class GitHubClient:
         self,
         send: Callable[[], Awaitable[httpx.Response]],
         *,
-        retry_on_read_timeout: bool = True,
+        retry_on_read_timeout: bool = False,
     ) -> httpx.Response:
         """Issue a request, retrying rate limits and transient transport errors.
 
         Honours the pause GitHub asks for on rate limits and otherwise uses
         bounded exponential backoff, giving up once the attempts run out or the
-        requested wait exceeds the ceiling. Always retries ``ConnectError`` and
-        ``ConnectTimeout`` (connection never completed, so safe for all HTTP
-        methods), and retries all ``TimeoutException`` subclasses only when
-        ``retry_on_read_timeout`` is True so mutating requests are not
-        duplicated. Every other failure propagates untouched on the first
-        attempt.
+        requested wait exceeds the ceiling. Always retries ``ConnectError``,
+        ``ConnectTimeout``, and ``PoolTimeout`` (failed before any bytes left
+        the client, so safe for all HTTP methods), and retries all
+        ``TimeoutException`` subclasses only when ``retry_on_read_timeout`` is
+        True so mutating requests are not duplicated. Every other failure
+        propagates untouched on the first attempt.
         """
         retryable: tuple[type[Exception], ...] = (
             (GitHubRateLimitError, httpx.ConnectError, httpx.TimeoutException)
             if retry_on_read_timeout
-            else (GitHubRateLimitError, httpx.ConnectError, httpx.ConnectTimeout)
+            else (GitHubRateLimitError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
         )
         attempt = 0
         while True:
@@ -698,6 +698,7 @@ class GitHubClient:
                     "https://api.github.com/user",
                     headers=self.headers,
                 ),
+                retry_on_read_timeout=True,
             )
             response.raise_for_status()
             user_data = response.json()
@@ -731,7 +732,10 @@ class GitHubClient:
             url = f"{endpoint_prefix}?type=owner&per_page=100&page={page}"
 
         try:
-            response = await self._send_with_backoff(functools.partial(self.client.get, url, headers=self.headers))
+            response = await self._send_with_backoff(
+                functools.partial(self.client.get, url, headers=self.headers),
+                retry_on_read_timeout=True,
+            )
             response.raise_for_status()
             return is_authenticated_user, endpoint_prefix, response.json()
         except (httpx.HTTPStatusError, GitHubNotFoundError) as e:
