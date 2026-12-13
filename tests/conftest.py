@@ -50,12 +50,12 @@ def wait_tool(mock_client: MagicMock) -> Callable[..., ToolFn]:
 
 
 def make_client_with_responses(
-    responses: Sequence[httpx_mod.Response],
+    responses: Sequence[httpx_mod.Response | Exception],
     token: str | None = None,
 ) -> tuple[GitHubClient, MagicMock]:
-    """Create a GitHubClient whose transport replays the given responses in order.
+    """Create a GitHubClient whose transport replays the given responses or exceptions in order.
 
-    The final response repeats once the script is exhausted, so a test only has
+    The final item repeats once the script is exhausted, so a test only has
     to spell out the turns it cares about. The transport mock is returned
     alongside the client so callers can assert how many requests were made.
     """
@@ -63,9 +63,11 @@ def make_client_with_responses(
     queued = list(responses)
 
     async def handle(request: httpx_mod.Request) -> httpx_mod.Response:
-        response = queued.pop(0) if len(queued) > 1 else queued[0]
-        response.request = request
-        return response
+        item = queued.pop(0) if len(queued) > 1 else queued[0]
+        if isinstance(item, Exception):
+            raise item
+        item.request = request
+        return item
 
     mock_transport = MagicMock()
     mock_transport.aclose = AsyncMock()

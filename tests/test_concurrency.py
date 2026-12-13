@@ -11,15 +11,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx as httpx_mod
 import pytest
+from google.antigravity import types
 
 from dependency_director.config import Settings
 from dependency_director.github_client import GitHubAuthenticationError, GitHubClient
 from dependency_director.main import (
+    RepoRunResult,
     _prepare_agent_environment,
     get_repositories,
     run_agent,
     run_agent_for_repo,
 )
+from dependency_director.render import TokenUsage
 
 
 @pytest.mark.asyncio
@@ -112,6 +115,7 @@ async def test_run_agent_concurrency(
 ) -> None:
     """Verify that run_agent limits concurrent executions to the configured value."""
     mock_get_repos.return_value = ["test-owner/repo-1", "test-owner/repo-2", "test-owner/repo-3"]
+    mock_run_agent_for_repo.side_effect = lambda r, *_args, **_kwargs: RepoRunResult(repo=r, status="completed")
     with patch("dependency_director.main.Settings") as mock_settings_cls:
         mock_settings = mock_settings_cls.return_value
         mock_settings.gemini_api_key = "placeholder"
@@ -135,6 +139,7 @@ async def test_run_agent_concurrency(
             "test-owner/repo-1",
             mock_settings,
             3,
+            quiet_no_prs=True,
             dry_run=True,
             auto_merge=True,
             verify_all=True,
@@ -147,6 +152,7 @@ async def test_run_agent_concurrency(
             "test-owner/repo-2",
             mock_settings,
             3,
+            quiet_no_prs=True,
             dry_run=True,
             auto_merge=True,
             verify_all=True,
@@ -159,6 +165,7 @@ async def test_run_agent_concurrency(
             "test-owner/repo-3",
             mock_settings,
             3,
+            quiet_no_prs=True,
             dry_run=True,
             auto_merge=True,
             verify_all=True,
@@ -261,7 +268,10 @@ async def test_run_agent_worker_error_isolates(
 ) -> None:
     """Verify that a worker failure on one repository does not abort execution for others."""
     mock_get_repos.return_value = ["test-owner/repo-1", "test-owner/repo-2"]
-    mock_run_agent_for_repo.side_effect = [Exception("repo-1 failed"), None]
+    mock_run_agent_for_repo.side_effect = [
+        Exception("repo-1 failed"),
+        RepoRunResult(repo="test-owner/repo-2", status="completed"),
+    ]
     with patch("dependency_director.main.Settings") as mock_settings_cls:
         mock_settings = mock_settings_cls.return_value
         mock_settings.gemini_api_key = "placeholder"
@@ -476,6 +486,7 @@ async def test_run_agent_vertex_missing_project_exits(github_token: str) -> None
 async def test_run_agent_no_github_token_warns(mock_get_repos: MagicMock, mock_run_agent_for_repo: MagicMock) -> None:
     """Missing GITHUB_TOKEN should warn but not exit."""
     mock_get_repos.return_value = ["test-owner/repo-1"]
+    mock_run_agent_for_repo.return_value = RepoRunResult(repo="test-owner/repo-1", status="completed")
     with patch("dependency_director.main.Settings") as mock_settings_cls:
         mock_settings = mock_settings_cls.return_value
         mock_settings.gemini_api_key = "placeholder"
@@ -917,3 +928,284 @@ async def test_run_agent_for_repo_preserves_multiparagraph_hint_in_console_log(
     assert "First paragraph." in stdout
     assert "Second paragraph." in stdout
     assert "Initial open bot PRs" not in stdout
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.is_srt_available", return_value=True)
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
+async def test_run_agent_worker_does_not_print_finished_on_failed_result(
+    mock_get_repos: MagicMock,
+    mock_run_agent_for_repo: MagicMock,
+    _mock_srt: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When run_agent_for_repo returns status='failed', worker must not print 'Finished'."""
+    mock_get_repos.return_value = ["test-owner/broken-repo"]
+    mock_run_agent_for_repo.return_value = RepoRunResult(
+        repo="test-owner/broken-repo",
+        status="failed",
+        error="RuntimeError: model failed",
+    )
+    with patch("dependency_director.main.Settings") as mock_settings_cls:
+        mock_settings = mock_settings_cls.return_value
+        mock_settings.gemini_api_key = "placeholder"
+        mock_settings.github_token = github_token
+        mock_settings.no_sandbox = False
+        mock_settings.vertex = False
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=True,
+        )
+
+    output = capsys.readouterr().out
+    assert "✅" not in output
+    assert "Finished processing" not in output
+    assert "❌ [1/1] Failed processing repository: test-owner/broken-repo: RuntimeError: model failed" in output
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.is_srt_available", return_value=True)
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
+async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
+    mock_get_repos: MagicMock,
+    mock_run_agent_for_repo: MagicMock,
+    _mock_srt: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify [i/N] prefixes, compact idle-repo lines, empty-message errors, and rollup summary."""
+    mock_get_repos.return_value = [
+        "test-owner/repo-ok",
+        "test-owner/repo-idle",
+        "test-owner/repo-partial-fail",
+        "test-owner/repo-timeout",
+    ]
+    mock_run_agent_for_repo.side_effect = [
+        RepoRunResult(
+            repo="test-owner/repo-ok",
+            status="completed",
+            usage=TokenUsage(
+                input_tokens=1_000,
+                cached_tokens=400,
+                output_tokens=250,
+                thinking_tokens=100,
+                total_tokens=1_250,
+            ),
+        ),
+        RepoRunResult(repo="test-owner/repo-idle", status="no_prs"),
+        RepoRunResult(
+            repo="test-owner/repo-partial-fail",
+            status="failed",
+            usage=TokenUsage(
+                input_tokens=300,
+                cached_tokens=100,
+                output_tokens=75,
+                thinking_tokens=25,
+                total_tokens=375,
+            ),
+            error="RuntimeError: mid-run failure",
+        ),
+        httpx_mod.ReadTimeout(""),
+    ]
+    with patch("dependency_director.main.Settings") as mock_settings_cls:
+        mock_settings = mock_settings_cls.return_value
+        mock_settings.gemini_api_key = "placeholder"
+        mock_settings.github_token = github_token
+        mock_settings.no_sandbox = False
+        mock_settings.vertex = False
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=True,
+        )
+
+    output = capsys.readouterr().out
+    assert "[1/4] Starting processing for repository: test-owner/repo-ok" in output
+    assert "✅ [1/4] Finished processing for repository: test-owner/repo-ok" in output
+    assert "⏭ [2/4] test-owner/repo-idle — no open bot PRs" in output
+    assert "Open Pull Requests (Initial List)" not in output
+    assert (
+        "❌ [3/4] Failed processing repository: test-owner/repo-partial-fail: RuntimeError: mid-run failure" in output
+    )
+    assert "❌ [4/4] Error processing repository test-owner/repo-timeout: ReadTimeout" in output
+
+    # Final rollup summary panel (sums both completed and partial-fail token spend)
+    assert "Run Summary — test-owner" in output
+    assert "Repositories scanned: 4" in output
+    assert "Completed: 1" in output
+    assert "Skipped (no open bot PRs): 1" in output
+    assert "Failed: 2" in output
+    assert "Input: 1,300 (Cached: 500)" in output
+    assert "Output: 325 (Thinking: 125)" in output
+    assert "Total: 1,625" in output
+    assert "Failed repositories: test-owner/repo-partial-fail, test-owner/repo-timeout" in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_returns_structured_results(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify run_agent_for_repo returns RepoRunResult for no_prs, failed, and completed runs."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+
+    # 1. no_prs with quiet_no_prs=True suppresses verbose header
+    with patch("dependency_director.github_client.GitHubClient.list_open_prs", new_callable=AsyncMock) as mock_list:
+        mock_list.return_value = []
+        res_idle = await run_agent_for_repo(
+            repo="test-owner/idle",
+            settings=settings,
+            max_attempts=3,
+            quiet_no_prs=True,
+        )
+    assert res_idle == RepoRunResult(repo="test-owner/idle", status="no_prs")
+    assert "Open Pull Requests (Initial List)" not in capsys.readouterr().out
+
+    # 2. failed when agent.chat raises (preserving partial token spend)
+    usage = mock_agent_class.return_value.conversation.total_usage
+    usage.prompt_token_count = 120
+    usage.cached_content_token_count = 40
+    usage.candidates_token_count = 30
+    usage.thoughts_token_count = 10
+    usage.total_token_count = 150
+    mock_agent_class.return_value.chat = AsyncMock(side_effect=httpx_mod.ReadTimeout(""))
+    res_failed = await run_agent_for_repo(
+        repo="test-owner/fail",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    assert res_failed == RepoRunResult(
+        repo="test-owner/fail",
+        status="failed",
+        usage=TokenUsage(
+            input_tokens=120,
+            cached_tokens=40,
+            output_tokens=30,
+            thinking_tokens=10,
+            total_tokens=150,
+        ),
+        error="ReadTimeout",
+    )
+
+    # 3. completed with token counts
+    response = MagicMock()
+    response.chunks = _no_chunks()
+    mock_agent_class.return_value.chat = AsyncMock(return_value=response)
+    usage.prompt_token_count = 500
+    usage.cached_content_token_count = 200
+    usage.candidates_token_count = 150
+    usage.thoughts_token_count = 50
+    usage.total_token_count = 650
+
+    res_ok = await run_agent_for_repo(
+        repo="test-owner/ok",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    assert res_ok == RepoRunResult(
+        repo="test-owner/ok",
+        status="completed",
+        usage=TokenUsage(
+            input_tokens=500,
+            cached_tokens=200,
+            output_tokens=150,
+            thinking_tokens=50,
+            total_tokens=650,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_returns_incomplete_on_early_stop_or_sdk_issues(
+    mock_agent_class: MagicMock,
+    github_token: str,
+) -> None:
+    """Verify run_agent_for_repo returns status='incomplete' when stopped early or SDK issues occur."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+
+    # 1. Early stop_reason
+    early_response = MagicMock()
+    early_response.chunks = _no_chunks()
+    early_response.stop_reason = types.StopReason.MAX_TOOL_CALLS_EXCEEDED
+    mock_agent_class.return_value.chat = AsyncMock(return_value=early_response)
+
+    res_early = await run_agent_for_repo(
+        repo="test-owner/early-stop",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    assert res_early.status == "incomplete"
+
+    # 2. SDK-logged warning without early stop_reason
+    async def _chat_with_sdk_warning(_prompt: str) -> MagicMock:
+        logging.getLogger().warning("System step error (HTTP 0): loop detected")
+        resp = MagicMock()
+        resp.chunks = _no_chunks()
+        resp.stop_reason = types.StopReason.UNSPECIFIED
+        return resp
+
+    mock_agent_class.return_value.chat = AsyncMock(side_effect=_chat_with_sdk_warning)
+    res_logged = await run_agent_for_repo(
+        repo="test-owner/sdk-warn",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    assert res_logged.status == "incomplete"
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.is_srt_available", return_value=True)
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
+async def test_run_agent_worker_and_summary_report_incomplete_runs(
+    mock_get_repos: MagicMock,
+    mock_run_agent_for_repo: MagicMock,
+    _mock_srt: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Incomplete runs must print a yellow warning instead of 'Finished' and appear in the summary."""
+    mock_get_repos.return_value = ["test-owner/repo-partial"]
+    mock_run_agent_for_repo.return_value = RepoRunResult(
+        repo="test-owner/repo-partial",
+        status="incomplete",
+        usage=TokenUsage(input_tokens=400, cached_tokens=100, output_tokens=80, thinking_tokens=20, total_tokens=480),
+    )
+    with patch("dependency_director.main.Settings") as mock_settings_cls:
+        mock_settings = mock_settings_cls.return_value
+        mock_settings.gemini_api_key = "placeholder"
+        mock_settings.github_token = github_token
+        mock_settings.no_sandbox = False
+        mock_settings.vertex = False
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=True,
+        )
+
+    output = capsys.readouterr().out
+    assert "✅" not in output
+    assert "⚠️  [1/1] Finished with warnings (incomplete): test-owner/repo-partial" in output
+    assert "Incomplete: 1" in output
+    assert "Incomplete repositories: test-owner/repo-partial" in output
+    assert "Input: 400 (Cached: 100)" in output
+    assert "Total: 480" in output

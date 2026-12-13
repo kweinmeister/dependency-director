@@ -10,7 +10,7 @@ import tempfile
 import textwrap
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlparse
 
 import click
@@ -19,6 +19,7 @@ from google.antigravity import Agent, LocalAgentConfig, types
 from google.antigravity.hooks import hooks, policy
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.theme import Theme
 
@@ -34,7 +35,9 @@ from dependency_director.github_client import (
 )
 from dependency_director.instructions import get_system_instructions
 from dependency_director.render import (
+    TokenUsage,
     _build_display_path_prefixes,
+    _format_error,
     _format_tool_args,
     _preserve_status_line_breaks,
     _split_policy_denial,
@@ -289,6 +292,63 @@ def _build_agent_prompt(
     return prompt
 
 
+class RepoRunResult(NamedTuple):
+    """Outcome and token accounting for a single repository run."""
+
+    repo: str
+    status: Literal["completed", "incomplete", "no_prs", "failed"]
+    usage: TokenUsage = TokenUsage()
+    error: str = ""
+
+
+def _extract_token_usage(agent: Any) -> TokenUsage:
+    """Read token counts from an agent conversation into a TokenUsage."""
+    usage = getattr(getattr(agent, "conversation", None), "total_usage", None)
+    if usage is None:
+        return TokenUsage()
+    input_tokens = getattr(usage, "prompt_token_count", None) or 0
+    cached = getattr(usage, "cached_content_token_count", None) or 0
+    output_tokens = getattr(usage, "candidates_token_count", None) or 0
+    thinking = getattr(usage, "thoughts_token_count", None) or 0
+    total = getattr(usage, "total_token_count", None) or (input_tokens + output_tokens)
+    return TokenUsage(
+        input_tokens=input_tokens,
+        cached_tokens=cached,
+        output_tokens=output_tokens,
+        thinking_tokens=thinking,
+        total_tokens=total,
+    )
+
+
+def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
+    """Print a rollup summary panel after a multi-repo scan completes."""
+    completed = [r for r in results if r.status == "completed"]
+    incomplete = [r for r in results if r.status == "incomplete"]
+    skipped = [r for r in results if r.status == "no_prs"]
+    failed = [r for r in results if r.status == "failed"]
+
+    total_usage = TokenUsage.sum(r.usage for r in results)
+
+    counts = [f"Repositories scanned: {len(results)}", f"Completed: {len(completed)}"]
+    if incomplete:
+        counts.append(f"Incomplete: {len(incomplete)}")
+    counts.extend([f"Skipped (no open bot PRs): {len(skipped)}", f"Failed: {len(failed)}"])
+
+    lines = ["  |  ".join(counts), f"Total tokens — {total_usage.format()}"]
+    if incomplete:
+        lines.append(f"Incomplete repositories: {', '.join(r.repo for r in incomplete)}")
+    if failed:
+        lines.append(f"Failed repositories: {', '.join(r.repo for r in failed)}")
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"Run Summary — {escape_markup(owner)}",
+            style="bold cyan" if not (failed or incomplete) else "bold yellow",
+        ),
+    )
+
+
 async def run_agent_for_repo(
     repo: str,
     settings: Settings,
@@ -302,7 +362,8 @@ async def run_agent_for_repo(
     review_wait: int = 0,
     hint: str | None = None,
     model: str | None = None,
-) -> None:
+    quiet_no_prs: bool = False,
+) -> RepoRunResult:
     """Run the triage agent for a single GitHub repository."""
     # Claims the root-logger records raised by this run; see _SdkIssueCollector.
     _current_repo.set(repo)
@@ -325,9 +386,10 @@ async def run_agent_for_repo(
         bot_prs = await _check_open_bot_prs(owner, repo_name, client, settings.bots)
 
         if not bot_prs:
-            click.echo("Open Pull Requests (Initial List)\n")
-            click.echo(f" • No open dependency update PRs were found for {repo}.\n")
-            return
+            if not quiet_no_prs:
+                click.echo("Open Pull Requests (Initial List)\n")
+                click.echo(f" • No open dependency update PRs were found for {repo}.\n")
+            return RepoRunResult(repo=repo, status="no_prs")
 
         workspace_tmp, policies, run_command = await _prepare_agent_environment(
             repo,
@@ -415,12 +477,17 @@ async def run_agent_for_repo(
             try:
                 response = await agent.chat(prompt)
                 await _render_agent_response(response, workspace_tmp=workspace_tmp)
-            except Exception:
+            except Exception as e:
                 logger.exception("Agent execution failed for %s", repo)
                 console.print(
                     f"\n[bold red]❌ Agent execution failed for {repo} (see log above).[/bold red]",
                 )
-                return
+                return RepoRunResult(
+                    repo=repo,
+                    status="failed",
+                    usage=_extract_token_usage(agent),
+                    error=_format_error(e),
+                )
             finally:
                 root_logger.removeHandler(issues)
 
@@ -445,21 +512,18 @@ async def run_agent_for_repo(
                     f"\n[bold green]✨ Agent execution completed for {repo}.[/bold green]",
                 )
 
-            usage = agent.conversation.total_usage
-            cached = usage.cached_content_token_count or 0
-            input_tokens = usage.prompt_token_count or 0
-            output_tokens = usage.candidates_token_count or 0
-            thinking = usage.thoughts_token_count or 0
-            total = usage.total_token_count or (input_tokens + output_tokens)
+            token_usage = _extract_token_usage(agent)
             console.print(
                 Panel(
-                    f"Input: {input_tokens:,} (Cached: {cached:,})  |  "
-                    f"Output: {output_tokens:,} (Thinking: {thinking:,})"
-                    f"  |  Total: {total:,}",
+                    token_usage.format(),
                     title=f"Token Usage — {repo}",
                     style="dim cyan",
                 ),
             )
+            run_status: Literal["completed", "incomplete"] = (
+                "incomplete" if (stopped_early or issues.messages) else "completed"
+            )
+            return RepoRunResult(repo=repo, status=run_status, usage=token_usage)
     finally:
         await client.close()
         cleanup_sandbox = getattr(run_command, "cleanup", None)
@@ -498,7 +562,7 @@ async def _validate_repo_accessibility(repo: str, token: str | None) -> None:
         await client.check_repo_accessible(owner_name, repo_name)
     except (httpx.HTTPError, GitHubClientError, ValueError) as e:
         click.secho(
-            f"❌ Failed to access repository '{repo}': {e}",
+            f"❌ Failed to access repository '{repo}': {_format_error(e)}",
             fg="red",
             bold=True,
         )
@@ -589,7 +653,7 @@ async def run_agent(
             repos = await get_repositories(owner, settings.github_token)
         except Exception as e:  # noqa: BLE001
             click.secho(
-                f"❌ Failed to fetch repositories for owner '{owner}': {e}",
+                f"❌ Failed to fetch repositories for owner '{owner}': {_format_error(e)}",
                 fg="red",
                 bold=True,
             )
@@ -608,30 +672,53 @@ async def run_agent(
         )
 
         semaphore = asyncio.Semaphore(concurrency)
+        total_repos = len(repos)
 
-        async def worker(r: str) -> None:
+        async def worker(idx: int, r: str) -> RepoRunResult:
             async with semaphore:
-                click.secho(f"▶️  Starting processing for repository: {r}", fg="yellow")
+                click.secho(f"▶️  [{idx}/{total_repos}] Starting processing for repository: {r}", fg="yellow")
                 try:
-                    await run_agent_for_repo(
+                    result = await run_agent_for_repo(
                         r,
                         settings,
                         max_attempts,
+                        quiet_no_prs=True,
                         **repo_kwargs,
                     )
-                    click.secho(
-                        f"✅ Finished processing for repository: {r}",
-                        fg="green",
-                        bold=True,
-                    )
                 except Exception as e:  # noqa: BLE001
+                    err_msg = _format_error(e)
                     click.secho(
-                        f"❌ Error processing repository {r}: {e}",
+                        f"❌ [{idx}/{total_repos}] Error processing repository {r}: {err_msg}",
                         fg="red",
                         bold=True,
                     )
+                    return RepoRunResult(repo=r, status="failed", error=err_msg)
 
-        await asyncio.gather(*(worker(r) for r in repos))
+                if result.status == "no_prs":
+                    click.secho(f"⏭ [{idx}/{total_repos}] {r} — no open bot PRs", dim=True)
+                elif result.status == "failed":
+                    err_suffix = f": {result.error}" if result.error else ""
+                    click.secho(
+                        f"❌ [{idx}/{total_repos}] Failed processing repository: {r}{err_suffix}",
+                        fg="red",
+                        bold=True,
+                    )
+                elif result.status == "incomplete":
+                    click.secho(
+                        f"⚠️  [{idx}/{total_repos}] Finished with warnings (incomplete): {r}",
+                        fg="yellow",
+                        bold=True,
+                    )
+                else:
+                    click.secho(
+                        f"✅ [{idx}/{total_repos}] Finished processing for repository: {r}",
+                        fg="green",
+                        bold=True,
+                    )
+                return result
+
+        results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
+        _print_run_summary(owner, list(results))
 
 
 def print_banner() -> None:

@@ -17,6 +17,7 @@ from dependency_director.main import (
     _validate_repo_accessibility,
     cli,
 )
+from dependency_director.render import _format_error
 from dependency_director.schemas import PullRequest
 
 
@@ -819,3 +820,18 @@ def test_build_agent_prompt_omits_bot_prs_when_none() -> None:
 
     assert "Initial open bot PRs" not in prompt
     assert '"bot_prs"' not in prompt
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (httpx.ReadTimeout(""), "ReadTimeout"),
+        (ValueError("   "), "ValueError"),
+        (httpx.ReadTimeout("timed out after 30s"), "ReadTimeout: timed out after 30s"),
+        (RuntimeError("agent crashed"), "RuntimeError: agent crashed"),
+    ],
+    ids=["empty-read-timeout", "whitespace-only", "non-empty-timeout", "runtime-error"],
+)
+def test_format_error(exc: Exception, expected: str) -> None:
+    """Verify _format_error includes the exception class and avoids blank trailing colons."""
+    assert _format_error(exc) == expected
