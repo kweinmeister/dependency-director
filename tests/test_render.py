@@ -19,9 +19,12 @@ from dependency_director.main import (
     _render_agent_response,
 )
 from dependency_director.render import (
+    TokenUsage,
     _format_tool_args,
     _preserve_status_line_breaks,
     _strip_ephemeral_file_links,
+    build_run_summary_panel,
+    build_token_usage_panel,
 )
 
 STATUS_LINES = (
@@ -46,11 +49,20 @@ def _response(*chunks: Any) -> MagicMock:
     return response
 
 
-async def _render(*chunks: Any, console_width: int = 80, workspace_tmp: str | None = None) -> str:
+async def _render(
+    *chunks: Any,
+    console_width: int = 80,
+    workspace_tmp: str | None = None,
+    repo_label: str | None = None,
+) -> str:
     """Render ``chunks`` the way a real turn would, and return what the terminal got."""
     console = Console(width=console_width, no_color=True, highlight=False)
     with patch("dependency_director.main.console", console), console.capture() as capture:
-        await _render_agent_response(_response(*chunks), workspace_tmp=workspace_tmp)
+        await _render_agent_response(
+            _response(*chunks),
+            workspace_tmp=workspace_tmp,
+            repo_label=repo_label,
+        )
     return capture.get()
 
 
@@ -265,3 +277,137 @@ async def test_bullet_status_lines_each_get_their_own_line() -> None:
     )
     output = await _render(bullets)
     assert sum("bump " in line for line in output.splitlines()) == 3
+
+
+def test_format_tool_args_omits_requested_keys() -> None:
+    """Omit specified keys while leaving default behavior unchanged."""
+    args = {"owner": "kweinmeister", "repo": "demo", "pr_number": 155.0}
+    assert _format_tool_args(args, omit_keys=("owner", "repo")) == "pr_number=155"
+    assert "owner='kweinmeister'" in _format_tool_args(args)
+
+
+@pytest.mark.asyncio
+async def test_render_agent_response_omits_owner_repo_and_never_wraps_long_tool_calls() -> None:
+    """Tool calls omit repetitive owner/repo kwargs and truncate cleanly inside 80 cols."""
+    calls = [
+        types.ToolCall(
+            name="get_pr_status",
+            args={"owner": "kweinmeister", "repo": "my-repo", "pr_number": 155.0},
+        ),
+        types.ToolCall(
+            name="run_command_sandboxed",
+            args={"command_line": "uv run pytest " + "a" * 120, "working_dir": "my-repo"},
+        ),
+    ]
+    output = await _render(*calls, console_width=80)
+    lines = [line for line in output.splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert "get_pr_status(pr_number=155)" in lines[0]
+    assert "owner=" not in lines[0]
+    assert "repo=" not in lines[0]
+    assert all(line.startswith("  ") for line in lines)
+    assert all(len(line) <= 80 for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_render_agent_response_with_repo_label_prefixes_tools_denials_and_status() -> None:
+    """Concurrent runs tag tool calls, policy denials, and status lines with [repo_label]."""
+    chunks: list[Any] = [
+        types.ToolCall(name="get_pr_status", args={"owner": "org", "repo": "my-repo", "pr_number": 7.0}),
+        f"{POLICY_DENIAL}✓ #7 fix pushed\n⚠ #8 not fixed: red base\n\nPlain prose line.\n```\n✓ fenced\n```\n",
+    ]
+    output = await _render(*chunks, console_width=100, repo_label="my-repo")
+    assert "[my-repo] 🔧 get_pr_status(pr_number=7)" in output
+    assert "[my-repo] ⏭ blocked by policy 'dry_run_block_push_sandboxed'" in output
+    assert "[my-repo] ✓ #7 fix pushed" in output
+    assert "[my-repo] ⚠ #8 not fixed: red base" in output
+    assert "Plain prose line." in output
+    assert "[my-repo] ✓ fenced" not in output
+
+
+def test_build_token_usage_panel_fits_80_columns_without_pipes() -> None:
+    """Token usage panel renders two aligned rows at 80 cols with no '|' separators."""
+    usage = TokenUsage(
+        input_tokens=12_345_678,
+        cached_tokens=9_876_543,
+        output_tokens=1_234_567,
+        thinking_tokens=654_321,
+        total_tokens=13_580_245,
+    )
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console.print(build_token_usage_panel("kweinmeister/narrative-analyzer", usage))
+    rendered = console.export_text()
+
+    assert "|" not in rendered
+    assert "Token Usage — kweinmeister/narrative-analyzer" in rendered
+    assert "Input: 12,345,678 (Cached: 9,876,543)" in rendered
+    assert "Output: 1,234,567 (Thinking: 654,321)" in rendered
+    assert "Total: 13,580,245" in rendered
+    body_lines = [line for line in rendered.splitlines() if line.startswith("│")]
+    assert len(body_lines) == 2
+    assert all(len(line) <= 80 for line in rendered.splitlines())
+
+
+def test_build_run_summary_panel_fits_80_columns_and_escapes_owner() -> None:
+    """Run summary panel renders cleanly at 80 cols, escapes owner markup, and omits empty rows."""
+    usage = TokenUsage(
+        input_tokens=1_300,
+        cached_tokens=500,
+        output_tokens=325,
+        thinking_tokens=125,
+        total_tokens=1_625,
+    )
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console.print(
+        build_run_summary_panel(
+            "[bold]org",
+            scanned=48,
+            completed=5,
+            incomplete=[],
+            skipped=41,
+            failed=["org/repo-a", "org/repo-b"],
+            total_usage=usage,
+        ),
+    )
+    rendered = console.export_text()
+
+    assert "|" not in rendered
+    assert "Run Summary — [bold]org" in rendered
+    assert "48 scanned, 5 completed, 41 skipped, 2 failed" in rendered
+    assert "Input: 1,300 (Cached: 500)" in rendered
+    assert "Output: 325 (Thinking: 125)" in rendered
+    assert "Total: 1,625" in rendered
+    assert "Failed" in rendered
+    assert "org/repo-a, org/repo-b" in rendered
+    assert "Incomplete" not in rendered
+    assert all(len(line) <= 80 for line in rendered.splitlines())
+
+
+def test_build_run_summary_panel_handles_large_token_totals_at_80_columns() -> None:
+    """Nine-digit multi-repo token totals stay unwrapped on their own lines at 80 cols."""
+    usage = TokenUsage(
+        input_tokens=123_456_789,
+        cached_tokens=98_765_432,
+        output_tokens=12_345_678,
+        thinking_tokens=9_876_543,
+        total_tokens=135_802_467,
+    )
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console.print(
+        build_run_summary_panel(
+            "large-org",
+            scanned=100,
+            completed=42,
+            incomplete=[],
+            skipped=58,
+            failed=[],
+            total_usage=usage,
+        ),
+    )
+    rendered = console.export_text()
+
+    assert "|" not in rendered
+    assert "Input: 123,456,789 (Cached: 98,765,432)" in rendered
+    assert "Output: 12,345,678 (Thinking: 9,876,543)" in rendered
+    assert "Total: 135,802,467" in rendered
+    assert all(len(line) <= 80 for line in rendered.splitlines())

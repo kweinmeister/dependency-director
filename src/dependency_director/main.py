@@ -19,8 +19,6 @@ from google.antigravity import Agent, LocalAgentConfig, types
 from google.antigravity.hooks import hooks, policy
 from rich.console import Console
 from rich.markdown import Markdown
-from rich.markup import escape as escape_markup
-from rich.panel import Panel
 from rich.theme import Theme
 
 from dependency_director.config import (
@@ -42,6 +40,13 @@ from dependency_director.render import (
     _preserve_status_line_breaks,
     _split_policy_denial,
     _strip_ephemeral_file_links,
+    build_run_summary_panel,
+    build_token_usage_panel,
+    render_banner,
+    render_cleaned_text,
+    render_policy_denial,
+    render_repo_header,
+    render_tool_call,
 )
 from dependency_director.sandbox import (
     create_run_command_tool,
@@ -171,6 +176,7 @@ async def _render_agent_response(
     response: types.ChatResponse,
     *,
     workspace_tmp: str | None = None,
+    repo_label: str | None = None,
 ) -> None:
     text_buffer: list[str] = []
     path_prefixes = _build_display_path_prefixes(workspace_tmp, SKILLS_PATH)
@@ -184,10 +190,10 @@ async def _render_agent_response(
         # of those lines rather than as the model having said something.
         policy, text = _split_policy_denial(text)
         if policy:
-            console.print(f"  ⏭ [tool.args]blocked by policy '{policy}'[/tool.args]")
+            render_policy_denial(console, policy, repo_label=repo_label)
         if text.strip():
             cleaned = _strip_ephemeral_file_links(_preserve_status_line_breaks(text))
-            console.print(Markdown(cleaned))
+            render_cleaned_text(console, cleaned, repo_label=repo_label)
 
     # The Antigravity SDK streams Thought, Text, and ToolCall chunks only;
     # tool execution exceptions are surfaced via ToolErrorHook.
@@ -198,16 +204,18 @@ async def _render_agent_response(
                 console.print(
                     Markdown(text.strip()),
                     style="thinking",
-                    width=100,
+                    width=min(console.width, 100),
                 )
             case types.Text(text=text):
                 text_buffer.append(text)
             case types.ToolCall(name=name, args=args):
                 _flush_text()
-                args_str = _format_tool_args(args, path_prefixes=path_prefixes)
-                console.print(
-                    f"  🔧 [tool.name]{name}[/tool.name]([tool.args]{args_str}[/tool.args])",
+                args_str = _format_tool_args(
+                    args,
+                    path_prefixes=path_prefixes,
+                    omit_keys=("owner", "repo"),
                 )
+                render_tool_call(console, name, args_str, repo_label=repo_label)
     _flush_text()
 
 
@@ -322,29 +330,20 @@ def _extract_token_usage(agent: Any) -> TokenUsage:
 
 def _print_run_summary(owner: str, results: list[RepoRunResult]) -> None:
     """Print a rollup summary panel after a multi-repo scan completes."""
-    completed = [r for r in results if r.status == "completed"]
-    incomplete = [r for r in results if r.status == "incomplete"]
-    skipped = [r for r in results if r.status == "no_prs"]
-    failed = [r for r in results if r.status == "failed"]
-
-    total_usage = TokenUsage.sum(r.usage for r in results)
-
-    counts = [f"Repositories scanned: {len(results)}", f"Completed: {len(completed)}"]
-    if incomplete:
-        counts.append(f"Incomplete: {len(incomplete)}")
-    counts.extend([f"Skipped (no open bot PRs): {len(skipped)}", f"Failed: {len(failed)}"])
-
-    lines = ["  |  ".join(counts), f"Total tokens — {total_usage.format()}"]
-    if incomplete:
-        lines.append(f"Incomplete repositories: {', '.join(r.repo for r in incomplete)}")
-    if failed:
-        lines.append(f"Failed repositories: {', '.join(r.repo for r in failed)}")
+    completed = sum(1 for r in results if r.status == "completed")
+    incomplete = [r.repo for r in results if r.status == "incomplete"]
+    skipped = sum(1 for r in results if r.status == "no_prs")
+    failed = [r.repo for r in results if r.status == "failed"]
 
     console.print(
-        Panel(
-            "\n".join(lines),
-            title=f"Run Summary — {escape_markup(owner)}",
-            style="bold cyan" if not (failed or incomplete) else "bold yellow",
+        build_run_summary_panel(
+            owner,
+            scanned=len(results),
+            completed=completed,
+            incomplete=incomplete,
+            skipped=skipped,
+            failed=failed,
+            total_usage=TokenUsage.sum(r.usage for r in results),
         ),
     )
 
@@ -363,6 +362,8 @@ async def run_agent_for_repo(
     hint: str | None = None,
     model: str | None = None,
     quiet_no_prs: bool = False,
+    progress_prefix: str | None = None,
+    repo_label: str | None = None,
 ) -> RepoRunResult:
     """Run the triage agent for a single GitHub repository."""
     # Claims the root-logger records raised by this run; see _SdkIssueCollector.
@@ -447,11 +448,7 @@ async def run_agent_for_repo(
         )
 
         mode_str = "Vertex AI" if settings.vertex else "Developer API"
-        click.secho(
-            f"🚀 Spawning Agent for {repo} [model: {effective_model} | mode: {mode_str}]...",
-            fg="cyan",
-            bold=True,
-        )
+        render_repo_header(console, repo, effective_model, mode_str, progress_prefix=progress_prefix)
         async with Agent(config=config) as agent:
             prompt = _build_agent_prompt(
                 owner,
@@ -465,7 +462,7 @@ async def run_agent_for_repo(
             prompt_display = prompt.split(_SEEDED_BOT_PRS_HEADER, 1)[0]
             wrapped_prompt = textwrap.fill(
                 prompt_display,
-                width=100,
+                width=max(40, min(console.width, 100)),
                 initial_indent="💬 Agent Prompt: ",
                 subsequent_indent="                 ",
             )
@@ -476,7 +473,11 @@ async def run_agent_for_repo(
             root_logger.addHandler(issues)
             try:
                 response = await agent.chat(prompt)
-                await _render_agent_response(response, workspace_tmp=workspace_tmp)
+                await _render_agent_response(
+                    response,
+                    workspace_tmp=workspace_tmp,
+                    repo_label=repo_label,
+                )
             except Exception as e:
                 logger.exception("Agent execution failed for %s", repo)
                 console.print(
@@ -513,13 +514,7 @@ async def run_agent_for_repo(
                 )
 
             token_usage = _extract_token_usage(agent)
-            console.print(
-                Panel(
-                    token_usage.format(),
-                    title=f"Token Usage — {repo}",
-                    style="dim cyan",
-                ),
-            )
+            console.print(build_token_usage_panel(repo, token_usage))
             run_status: Literal["completed", "incomplete"] = (
                 "incomplete" if (stopped_early or issues.messages) else "completed"
             )
@@ -673,45 +668,49 @@ async def run_agent(
 
         semaphore = asyncio.Semaphore(concurrency)
         total_repos = len(repos)
+        idx_width = len(str(total_repos))
 
         async def worker(idx: int, r: str) -> RepoRunResult:
+            progress = f"[{idx:>{idx_width}}/{total_repos}]"
+            repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
             async with semaphore:
-                click.secho(f"▶️  [{idx}/{total_repos}] Starting processing for repository: {r}", fg="yellow")
                 try:
                     result = await run_agent_for_repo(
                         r,
                         settings,
                         max_attempts,
                         quiet_no_prs=True,
+                        progress_prefix=progress,
+                        repo_label=repo_label,
                         **repo_kwargs,
                     )
                 except Exception as e:  # noqa: BLE001
                     err_msg = _format_error(e)
                     click.secho(
-                        f"❌ [{idx}/{total_repos}] Error processing repository {r}: {err_msg}",
+                        f"❌ {progress} Error processing repository {r}: {err_msg}",
                         fg="red",
                         bold=True,
                     )
                     return RepoRunResult(repo=r, status="failed", error=err_msg)
 
                 if result.status == "no_prs":
-                    click.secho(f"⏭ [{idx}/{total_repos}] {r} — no open bot PRs", dim=True)
+                    click.secho(f"⏭ {progress} {r} — no open bot PRs", dim=True)
                 elif result.status == "failed":
                     err_suffix = f": {result.error}" if result.error else ""
                     click.secho(
-                        f"❌ [{idx}/{total_repos}] Failed processing repository: {r}{err_suffix}",
+                        f"❌ {progress} Failed processing repository: {r}{err_suffix}",
                         fg="red",
                         bold=True,
                     )
                 elif result.status == "incomplete":
                     click.secho(
-                        f"⚠️  [{idx}/{total_repos}] Finished with warnings (incomplete): {r}",
+                        f"⚠️  {progress} Finished with warnings (incomplete): {r}",
                         fg="yellow",
                         bold=True,
                     )
                 else:
                     click.secho(
-                        f"✅ [{idx}/{total_repos}] Finished processing for repository: {r}",
+                        f"✅ {progress} Finished processing for repository: {r}",
                         fg="green",
                         bold=True,
                     )
@@ -723,17 +722,7 @@ async def run_agent(
 
 def print_banner() -> None:
     """Print the dependency-director ascii banner and initialization messages."""
-    banner = r"""
-    ____                            __                      ____  _                __
-   / __ \___  ____  ___  ____  ____/ /__  ____  _______  __/ __ \(_)_______  _____/ /_____  _____
-  / / / / _ \/ __ \/ _ \/ __ \/ __  / _ \/ __ \/ ___/ / / / / / / / ___/ _ \/ ___/ __/ __ \/ ___/
- / /_/ /  __/ /_/ /  __/ / / / /_/ /  __/ / / / /__/ /_/ / /_/ / / /  /  __/ /__/ /_/ /_/ / /
-/_____/\___/ .___/\___/_/ /_/\__,_/\___/_/ /_/\___/\__, /_____/_/_/   \___/\___/\__/\____/_/
-          /_/                                     /____/
-"""
-    console.print(banner, style="banner", highlight=False)
-    console.print("Autonomous Dependency Triage Agent", style="status")
-    console.rule(style="dim")
+    render_banner(console)
 
 
 def _check_sandbox_requirements(*, verify_all: bool, no_sandbox: bool) -> None:

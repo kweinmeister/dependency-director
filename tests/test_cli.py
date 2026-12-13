@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from click.testing import CliRunner
+from rich.console import Console
+from rich.theme import Theme
 
 from dependency_director.config import Settings
 from dependency_director.github_client import GitHubNotFoundError
@@ -16,8 +18,9 @@ from dependency_director.main import (
     _check_sandbox_requirements,
     _validate_repo_accessibility,
     cli,
+    print_banner,
 )
-from dependency_director.render import _format_error
+from dependency_director.render import _BANNER_MIN_WIDTH, _format_error
 from dependency_director.schemas import PullRequest
 
 
@@ -835,3 +838,25 @@ def test_build_agent_prompt_omits_bot_prs_when_none() -> None:
 def test_format_error(exc: Exception, expected: str) -> None:
     """Verify _format_error includes the exception class and avoids blank trailing colons."""
     assert _format_error(exc) == expected
+
+
+def test_print_banner_responsive_width() -> None:
+    """Use compact header below _BANNER_MIN_WIDTH and full ASCII art at or above it."""
+    theme = Theme({"banner": "bold cyan", "status": "cyan"})
+    for width in (80, _BANNER_MIN_WIDTH - 1):
+        narrow = Console(width=width, record=True, no_color=True, highlight=False, theme=theme)
+        with patch("dependency_director.main.console", narrow):
+            print_banner()
+        narrow_out = narrow.export_text()
+        assert "dependency-director — Autonomous Dependency Triage Agent" in narrow_out
+        assert "/_____/" not in narrow_out
+        assert all(len(line) <= width for line in narrow_out.splitlines())
+
+    for width in (_BANNER_MIN_WIDTH, 120):
+        wide = Console(width=width, record=True, no_color=True, highlight=False, theme=theme)
+        with patch("dependency_director.main.console", wide):
+            print_banner()
+        wide_out = wide.export_text()
+        assert "/_____/" in wide_out
+        assert "Autonomous Dependency Triage Agent" in wide_out
+        assert all(len(line) <= width for line in wide_out.splitlines())

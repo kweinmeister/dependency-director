@@ -180,6 +180,7 @@ def test_output_format(instructions: types.TemplatedSystemInstructions) -> None:
     assert "GREEN" in content
     assert "RED" in content
     assert str(3) in content
+    assert "• #<n> <title> — <GREEN|RED|CONFLICT|BEHIND|BLOCKED>" in content
 
 
 def test_output_format_has_a_state_for_no_fix_attempted(
