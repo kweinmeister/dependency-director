@@ -1300,7 +1300,7 @@ def test_workflow_checks_base_ci_before_green_merges_when_red_prs_exist(
     workflow = _section_content(instructions, "workflow")
     assert workflow.index("get_branch_ci_status") < workflow.index("merge_bot_pr")
     step2 = workflow[: workflow.index("3. Process PRs")]
-    assert "get_branch_ci_status(owner, repo, base_ref)" in step2
+    assert "get_branch_ci_status(owner, repo, branch=<base_ref>)" in step2
     assert "base_ref targeted by those RED PRs" in step2
     assert "BEFORE merging any GREEN PRs" in step2
     assert "PENDING" in step2

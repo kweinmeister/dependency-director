@@ -147,7 +147,7 @@ def get_system_instructions(
             "2. Check status via 'get_pr_status(owner, repo, pr_number)'. "
             "Do NOT retrieve logs here (only for RED PRs).\n"
             f"{status_classification}"
-            "   - If any PR is RED, call 'get_branch_ci_status(owner, repo, base_ref)' ONCE per distinct "
+            "   - If any PR is RED, call 'get_branch_ci_status(owner, repo, branch=<base_ref>)' ONCE per distinct "
             "base_ref targeted by those RED PRs BEFORE merging any GREEN PRs into that branch "
             "(merging a GREEN PR puts base_ref CI into PENDING), and reuse that pre-merge verdict "
             "when processing RED PRs.\n"
