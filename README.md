@@ -311,7 +311,7 @@ file. A template is provided in [`.env.template`](.env.template).
 | `DEPDIRECTOR_MAX_OUTPUT_CHARS`  | Characters kept per stream from each command's output (0 = unlimited).                      | `24000`                                                                   |
 | `DEPDIRECTOR_MAX_OUTPUT_LINES`  | Lines kept per stream from each command's output; the middle is dropped (0 = unlimited).    | `200`                                                                     |
 | `DEPDIRECTOR_MAX_TOOL_CALLS`    | Maximum tool invocations allowed per repository run (0 = unlimited).                        | `150`                                                                     |
-| `DEPDIRECTOR_MODEL`             | Gemini model identifier to use (e.g. `gemini-4-hydrogen`).                                 | `gemini-4-hydrogen`                                                       |
+| `DEPDIRECTOR_MODEL`             | Gemini model identifier to use (e.g. `gemini-helium`).                                     | `gemini-helium`                                                           |
 | `DEPDIRECTOR_NO_SANDBOX`        | Set to `true` to disable sandbox-runtime (srt) sandboxing.                                  | `false`                                                                   |
 | `DEPDIRECTOR_OWNER`             | Default GitHub user or organization to scan (can be overridden by CLI argument).            | _(Optional)_                                                              |
 | `DEPDIRECTOR_REVIEW_WAIT`       | Minutes to poll for review bot comments after pushing a fix (0 = disabled).                 | `0`                                                                       |
@@ -422,7 +422,7 @@ depdirector --help
 | `-w, --review-wait`  | Minutes to wait for review comments after pushing a fix (overrides env).                                     |
 | `-H, --hint`         | Extra context appended to the agent prompt (e.g. skip a PR or supply target guidance).                       |
 | `--no-sandbox`       | Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).         |
-| `--model`            | Gemini model identifier override (defaults to `DEPDIRECTOR_MODEL` / `gemini-4-hydrogen`).                    |
+| `--model`            | Gemini model identifier override (defaults to `DEPDIRECTOR_MODEL` / `gemini-helium`).                        |
 
 <!-- markdownlint-enable MD013 MD060 -->
 

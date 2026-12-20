@@ -65,7 +65,7 @@ from .conftest import AsyncFSHelper
             "/path/to/custom.json",
             "gemini-3.6-pro",
         ),
-        ({}, 1, 3, "", "", "", "gemini-4-hydrogen"),
+        ({}, 1, 3, "", "", "", "gemini-helium"),
     ],
 )
 def test_settings_loading(
@@ -345,10 +345,10 @@ async def test_agent_spawn_status_output(
         settings=settings,
         max_attempts=3,
         dry_run=True,
-        model="gemini-4-hydrogen",
+        model="gemini-helium",
     )
     captured = capsys.readouterr()
-    assert "test-owner/test-repo  (gemini-4-hydrogen · Developer API · dry-run)" in captured.out
+    assert "test-owner/test-repo  (gemini-helium · Developer API · dry-run)" in captured.out
 
 
 @pytest.mark.parametrize(

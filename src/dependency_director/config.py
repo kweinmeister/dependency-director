@@ -118,6 +118,7 @@ DEFAULT_CACHE_DIR: str = str(Path(tempfile.gettempdir()) / "dependency-director-
 DEFAULT_MAX_MODEL_CALLS = 100
 DEFAULT_MAX_TOOL_CALLS = 150
 DEFAULT_COMPACTION_TOKENS = 200_000
+DEFAULT_MODEL = "gemini-helium"
 MAX_SDK_CALL_LIMIT = 2_147_483_647
 
 DEFAULT_SRT_SETTINGS_PATH: str = str(
@@ -226,7 +227,7 @@ class Settings(BaseSettings):
         validation_alias="depdirector_command_timeout",
     )
     model: str = Field(
-        default="gemini-4-hydrogen",
+        default=DEFAULT_MODEL,
         validation_alias="depdirector_model",
     )
     max_output_lines: int = Field(
