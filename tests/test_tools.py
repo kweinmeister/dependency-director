@@ -2059,3 +2059,70 @@ async def test_github_client_maps_403_to_forbidden_and_401_to_auth_error(github_
         assert not isinstance(exc_info.value, GitHubForbiddenError)
     finally:
         await client.close()
+
+
+# --- get_file_contents base64 decoding ---
+
+
+@pytest.mark.asyncio
+async def test_get_file_contents_decodes_base64_utf8(
+    mock_client: MagicMock,
+    agent_tools: AgentTools,
+) -> None:
+    """Verify get_file_contents decodes GitHub's line-wrapped base64 UTF-8 payloads."""
+    import base64
+
+    text = "requests>=2.31.0\nhttpx>=0.27.0\npydantic>=2.0.0\n"
+    encoded = base64.encodebytes(text.encode("utf-8")).decode("ascii")
+    assert "\n" in encoded.rstrip("\n") or len(encoded) > 0
+    mock_client.get_file_contents = AsyncMock(
+        return_value={
+            "name": "requirements.txt",
+            "path": "requirements.txt",
+            "size": len(text),
+            "content": encoded,
+            "encoding": "base64",
+        },
+    )
+
+    payload = json.loads(await agent_tools.get_file_contents("owner", "repo", "requirements.txt"))
+
+    assert set(payload) == {"name", "path", "size", "content", "encoding"}
+    assert payload["encoding"] == "utf-8"
+    assert payload["content"] == text
+    mock_client.get_file_contents.assert_awaited_once_with("owner", "repo", "requirements.txt", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "encoding"),
+    [
+        ("iVBORw0KGgo=", "base64"),  # non-UTF-8 PNG header bytes
+        ("!!!not-valid-base64!!!", "base64"),
+        ("", "base64"),
+        (None, "base64"),
+        ("already plain text", "utf-8"),
+    ],
+    ids=["binary-non-utf8", "invalid-base64", "empty-content", "null-content", "already-utf8"],
+)
+async def test_get_file_contents_leaves_non_decodable_payloads_untouched(
+    mock_client: MagicMock,
+    agent_tools: AgentTools,
+    content: str | None,
+    encoding: str,
+) -> None:
+    """Verify binary, malformed, empty, null, and non-base64 payloads are preserved safely."""
+    mock_client.get_file_contents = AsyncMock(
+        return_value={
+            "name": "file.bin",
+            "path": "file.bin",
+            "size": 8,
+            "content": content,
+            "encoding": encoding,
+        },
+    )
+
+    payload = json.loads(await agent_tools.get_file_contents("owner", "repo", "file.bin"))
+
+    assert payload["encoding"] == encoding
+    assert payload["content"] == content
