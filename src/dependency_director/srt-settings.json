@@ -26,7 +26,8 @@
       "registry.npmjs.org",
       "registry.yarnpkg.com",
       "release-assets.githubusercontent.com",
-      "ssh.dev.azure.com"
+      "ssh.dev.azure.com",
+      "storage.googleapis.com"
     ],
     "deniedDomains": [
       "*.ngrok.io",
