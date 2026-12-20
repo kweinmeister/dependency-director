@@ -19,13 +19,17 @@ from dependency_director.main import (
     _render_agent_response,
 )
 from dependency_director.render import (
+    PrCounts,
     TokenUsage,
     _format_tool_args,
     _preserve_status_line_breaks,
+    _print_run_summary,
     _strip_ephemeral_file_links,
     build_run_summary_panel,
     build_token_usage_panel,
+    extract_pr_outcome,
     format_tool_call,
+    parse_pr_outcomes,
 )
 
 STATUS_LINES = (
@@ -466,4 +470,170 @@ def test_build_run_summary_panel_handles_large_token_totals_at_80_columns() -> N
     assert "Input: 123,456,789 (Cached: 98,765,432)" in rendered
     assert "Output: 12,345,678 (Thinking: 9,876,543)" in rendered
     assert "Total: 135,802,467" in rendered
+    assert "PRs" not in rendered
     assert all(len(line) <= 80 for line in rendered.splitlines())
+
+
+def test_format_tool_call_shortens_embedded_paths_in_run_command() -> None:
+    """Shorten workspace and skill prefixes embedded in shell commands and env assignments."""
+    workspace = "/var/folders/4x/9jqqft7d09z48y65tc6snnwc00l9wv/T/dependency-director-3e18d59a"
+    prefixes = [(workspace, ""), (str(SKILLS_PATH), "skills/")]
+
+    env_cmd = format_tool_call(
+        "run_command_sandboxed",
+        {
+            "command_line": (
+                f"env GOCACHE={workspace}/cache XDG_CONFIG_HOME={workspace}/.config go vet ./..."
+            ),
+        },
+        path_prefixes=prefixes,
+    )
+    assert env_cmd.plain == "  $ env GOCACHE=cache XDG_CONFIG_HOME=.config go vet ./..."
+
+    bare_cmd = format_tool_call(
+        "run_command_sandboxed",
+        {"command_line": f'cd {workspace} && cat "{workspace}/repo/main.py" && ls {workspace}/'},
+        path_prefixes=prefixes,
+    )
+    assert bare_cmd.plain == '  $ cd . && cat "repo/main.py" && ls .'
+
+    sibling_cmd = format_tool_call(
+        "run_command_sandboxed",
+        {"command_line": f"ls {workspace}-other/file.py"},
+        path_prefixes=prefixes,
+    )
+    assert sibling_cmd.plain == f"  $ ls {workspace}-other/file.py"
+
+    skill_cmd = format_tool_call(
+        "run_command_sandboxed",
+        {"command_line": f"cat {SKILLS_PATH}/code-review-and-quality/SKILL.md"},
+        path_prefixes=prefixes,
+    )
+    assert skill_cmd.plain == "  $ cat skills/code-review-and-quality/SKILL.md"
+
+
+def test_pr_counts_sum_and_from_outcomes() -> None:
+    """Sum PrCounts across repos and compute counts from a deduplicated outcomes dict."""
+    total = PrCounts.sum(
+        [
+            PrCounts(merged=3, fixed=1),
+            PrCounts(merged=2, rebased=4, skipped=1),
+            PrCounts(),
+        ],
+    )
+    assert total == PrCounts(merged=5, fixed=1, rebased=4, skipped=1)
+    assert total.total == 11
+    assert PrCounts.from_outcomes({1: "merged", 2: "fixed", 3: "rebased", 4: "skipped", 5: "merged"}) == PrCounts(
+        merged=2,
+        fixed=1,
+        rebased=1,
+        skipped=1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("✓ #12 merged", (12, "merged")),
+        ("✓ #13 fixed and pushed", (13, "fixed")),
+        ("✓ #14 fix pushed", (14, "fixed")),
+        ("⏭ #23 skipped (rebase requested)", (23, "rebased")),
+        ("⏭ #24 skipped (CI re-run requested)", (24, "skipped")),
+        ("⚠ #15 not fixed: base branch main is red", (15, "skipped")),
+        ("✗ #16 skipped: dependency registry unavailable in sandbox", (16, "skipped")),
+        ("✗ #17 failed after 3 attempts", (17, "skipped")),
+        ("• #18 bump foo — GREEN", None),
+        ("Plain prose mentioning #19 merged", None),
+    ],
+)
+def test_extract_pr_outcome(line: str, expected: tuple[int, str] | None) -> None:
+    """Recognize per-PR completion status lines and ignore non-status text."""
+    assert extract_pr_outcome(line) == expected
+
+
+def test_parse_pr_outcomes_deduplicates_updates_and_ignores_fences() -> None:
+    """Deduplicate repeated PR lines, let later outcomes win, and skip fenced code blocks."""
+    text = (
+        "⏭ #10 skipped (rebase requested)\n"
+        "✓ #11 fixed and pushed\n"
+        "⚠ #12 not fixed: upstream constraint\n"
+        "```\n"
+        "✓ #99 merged\n"
+        "```\n"
+        "✓ #10 merged\n"
+        "✓ #11 fixed and pushed\n"
+    )
+    assert parse_pr_outcomes(text) == {
+        10: "merged",
+        11: "fixed",
+        12: "skipped",
+    }
+
+
+def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None:
+    """Show the PRs row with non-zero buckets only, and omit it when all counts are zero."""
+    usage = TokenUsage(input_tokens=100, output_tokens=50, total_tokens=150)
+
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=5,
+            completed=3,
+            incomplete=[],
+            skipped=2,
+            failed=[],
+            total_usage=usage,
+            pr_counts=PrCounts(merged=12, fixed=2, rebased=4, skipped=1),
+        ),
+    )
+    rendered = console.export_text()
+    assert "PRs" in rendered
+    assert "12 merged, 2 fixed, 4 rebased, 1 skipped" in rendered
+    assert all(len(line) <= 80 for line in rendered.splitlines())
+
+    partial_console = Console(width=80, record=True, no_color=True, highlight=False)
+    partial_console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=2,
+            completed=1,
+            incomplete=[],
+            skipped=1,
+            failed=[],
+            total_usage=usage,
+            pr_counts=PrCounts(merged=3),
+        ),
+    )
+    partial_rendered = partial_console.export_text()
+    assert "3 merged" in partial_rendered
+    assert "fixed" not in partial_rendered
+    assert "rebased" not in partial_rendered
+
+
+def test_print_run_summary_rolls_up_pr_counts() -> None:
+    """_print_run_summary sums PrCounts from every RepoRunResult into the PRs row."""
+    from dependency_director.render import RepoRunResult
+
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    _print_run_summary(
+        console,
+        "my-org",
+        [
+            RepoRunResult(
+                repo="my-org/a",
+                status="completed",
+                usage=TokenUsage(total_tokens=10),
+                pr_counts=PrCounts(merged=2, fixed=1),
+            ),
+            RepoRunResult(
+                repo="my-org/b",
+                status="completed",
+                usage=TokenUsage(total_tokens=20),
+                pr_counts=PrCounts(merged=1, rebased=2, skipped=1),
+            ),
+        ],
+    )
+    rendered = console.export_text()
+    assert "PRs" in rendered
+    assert "3 merged, 1 fixed, 2 rebased, 1 skipped" in rendered

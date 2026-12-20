@@ -22,7 +22,7 @@ from dependency_director.main import (
     run_agent,
     run_agent_for_repo,
 )
-from dependency_director.render import TokenUsage
+from dependency_director.render import PrCounts, TokenUsage
 
 
 @pytest.mark.asyncio
@@ -1265,7 +1265,12 @@ async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
             dry_run=False,
         )
 
-    assert result == RepoRunResult(repo="test-owner/green-repo", status="completed", usage=TokenUsage())
+    assert result == RepoRunResult(
+        repo="test-owner/green-repo",
+        status="completed",
+        usage=TokenUsage(),
+        pr_counts=PrCounts(merged=len(settings.bots)),
+    )
     mock_agent_class.assert_not_called()
     mock_prepare.assert_not_awaited()
     output = capsys.readouterr().out
@@ -1291,7 +1296,12 @@ async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
             dry_run=True,
         )
 
-    assert result == RepoRunResult(repo="test-owner/green-repo", status="completed", usage=TokenUsage())
+    assert result == RepoRunResult(
+        repo="test-owner/green-repo",
+        status="completed",
+        usage=TokenUsage(),
+        pr_counts=PrCounts(merged=len(settings.bots)),
+    )
     mock_agent_class.assert_not_called()
     output = capsys.readouterr().out
     assert "[DRY-RUN] Fast-path simulated merging all green PRs for test-owner/green-repo (0 LLM tokens)." in output
