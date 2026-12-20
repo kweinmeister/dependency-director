@@ -12,7 +12,7 @@ from dependency_director.config import BotConfig
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.render import render_repo_header
 from dependency_director.schemas import PrStatus, PullRequest
-from dependency_director.tools import _check_ci, _make_merge_bot_pr, _make_wait_for_ci
+from dependency_director.tools import _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
 
 _INITIAL_STATUS_CONCURRENCY = 5
 
@@ -20,6 +20,11 @@ _INITIAL_STATUS_CONCURRENCY = 5
 def _is_green_and_clean(ci_status: str, merge_status: str) -> bool:
     """Return True when a PR's CI is passing (or absent) and its merge state is CLEAN."""
     return ci_status in ("GREEN", "NONE") and merge_status == "CLEAN"
+
+
+def _needs_rebase(ci_status: str, merge_status: str) -> bool:
+    """Return True when a PR became CONFLICT or BEHIND without failing CI."""
+    return merge_status in ("CONFLICT", "BEHIND") and ci_status != "RED"
 
 
 def _parse_pr_status(payload: str) -> PrStatus | None:
@@ -75,21 +80,49 @@ async def try_merge_green_prs_fast_path(
         click.echo(f"  {label_prefix}• #{pr.number} {pr.title} — GREEN")
 
     merge_bot_pr = _make_merge_bot_pr(client, bots, dry_run=dry_run)
+    rebase_bot_pr = _make_rebase_bot_pr(client, bots, dry_run=dry_run)
     wait_for_ci = _make_wait_for_ci(client)
+    remaining: list[PullRequest] = []
 
     for idx, pr in enumerate(bot_prs):
         if idx > 0 and not dry_run:
             initial_ci = initial_statuses[idx][0]
             if initial_ci == "NONE":
                 ci_status, merge_status, _ = await _check_ci(client, owner, repo_name, pr.number)
-                is_ready = _is_green_and_clean(ci_status, merge_status)
             else:
                 status_payload = await wait_for_ci(owner, repo_name, pr.number)
                 parsed = _parse_pr_status(status_payload)
-                is_ready = parsed is not None and _is_green_and_clean(parsed.ci_status, parsed.merge_status)
-            if not is_ready:
-                click.echo(f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.")
-                return list(bot_prs[idx:])
+                if parsed is None:
+                    click.echo(
+                        f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.",
+                    )
+                    remaining.extend(bot_prs[idx:])
+                    return remaining
+                ci_status, merge_status = parsed.ci_status, parsed.merge_status
+
+            if _needs_rebase(ci_status, merge_status):
+                reason = merge_status.lower()
+                click.echo(f"  {label_prefix}→ Rebasing #{pr.number} ({reason})")
+                try:
+                    rebase_result = await rebase_bot_pr(owner, repo_name, pr.number)
+                except (httpx.HTTPStatusError, PermissionError, GitHubNotFoundError) as exc:
+                    click.echo(f"  {label_prefix}↪ #{pr.number} rebase failed ({exc}); handing to agent.")
+                    remaining.append(pr)
+                    continue
+                if rebase_result.startswith("Successfully requested rebase"):
+                    click.echo(f"  {label_prefix}⏭ #{pr.number} skipped (rebase requested)")
+                    continue
+                if rebase_result.startswith("Rebase already requested"):
+                    click.echo(f"  {label_prefix}⏭ #{pr.number} skipped (rebase already requested)")
+                    continue
+                click.echo(f"  {label_prefix}↪ #{pr.number} rebase refused; handing to agent.")
+                remaining.append(pr)
+                continue
+
+            if not _is_green_and_clean(ci_status, merge_status):
+                click.echo(f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing to agent.")
+                remaining.append(pr)
+                continue
 
         if dry_run:
             click.echo(f"  {label_prefix}→ [DRY-RUN] Merging #{pr.number} (green)")
@@ -100,14 +133,16 @@ async def try_merge_green_prs_fast_path(
             merge_result = await merge_bot_pr(owner, repo_name, pr.number)
         except (httpx.HTTPStatusError, PermissionError, GitHubNotFoundError) as exc:
             click.echo(f"  {label_prefix}↪ #{pr.number} merge failed ({exc}); handing remaining PRs to agent.")
-            return list(bot_prs[idx:])
+            remaining.extend(bot_prs[idx:])
+            return remaining
         if not dry_run and not merge_result.startswith("Successfully merged"):
             click.echo(f"  {label_prefix}↪ #{pr.number} could not be merged; handing remaining PRs to agent.")
-            return list(bot_prs[idx:])
+            remaining.extend(bot_prs[idx:])
+            return remaining
 
         if dry_run:
             click.echo(f"  {label_prefix}{merge_result}")
         else:
             click.echo(f"  {label_prefix}✓ #{pr.number} merged")
 
-    return []
+    return remaining
