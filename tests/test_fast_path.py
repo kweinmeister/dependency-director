@@ -55,6 +55,18 @@ def _make_mock_client() -> MagicMock:
     client = MagicMock(spec=GitHubClient)
     client.get_pr_author = AsyncMock(return_value="dependabot[bot]")
     client.merge_pr = AsyncMock(return_value={"message": "Pull Request successfully merged"})
+    client.list_pr_commits = AsyncMock(
+        return_value=[
+            {
+                "sha": "bot-sha",
+                "author": {"login": "dependabot[bot]"},
+                "commit": {"author": {"date": "2026-06-02T00:00:00Z"}, "committer": {"date": "2026-06-02T00:00:00Z"}},
+            },
+        ],
+    )
+    client.list_issue_comments = AsyncMock(return_value=[])
+    client.comment_on_pr = AsyncMock(return_value={"id": 1})
+    client.get_pr_details = AsyncMock()
     return client
 
 
@@ -258,8 +270,10 @@ async def test_fast_path_mixed_repo_returns_all_prs_untouched(bad_ci: str, bad_m
 
 
 @pytest.mark.asyncio
-async def test_fast_path_mid_sequence_conflict_on_wait_for_ci_hands_off_remaining() -> None:
-    """When PR #2 becomes CONFLICT after PR #1 merges, stop and hand [#2, #3] to the agent."""
+async def test_fast_path_mid_sequence_conflict_rebases_and_merges_later_prs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When PR #2 becomes CONFLICT (bot-only) after PR #1 merges, request rebase and still merge PR #3."""
     prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
     client = _make_mock_client()
 
@@ -267,7 +281,10 @@ async def test_fast_path_mid_sequence_conflict_on_wait_for_ci_hands_off_remainin
         side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
     )
     mock_wait_for_ci = AsyncMock(
-        return_value=_status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
+        side_effect=[
+            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
     )
 
     with (
@@ -283,7 +300,303 @@ async def test_fast_path_mid_sequence_conflict_on_wait_for_ci_hands_off_remainin
             dry_run=False,
         )
 
-    assert [pr.number for pr in remaining] == [2, 3]
+    assert remaining == []
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+    client.comment_on_pr.assert_awaited_once_with("owner", "repo", 2, "@dependabot rebase")
+    client.get_pr_details.assert_not_awaited()
+    stdout = capsys.readouterr().out
+    assert "→ Rebasing #2 (conflict)" in stdout
+    assert "⏭ #2 skipped (rebase requested)" in stdout
+    assert "✓ #3 merged" in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_behind_rebases_and_merges_later_prs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When PR #2 becomes BEHIND (bot-only) after PR #1 merges, request rebase and still merge PR #3."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="GREEN", merge_status="BEHIND")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert remaining == []
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+    client.comment_on_pr.assert_awaited_once_with("owner", "repo", 2, "@dependabot rebase")
+    stdout = capsys.readouterr().out
+    assert "→ Rebasing #2 (behind)" in stdout
+    assert "⏭ #2 skipped (rebase requested)" in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_red_hands_pr_to_agent_and_continues() -> None:
+    """When PR #2 turns RED after PR #1 merges, hand #2 to the agent while still merging #3."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="RED", merge_status="CONFLICT")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+    client.comment_on_pr.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_refused_rebase_human_commit_falls_back_to_agent() -> None:
+    """When a conflicting PR carries a human commit, rebase is refused and the PR falls back to the agent."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+    client.list_pr_commits = AsyncMock(
+        return_value=[
+            {
+                "sha": "human-sha",
+                "author": {"login": "human-dev"},
+                "commit": {"author": {"date": "2026-06-02T00:00:00Z"}, "committer": {"date": "2026-06-02T00:00:00Z"}},
+            },
+        ],
+    )
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+    client.comment_on_pr.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_already_requested_rebase_skips_without_comment(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When a rebase comment was already posted after the latest commit, skip cleanly without re-commenting."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+    client.list_issue_comments = AsyncMock(
+        return_value=[
+            {
+                "id": 10,
+                "body": "@dependabot rebase",
+                "created_at": "2026-06-02T01:00:00Z",
+                "user": {"login": "bot-runner"},
+            },
+        ],
+    )
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert remaining == []
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+    client.comment_on_pr.assert_not_awaited()
+    stdout = capsys.readouterr().out
+    assert "⏭ #2 skipped (rebase already requested)" in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_rebase_error_falls_back_to_agent() -> None:
+    """When rebase_bot_pr raises an HTTP error, fall back that PR to the agent and continue."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+    request = httpx.Request("POST", "https://api.github.com/repos/owner/repo/issues/2/comments")
+    response = httpx.Response(500, request=request)
+    client.comment_on_pr = AsyncMock(
+        side_effect=httpx.HTTPStatusError("500 Server Error", request=request, response=response),
+    )
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_rebase_timeout_falls_back_to_agent() -> None:
+    """When rebase_bot_pr raises httpx.TimeoutException, fall back that PR to the agent and continue."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+    client.comment_on_pr = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fast_path_preserves_earlier_remaining_on_subsequent_timeout() -> None:
+    """When #2 is appended to remaining and #3 times out in wait_for_ci, return [#2, #3, #4]."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3), _make_pr(4)]
+    client = _make_mock_client()
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3), _status_tuple(4)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="RED", merge_status="CLEAN")[2],
+            "CI still pending for PR #3 after polling 10 times. {}",
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2, 3, 4]
     client.merge_pr.assert_awaited_once_with("owner", "repo", 1)
 
 
