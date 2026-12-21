@@ -1,5 +1,6 @@
 """Tests for repository client and git command tools in dependency-director."""
 
+import base64
 import json
 from collections.abc import Callable
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2070,11 +2071,9 @@ async def test_get_file_contents_decodes_base64_utf8(
     agent_tools: AgentTools,
 ) -> None:
     """Verify get_file_contents decodes GitHub's line-wrapped base64 UTF-8 payloads."""
-    import base64
-
-    text = "requests>=2.31.0\nhttpx>=0.27.0\npydantic>=2.0.0\n"
+    text = "requests>=2.31.0\nhttpx>=0.27.0\npydantic>=2.0.0\npytest>=8.0.0\nruff>=0.6.0\n"
     encoded = base64.encodebytes(text.encode("utf-8")).decode("ascii")
-    assert "\n" in encoded.rstrip("\n") or len(encoded) > 0
+    assert "\n" in encoded.rstrip("\n")
     mock_client.get_file_contents = AsyncMock(
         return_value={
             "name": "requirements.txt",

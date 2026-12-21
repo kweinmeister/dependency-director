@@ -715,6 +715,22 @@ def _filter_lockfile_diffs(raw_diff: str) -> str:
     return "\n".join(output)
 
 
+def _decode_file_contents(file_contents: FileContents) -> FileContents:
+    """Decode base64-encoded UTF-8 file contents in place of raw base64.
+
+    Leaves non-base64 payloads, empty content, invalid base64, and non-UTF-8
+    binary files untouched so callers always receive a valid ``FileContents``.
+    """
+    if file_contents.encoding != "base64" or not file_contents.content:
+        return file_contents
+    compact = "".join(file_contents.content.split())
+    try:
+        decoded = base64.b64decode(compact, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return file_contents
+    return file_contents.model_copy(update={"content": decoded, "encoding": "utf-8"})
+
+
 def _make_legacy_tools(
     client: GitHubClient,
     output_limits: OutputLimits = DEFAULT_OUTPUT_LIMITS,
@@ -738,21 +754,6 @@ def _make_legacy_tools(
         """
         files = await client.get_pr_files(owner, repo, pr_number)
         return json_payload_list(files)
-
-    def _decode_file_contents(file_contents: FileContents) -> FileContents:
-        """Decode base64-encoded UTF-8 file contents in place of raw base64.
-
-        Leaves non-base64 payloads, empty content, invalid base64, and non-UTF-8
-        binary files untouched so callers always receive a valid ``FileContents``.
-        """
-        if file_contents.encoding != "base64" or not file_contents.content:
-            return file_contents
-        compact = "".join(file_contents.content.split())
-        try:
-            decoded = base64.b64decode(compact, validate=True).decode("utf-8")
-        except (binascii.Error, UnicodeDecodeError, ValueError):
-            return file_contents
-        return file_contents.model_copy(update={"content": decoded, "encoding": "utf-8"})
 
     async def get_file_contents(
         owner: str,

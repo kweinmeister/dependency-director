@@ -46,6 +46,11 @@ def get_system_instructions(
             "head_branch='dependency-director/fix-<pr-number>', base_branch set to the PR's "
             "'base_ref', and a body referencing the original PR."
         )
+        post_push_ci_check = (
+            "After creating the standalone fix PR, call 'wait_for_ci(owner, repo, <new_pr_number>)' "
+            "on the newly created PR returned by 'create_pr' (NOT the untouched original bot PR) "
+            "before declaring it fixed and pushed (unless CI checks are unavailable or absent)."
+        )
     else:
         standalone_reentry_check = ""
         fix_strategy = (
@@ -55,6 +60,10 @@ def get_system_instructions(
             "resolve conflicts and re-test before pushing; if push is rejected as non-fast-forward, "
             "fetch and reconcile with 'origin/<head_ref>' instead). "
             "Do NOT create new branch/PR."
+        )
+        post_push_ci_check = (
+            "After pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' on that PR "
+            "before declaring it fixed and pushed (unless CI checks are unavailable or absent)."
         )
 
     if fix_base:
@@ -253,9 +262,7 @@ def get_system_instructions(
             "reproduce locally', and move to the next PR — do NOT report failed fix attempts "
             "you did not make. Claim 'did not reproduce locally' only for a PR you actually ran "
             "the tests on; where you skipped the clone, give the reason that applies instead. "
-            f"Otherwise fix, verify, and: {fix_strategy} "
-            "After pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' on that PR before "
-            "declaring it fixed and pushed (unless CI checks are unavailable or absent).\n"
+            f"Otherwise fix, verify, and: {fix_strategy} {post_push_ci_check}\n"
             f"4. Max {max_attempts} fix attempts per RED PR before skipping. "
             "After any abandoned or skipped fix where the local clone was modified, run "
             "'git reset --hard' and 'git clean -fd' (two separate calls) before checking out "
@@ -287,10 +294,11 @@ def get_system_instructions(
         types.SystemInstructionSection(
             title="post_action_checks",
             content=(
-                "- After pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' on that pushed PR "
+                "- After pushing a fix, call 'wait_for_ci' on the pushed PR (in standalone fix mode, pass "
+                "the newly created PR number returned by 'create_pr', NOT the untouched original bot PR) "
                 "before declaring it fixed and pushed (unless CI checks are unavailable or absent).\n"
-                "- After merging or pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' "
-                "on the next PR. Do NOT call it on the first PR — status already known from get_pr_status.\n"
+                "- After merging a PR, call 'wait_for_ci(owner, repo, pr_number)' on the next PR. "
+                "Do NOT call it on the first PR — status already known from get_pr_status.\n"
                 "- 'wait_for_ci' already returns the full PrStatus JSON (including ci_status and merge_status) — "
                 "do NOT follow 'wait_for_ci' with a redundant 'get_pr_status' call.\n"
                 "- Polls automatically with backoff — do NOT use 'sleep' or poll manually.\n"
@@ -322,7 +330,8 @@ def get_system_instructions(
                     "(prior merge can introduce conflicts or reset CI). "
                     "If 'wait_for_ci' reports CONFLICT or BEHIND on a bot-only PR, call 'rebase_bot_pr' "
                     "immediately before advancing to the next GREEN PR (do NOT defer rebases until after "
-                    "all GREEN merges; do NOT call 'rebase_bot_pr' on human-edited branches). "
+                    "all GREEN merges; do NOT re-check status immediately after 'rebase_bot_pr' — "
+                    "Dependabot rebases asynchronously; do NOT call 'rebase_bot_pr' on human-edited branches). "
                     "Stop if merge fails for any reason other than a conflict."
                 ),
             ),

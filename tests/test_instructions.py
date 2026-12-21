@@ -1442,13 +1442,36 @@ def test_auto_merge_warns_against_immediate_rebase_recheck() -> None:
 def test_post_push_requires_wait_for_ci_before_declaring_fixed(
     instructions: types.TemplatedSystemInstructions,
 ) -> None:
-    """After pushing a fix, agent must call wait_for_ci on that PR before declaring it fixed and pushed."""
+    """After pushing a fix directly, agent must call wait_for_ci on that PR before declaring it fixed and pushed."""
     workflow = _section_content(instructions, "workflow")
     post_checks = _section_content(instructions, "post_action_checks")
+    assert "wait_for_ci(owner, repo, pr_number)" in workflow
+    assert "wait_for_ci" in post_checks
     for text in (workflow, post_checks):
-        assert "wait_for_ci(owner, repo, pr_number)" in text
         assert "fixed and pushed" in text
         assert "unavailable" in text or "absent" in text
+
+
+def test_standalone_fix_waits_for_ci_on_new_pr_not_original(
+    standalone_fix_instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """In standalone fix mode, wait_for_ci must target the newly created PR, not the original bot PR."""
+    workflow = _section_content(standalone_fix_instructions, "workflow")
+    post_checks = _section_content(standalone_fix_instructions, "post_action_checks")
+    assert "wait_for_ci(owner, repo, <new_pr_number>)" in workflow
+    for text in (workflow, post_checks):
+        assert "newly created PR" in text
+        assert "create_pr" in text
+        assert "NOT the untouched original bot PR" in text
+
+
+def test_merging_green_prs_warns_against_immediate_recheck_after_rebase(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """merging_green_prs must remind the agent not to immediately re-check status after rebase_bot_pr."""
+    content = _section_content(instructions, "merging_green_prs")
+    assert "do NOT re-check status immediately after 'rebase_bot_pr'" in content
+    assert "asynchronously" in content
 
 
 def test_output_format_summary_requires_heading_and_status_glyphs(
