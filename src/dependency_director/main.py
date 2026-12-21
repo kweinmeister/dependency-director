@@ -34,6 +34,8 @@ from dependency_director.github_client import (
 )
 from dependency_director.instructions import get_system_instructions
 from dependency_director.render import (
+    PrCounts,
+    PrOutcome,
     RepoRunResult,
     _build_display_path_prefixes,
     _extract_token_usage,
@@ -43,6 +45,7 @@ from dependency_director.render import (
     _split_policy_denial,
     _strip_ephemeral_file_links,
     build_token_usage_panel,
+    parse_pr_outcomes,
     render_banner,
     render_cleaned_text,
     render_policy_denial,
@@ -178,8 +181,10 @@ async def _render_agent_response(
     *,
     workspace_tmp: str | None = None,
     repo_label: str | None = None,
-) -> None:
+    outcomes: dict[int, PrOutcome] | None = None,
+) -> dict[int, PrOutcome]:
     text_buffer: list[str] = []
+    pr_outcomes = outcomes if outcomes is not None else {}
     path_prefixes = _build_display_path_prefixes(workspace_tmp, SKILLS_PATH)
 
     def _flush_text() -> None:
@@ -193,33 +198,37 @@ async def _render_agent_response(
         if policy:
             render_policy_denial(console, policy, repo_label=repo_label)
         if text.strip():
+            pr_outcomes.update(parse_pr_outcomes(text))
             cleaned = _strip_ephemeral_file_links(_preserve_status_line_breaks(text))
             render_cleaned_text(console, cleaned, repo_label=repo_label)
 
     # The Antigravity SDK streams Thought, Text, and ToolCall chunks only;
     # tool execution exceptions are surfaced via ToolErrorHook.
-    async for chunk in response.chunks:
-        match chunk:
-            case types.Thought(text=text) if text.strip():
-                _flush_text()
-                console.print(
-                    Markdown(text.strip()),
-                    style="thinking",
-                    width=min(console.width, 100),
-                )
-            case types.Text(text=text):
-                text_buffer.append(text)
-            case types.ToolCall(name=name, args=args):
-                _flush_text()
-                render_tool_call(
-                    console,
-                    name,
-                    args,
-                    path_prefixes=path_prefixes,
-                    omit_keys=("owner", "repo"),
-                    repo_label=repo_label,
-                )
-    _flush_text()
+    try:
+        async for chunk in response.chunks:
+            match chunk:
+                case types.Thought(text=text) if text.strip():
+                    _flush_text()
+                    console.print(
+                        Markdown(text.strip()),
+                        style="thinking",
+                        width=min(console.width, 100),
+                    )
+                case types.Text(text=text):
+                    text_buffer.append(text)
+                case types.ToolCall(name=name, args=args):
+                    _flush_text()
+                    render_tool_call(
+                        console,
+                        name,
+                        args,
+                        path_prefixes=path_prefixes,
+                        omit_keys=("owner", "repo"),
+                        repo_label=repo_label,
+                    )
+    finally:
+        _flush_text()
+    return pr_outcomes
 
 
 def _agent_workspaces(workspace_tmp: str) -> list[str]:
@@ -348,6 +357,7 @@ async def run_agent_for_repo(
             return RepoRunResult(repo=repo, status="no_prs")
 
         remaining_prs = bot_prs
+        pr_outcomes: dict[int, PrOutcome] = {}
         if not verify_all and not hint:
             remaining_prs = await try_merge_green_prs_fast_path(
                 owner,
@@ -360,6 +370,13 @@ async def run_agent_for_repo(
                 repo_label=repo_label,
                 console=console,
             )
+            if not dry_run:
+                # Set-diff by PR number instead of a positional slice so this stays
+                # accurate even if the fast path skips a non-leading PR.
+                remaining_nums = {pr.number for pr in remaining_prs}
+                for pr in bot_prs:
+                    if pr.number not in remaining_nums:
+                        pr_outcomes[pr.number] = "merged"
             if not remaining_prs:
                 msg = (
                     f"[DRY-RUN] Fast-path simulated merging all green PRs for {repo} (0 LLM tokens)."
@@ -367,7 +384,11 @@ async def run_agent_for_repo(
                     else f"Fast-path merged all green PRs for {repo} (0 LLM tokens)."
                 )
                 console.print(f"\n[bold green]✨ {msg}[/bold green]")
-                return RepoRunResult(repo=repo, status="completed")
+                return RepoRunResult(
+                    repo=repo,
+                    status="completed",
+                    pr_counts=PrCounts.from_outcomes(pr_outcomes),
+                )
 
         workspace_tmp, policies, run_command = await _prepare_agent_environment(
             repo,
@@ -450,6 +471,7 @@ async def run_agent_for_repo(
                     response,
                     workspace_tmp=workspace_tmp,
                     repo_label=repo_label,
+                    outcomes=None if dry_run else pr_outcomes,
                 )
             except Exception as e:
                 logger.exception("Agent execution failed for %s", repo)
@@ -461,6 +483,7 @@ async def run_agent_for_repo(
                     status="failed",
                     usage=_extract_token_usage(agent),
                     error=_format_error(e),
+                    pr_counts=PrCounts.from_outcomes(pr_outcomes),
                 )
             finally:
                 root_logger.removeHandler(issues)
@@ -491,7 +514,12 @@ async def run_agent_for_repo(
             run_status: Literal["completed", "incomplete"] = (
                 "incomplete" if (stopped_early or issues.messages) else "completed"
             )
-            return RepoRunResult(repo=repo, status=run_status, usage=token_usage)
+            return RepoRunResult(
+                repo=repo,
+                status=run_status,
+                usage=token_usage,
+                pr_counts=PrCounts.from_outcomes(pr_outcomes),
+            )
     finally:
         await client.close()
         cleanup_sandbox = getattr(run_command, "cleanup", None)
