@@ -1427,10 +1427,11 @@ def test_workflow_warns_against_immediate_get_pr_status_after_rebase(no_sandbox:
     inst = _get_instructions(no_sandbox=no_sandbox)
     workflow = _section_content(inst, "workflow")
     assert "do NOT call 'get_pr_status' immediately after requesting a rebase" in workflow
-    assert "CONFLICT" in workflow
+    assert "CONFLICT or BEHIND" in workflow
 
     post_checks = _section_content(inst, "post_action_checks")
     assert "do NOT call 'get_pr_status' immediately after 'rebase_bot_pr'" in post_checks
+    assert "CONFLICT or BEHIND" in post_checks
 
 
 def test_auto_merge_warns_against_immediate_rebase_recheck() -> None:
@@ -1449,7 +1450,7 @@ def test_post_push_requires_wait_for_ci_before_declaring_fixed(
     assert "wait_for_ci" in post_checks
     for text in (workflow, post_checks):
         assert "fixed and pushed" in text
-        assert "unavailable" in text or "absent" in text
+        assert "unless in dry-run mode or CI checks are unavailable or absent" in text
 
 
 def test_standalone_fix_waits_for_ci_on_new_pr_not_original(
@@ -1463,6 +1464,7 @@ def test_standalone_fix_waits_for_ci_on_new_pr_not_original(
         assert "newly created PR" in text
         assert "create_pr" in text
         assert "NOT the untouched original bot PR" in text
+        assert "unless in dry-run mode or CI checks are unavailable or absent" in text
 
 
 def test_merging_green_prs_warns_against_immediate_recheck_after_rebase(

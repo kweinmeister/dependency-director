@@ -49,7 +49,7 @@ def get_system_instructions(
         post_push_ci_check = (
             "After creating the standalone fix PR, call 'wait_for_ci(owner, repo, <new_pr_number>)' "
             "on the newly created PR returned by 'create_pr' (NOT the untouched original bot PR) "
-            "before declaring it fixed and pushed (unless CI checks are unavailable or absent)."
+            "before declaring it fixed and pushed (unless in dry-run mode or CI checks are unavailable or absent)."
         )
     else:
         standalone_reentry_check = ""
@@ -63,7 +63,7 @@ def get_system_instructions(
         )
         post_push_ci_check = (
             "After pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' on that PR "
-            "before declaring it fixed and pushed (unless CI checks are unavailable or absent)."
+            "before declaring it fixed and pushed (unless in dry-run mode or CI checks are unavailable or absent)."
         )
 
     if fix_base:
@@ -132,7 +132,7 @@ def get_system_instructions(
             "Stop on failure (Do NOT clone).\n"
             "   - CONFLICT / BEHIND: Call rebase_bot_pr if edited only by bot, then move on "
             "(Dependabot processes rebases asynchronously onto the updated base_ref — do NOT call "
-            "'get_pr_status' immediately after requesting a rebase, as it will still report CONFLICT; "
+            "'get_pr_status' immediately after requesting a rebase, as it will still report CONFLICT or BEHIND; "
             "re-check once in step 4). Else skip.\n"
             "   - BLOCKED: Skip and log '⚠ #<pr> skipped: merge blocked by branch protection'.\n"
             "   - RED: Skip, log '✗ #<pr> cannot be fixed in non-sandboxed mode'.\n"
@@ -176,7 +176,7 @@ def get_system_instructions(
             "   - CONFLICT / BEHIND (bot-only): Fire rebase_bot_pr before slow local fixes and move on "
             "(Dependabot processes rebases asynchronously onto the updated base_ref while you work — "
             "do NOT call 'get_pr_status' immediately after requesting a rebase, as it will still report "
-            "CONFLICT; re-check once in step 6).\n"
+            "CONFLICT or BEHIND; re-check once in step 6).\n"
             "   - CONFLICT (human-edited): Clone to <workspace_dir>/<repo_name>, "
             "merge the PR's base_ref ('git merge origin/<base_ref>'), resolve conflicts, test, push.\n"
             "   - BLOCKED: Skip and log '⚠ #<pr> skipped: merge blocked by branch protection'.\n"
@@ -296,7 +296,7 @@ def get_system_instructions(
             content=(
                 "- After pushing a fix, call 'wait_for_ci' on the pushed PR (in standalone fix mode, pass "
                 "the newly created PR number returned by 'create_pr', NOT the untouched original bot PR) "
-                "before declaring it fixed and pushed (unless CI checks are unavailable or absent).\n"
+                "before declaring it fixed and pushed (unless in dry-run mode or CI checks are unavailable or absent).\n"
                 "- After merging a PR, call 'wait_for_ci(owner, repo, pr_number)' on the next PR. "
                 "Do NOT call it on the first PR — status already known from get_pr_status.\n"
                 "- 'wait_for_ci' already returns the full PrStatus JSON (including ci_status and merge_status) — "
@@ -305,7 +305,7 @@ def get_system_instructions(
                 "- CONFLICT or BEHIND after merge: on a bot-only PR, call 'rebase_bot_pr' immediately "
                 "before advancing to the next PR so the bot rebases asynchronously while remaining PRs process "
                 "(do NOT call 'get_pr_status' immediately after 'rebase_bot_pr' — Dependabot rebases asynchronously, "
-                "so an immediate check still returns CONFLICT; for human-edited branches, do NOT call "
+                "so an immediate check still returns CONFLICT or BEHIND; for human-edited branches, do NOT call "
                 "'rebase_bot_pr' — handle per the workflow's CONFLICT rules). "
                 "Still pending after timeout: log 'CI pending', proceed."
             ),
