@@ -1416,3 +1416,71 @@ def test_transient_runner_error_triggers_async_rerun_and_step6_recheck(
     assert "had failed jobs re-run" in step6
     assert "get_pr_status" in step6
     assert "merge_bot_pr" in step6
+
+
+# --- PR 4: Rebase async guidance, post-push wait_for_ci, and consistent Summary format ---
+
+
+@pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
+def test_workflow_warns_against_immediate_get_pr_status_after_rebase(no_sandbox: bool) -> None:
+    """Agent must not call get_pr_status immediately after requesting an async Dependabot rebase."""
+    inst = _get_instructions(no_sandbox=no_sandbox)
+    workflow = _section_content(inst, "workflow")
+    assert "do NOT call 'get_pr_status' immediately after requesting a rebase" in workflow
+    assert "CONFLICT or BEHIND" in workflow
+
+    post_checks = _section_content(inst, "post_action_checks")
+    assert "do NOT call 'get_pr_status' immediately after 'rebase_bot_pr'" in post_checks
+    assert "CONFLICT or BEHIND" in post_checks
+
+
+def test_auto_merge_warns_against_immediate_rebase_recheck() -> None:
+    """In auto-merge mode, rebase re-check after merging a fix must not happen immediately."""
+    section = _section_content(_get_instructions(auto_merge=True), "auto_merge_mode")
+    assert "not immediately after posting the rebase comment" in section
+
+
+def test_post_push_requires_wait_for_ci_before_declaring_fixed(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """After pushing a fix directly, agent must call wait_for_ci on that PR before declaring it fixed and pushed."""
+    workflow = _section_content(instructions, "workflow")
+    post_checks = _section_content(instructions, "post_action_checks")
+    assert "wait_for_ci(owner, repo, pr_number)" in workflow
+    assert "wait_for_ci" in post_checks
+    for text in (workflow, post_checks):
+        assert "fixed and pushed" in text
+        assert "unless in dry-run mode or CI checks are unavailable or absent" in text
+
+
+def test_standalone_fix_waits_for_ci_on_new_pr_not_original(
+    standalone_fix_instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """In standalone fix mode, wait_for_ci must target the newly created PR, not the original bot PR."""
+    workflow = _section_content(standalone_fix_instructions, "workflow")
+    post_checks = _section_content(standalone_fix_instructions, "post_action_checks")
+    assert "wait_for_ci(owner, repo, <new_pr_number>)" in workflow
+    for text in (workflow, post_checks):
+        assert "newly created PR" in text
+        assert "create_pr" in text
+        assert "NOT the untouched original bot PR" in text
+        assert "unless in dry-run mode or CI checks are unavailable or absent" in text
+
+
+def test_merging_green_prs_warns_against_immediate_recheck_after_rebase(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """merging_green_prs must remind the agent not to immediately re-check status after rebase_bot_pr."""
+    content = _section_content(instructions, "merging_green_prs")
+    assert "do NOT re-check status immediately after 'rebase_bot_pr'" in content
+    assert "asynchronously" in content
+
+
+def test_output_format_summary_requires_heading_and_status_glyphs(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """Every repo summary must start with a 'Summary' heading and use the standard status glyphs."""
+    content = _section_content(instructions, "output_format")
+    assert "'Summary' heading" in content
+    for glyph in ("✓", "⏭", "⚠", "✗"):
+        assert glyph in content

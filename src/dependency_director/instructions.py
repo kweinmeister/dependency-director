@@ -46,6 +46,11 @@ def get_system_instructions(
             "head_branch='dependency-director/fix-<pr-number>', base_branch set to the PR's "
             "'base_ref', and a body referencing the original PR."
         )
+        post_push_ci_check = (
+            "After creating the standalone fix PR, call 'wait_for_ci(owner, repo, <new_pr_number>)' "
+            "on the newly created PR returned by 'create_pr' (NOT the untouched original bot PR) "
+            "before declaring it fixed and pushed (unless in dry-run mode or CI checks are unavailable or absent)."
+        )
     else:
         standalone_reentry_check = ""
         fix_strategy = (
@@ -55,6 +60,10 @@ def get_system_instructions(
             "resolve conflicts and re-test before pushing; if push is rejected as non-fast-forward, "
             "fetch and reconcile with 'origin/<head_ref>' instead). "
             "Do NOT create new branch/PR."
+        )
+        post_push_ci_check = (
+            "After pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' on that PR "
+            "before declaring it fixed and pushed (unless in dry-run mode or CI checks are unavailable or absent)."
         )
 
     if fix_base:
@@ -122,7 +131,9 @@ def get_system_instructions(
             "   - GREEN: Call merge_bot_pr(owner, repo, pr_number) first so base_ref advances before rebases. "
             "Stop on failure (Do NOT clone).\n"
             "   - CONFLICT / BEHIND: Call rebase_bot_pr if edited only by bot, then move on "
-            "(Dependabot processes rebases asynchronously onto the updated base_ref). Else skip.\n"
+            "(Dependabot processes rebases asynchronously onto the updated base_ref — do NOT call "
+            "'get_pr_status' immediately after requesting a rebase, as it will still report CONFLICT or BEHIND; "
+            "re-check once in step 4). Else skip.\n"
             "   - BLOCKED: Skip and log '⚠ #<pr> skipped: merge blocked by branch protection'.\n"
             "   - RED: Skip, log '✗ #<pr> cannot be fixed in non-sandboxed mode'.\n"
             "4. Rebase re-check: after all PRs are processed, for each PR that was rebased "
@@ -163,7 +174,9 @@ def get_system_instructions(
             "   - GREEN: Call merge_bot_pr first (no cloning needed; fast wins and advances base_ref before rebases). "
             "Stop on failure.\n"
             "   - CONFLICT / BEHIND (bot-only): Fire rebase_bot_pr before slow local fixes and move on "
-            "(Dependabot processes rebases asynchronously onto the updated base_ref while you work).\n"
+            "(Dependabot processes rebases asynchronously onto the updated base_ref while you work — "
+            "do NOT call 'get_pr_status' immediately after requesting a rebase, as it will still report "
+            "CONFLICT or BEHIND; re-check once in step 6).\n"
             "   - CONFLICT (human-edited): Clone to <workspace_dir>/<repo_name>, "
             "merge the PR's base_ref ('git merge origin/<base_ref>'), resolve conflicts, test, push.\n"
             "   - BLOCKED: Skip and log '⚠ #<pr> skipped: merge blocked by branch protection'.\n"
@@ -249,7 +262,7 @@ def get_system_instructions(
             "reproduce locally', and move to the next PR — do NOT report failed fix attempts "
             "you did not make. Claim 'did not reproduce locally' only for a PR you actually ran "
             "the tests on; where you skipped the clone, give the reason that applies instead. "
-            f"Otherwise fix, verify, and: {fix_strategy}\n"
+            f"Otherwise fix, verify, and: {fix_strategy} {post_push_ci_check}\n"
             f"4. Max {max_attempts} fix attempts per RED PR before skipping. "
             "After any abandoned or skipped fix where the local clone was modified, run "
             "'git reset --hard' and 'git clean -fd' (two separate calls) before checking out "
@@ -281,14 +294,19 @@ def get_system_instructions(
         types.SystemInstructionSection(
             title="post_action_checks",
             content=(
-                "- After merging or pushing a fix, call 'wait_for_ci(owner, repo, pr_number)' "
-                "on the next PR. Do NOT call it on the first PR — status already known from get_pr_status.\n"
+                "- After pushing a fix, call 'wait_for_ci' on the pushed PR (in standalone fix mode, pass "
+                "the newly created PR number returned by 'create_pr', NOT the untouched original bot PR) "
+                "before declaring it fixed and pushed (unless in dry-run mode or CI checks are unavailable or absent).\n"
+                "- After merging a PR, call 'wait_for_ci(owner, repo, pr_number)' on the next PR. "
+                "Do NOT call it on the first PR — status already known from get_pr_status.\n"
                 "- 'wait_for_ci' already returns the full PrStatus JSON (including ci_status and merge_status) — "
                 "do NOT follow 'wait_for_ci' with a redundant 'get_pr_status' call.\n"
                 "- Polls automatically with backoff — do NOT use 'sleep' or poll manually.\n"
                 "- CONFLICT or BEHIND after merge: on a bot-only PR, call 'rebase_bot_pr' immediately "
                 "before advancing to the next PR so the bot rebases asynchronously while remaining PRs process "
-                "(for human-edited branches, do NOT call 'rebase_bot_pr' — handle per the workflow's CONFLICT rules). "
+                "(do NOT call 'get_pr_status' immediately after 'rebase_bot_pr' — Dependabot rebases asynchronously, "
+                "so an immediate check still returns CONFLICT or BEHIND; for human-edited branches, do NOT call "
+                "'rebase_bot_pr' — handle per the workflow's CONFLICT rules). "
                 "Still pending after timeout: log 'CI pending', proceed."
             ),
         ),
@@ -312,7 +330,8 @@ def get_system_instructions(
                     "(prior merge can introduce conflicts or reset CI). "
                     "If 'wait_for_ci' reports CONFLICT or BEHIND on a bot-only PR, call 'rebase_bot_pr' "
                     "immediately before advancing to the next GREEN PR (do NOT defer rebases until after "
-                    "all GREEN merges; do NOT call 'rebase_bot_pr' on human-edited branches). "
+                    "all GREEN merges; do NOT re-check status immediately after 'rebase_bot_pr' — "
+                    "Dependabot rebases asynchronously; do NOT call 'rebase_bot_pr' on human-edited branches). "
                     "Stop if merge fails for any reason other than a conflict."
                 ),
             ),
@@ -331,7 +350,8 @@ def get_system_instructions(
                 "After fixing and merging a RED PR, rebase all remaining RED PRs "
                 "using 'rebase_bot_pr' before continuing with individual fixes. "
                 "This propagates the fix via the base branch (<base_ref>) — re-check each with 'get_pr_status' "
-                "and merge any that turned GREEN. Only clone and fix those still RED."
+                "later in the rebase re-check pass (not immediately after posting the rebase comment, since "
+                "Dependabot rebases asynchronously) and merge any that turned GREEN. Only clone and fix those still RED."
             )
         sections.append(
             types.SystemInstructionSection(
@@ -425,9 +445,11 @@ def get_system_instructions(
                 "  2. Execution prefix: '→ Merging #12 (green)' or '→ Fixing #14 (failing CI)'.\n"
                 "  3. Completion prefix: '✓ #12 merged', '⏭ #23 skipped (rebase requested)', "
                 "'⚠ #14 not fixed: <reason>', or '✗ #14 failed after N attempts'.\n"
-                "  4. Final summary of all processed PRs as a markdown bullet list, one bullet "
-                "per PR. Never a table: rows repeating a near-identical reason trip the "
-                "looping-content detector and the run dies mid-render.\n"
+                "  4. Final summary for each repo: start with a 'Summary' heading followed by a "
+                "markdown bullet list with one bullet per PR using the standard status glyphs "
+                "('✓ #<n> ...', '⏭ #<n> ...', '⚠ #<n> ...', or '✗ #<n> ...'). Never a table: "
+                "rows repeating a near-identical reason trip the looping-content detector and "
+                "the run dies mid-render.\n"
                 "- Reference files with concise repo-relative paths (e.g. `frontend/main.py:32-38`). "
                 "Never emit `file://` links or absolute temporary workspace paths "
                 "— the workspace is deleted as soon as the run finishes.\n"
