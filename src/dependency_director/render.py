@@ -265,10 +265,12 @@ def extract_pr_outcome(line: str) -> tuple[int, PrOutcome] | None:
     rest_lower = match.group("rest").lower()
 
     if glyph in ("✓", "✅"):
-        if "merged" in rest_lower:
-            return pr_number, "merged"
         if any(tok in rest_lower for tok in ("fixed", "fix pushed", "conflict resolved", "pushed")):
             return pr_number, "fixed"
+        if "not merged" in rest_lower:
+            return pr_number, "skipped"
+        if "merged" in rest_lower:
+            return pr_number, "merged"
         return None
     if glyph == "⏭":
         return pr_number, "rebased" if "rebase" in rest_lower else "skipped"
@@ -365,17 +367,17 @@ def build_run_summary_panel(
     grid.add_column()
     grid.add_row("Repositories", ", ".join(counts))
     effective_pr_counts = pr_counts if pr_counts is not None else PrCounts()
-    pr_parts = [
-        f"{count} {label}"
-        for count, label in (
-            (effective_pr_counts.merged, "merged"),
-            (effective_pr_counts.fixed, "fixed"),
-            (effective_pr_counts.rebased, "rebased"),
-            (effective_pr_counts.skipped, "skipped"),
-        )
-        if count
-    ]
-    if pr_parts:
+    if effective_pr_counts.total:
+        pr_parts = [
+            f"{count} {label}"
+            for count, label in (
+                (effective_pr_counts.merged, "merged"),
+                (effective_pr_counts.fixed, "fixed"),
+                (effective_pr_counts.rebased, "rebase requested"),
+                (effective_pr_counts.skipped, "skipped"),
+            )
+            if count
+        ]
         grid.add_row("PRs", ", ".join(pr_parts))
     grid.add_row(
         "Tokens",

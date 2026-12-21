@@ -1300,7 +1300,7 @@ async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
         repo="test-owner/green-repo",
         status="completed",
         usage=TokenUsage(),
-        pr_counts=PrCounts(merged=len(settings.bots)),
+        pr_counts=PrCounts(),
     )
     mock_agent_class.assert_not_called()
     output = capsys.readouterr().out

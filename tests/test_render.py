@@ -535,6 +535,8 @@ def test_pr_counts_sum_and_from_outcomes() -> None:
     ("line", "expected"),
     [
         ("✓ #12 merged", (12, "merged")),
+        ("✓ #12 fixed (not merged)", (12, "fixed")),
+        ("✓ #12 not merged", (12, "skipped")),
         ("✓ #13 fixed and pushed", (13, "fixed")),
         ("✓ #14 fix pushed", (14, "fixed")),
         ("⏭ #23 skipped (rebase requested)", (23, "rebased")),
@@ -589,7 +591,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
     )
     rendered = console.export_text()
     assert "PRs" in rendered
-    assert "12 merged, 2 fixed, 4 rebased, 1 skipped" in rendered
+    assert "12 merged, 2 fixed, 4 rebase requested, 1 skipped" in rendered
     assert all(len(line) <= 80 for line in rendered.splitlines())
 
     partial_console = Console(width=80, record=True, no_color=True, highlight=False)
@@ -608,7 +610,23 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
     partial_rendered = partial_console.export_text()
     assert "3 merged" in partial_rendered
     assert "fixed" not in partial_rendered
-    assert "rebased" not in partial_rendered
+    assert "rebase requested" not in partial_rendered
+
+    empty_console = Console(width=80, record=True, no_color=True, highlight=False)
+    empty_console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=2,
+            completed=1,
+            incomplete=[],
+            skipped=1,
+            failed=[],
+            total_usage=usage,
+            pr_counts=PrCounts(),
+        ),
+    )
+    empty_rendered = empty_console.export_text()
+    assert "PRs" not in empty_rendered
 
 
 def test_print_run_summary_rolls_up_pr_counts() -> None:
@@ -636,4 +654,4 @@ def test_print_run_summary_rolls_up_pr_counts() -> None:
     )
     rendered = console.export_text()
     assert "PRs" in rendered
-    assert "3 merged, 1 fixed, 2 rebased, 1 skipped" in rendered
+    assert "3 merged, 1 fixed, 2 rebase requested, 1 skipped" in rendered

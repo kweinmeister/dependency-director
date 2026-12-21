@@ -367,9 +367,13 @@ async def run_agent_for_repo(
                 repo_label=repo_label,
                 console=console,
             )
-            if len(remaining_prs) < len(bot_prs):
-                for pr in bot_prs[: len(bot_prs) - len(remaining_prs)]:
-                    pr_outcomes[pr.number] = "merged"
+            if not dry_run:
+                # Set-diff by PR number instead of a positional slice so this stays
+                # accurate even if the fast path skips a non-leading PR.
+                remaining_nums = {pr.number for pr in remaining_prs}
+                for pr in bot_prs:
+                    if pr.number not in remaining_nums:
+                        pr_outcomes[pr.number] = "merged"
             if not remaining_prs:
                 msg = (
                     f"[DRY-RUN] Fast-path simulated merging all green PRs for {repo} (0 LLM tokens)."
