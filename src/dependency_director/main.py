@@ -181,9 +181,10 @@ async def _render_agent_response(
     *,
     workspace_tmp: str | None = None,
     repo_label: str | None = None,
+    outcomes: dict[int, PrOutcome] | None = None,
 ) -> dict[int, PrOutcome]:
     text_buffer: list[str] = []
-    pr_outcomes: dict[int, PrOutcome] = {}
+    pr_outcomes = outcomes if outcomes is not None else {}
     path_prefixes = _build_display_path_prefixes(workspace_tmp, SKILLS_PATH)
 
     def _flush_text() -> None:
@@ -203,28 +204,30 @@ async def _render_agent_response(
 
     # The Antigravity SDK streams Thought, Text, and ToolCall chunks only;
     # tool execution exceptions are surfaced via ToolErrorHook.
-    async for chunk in response.chunks:
-        match chunk:
-            case types.Thought(text=text) if text.strip():
-                _flush_text()
-                console.print(
-                    Markdown(text.strip()),
-                    style="thinking",
-                    width=min(console.width, 100),
-                )
-            case types.Text(text=text):
-                text_buffer.append(text)
-            case types.ToolCall(name=name, args=args):
-                _flush_text()
-                render_tool_call(
-                    console,
-                    name,
-                    args,
-                    path_prefixes=path_prefixes,
-                    omit_keys=("owner", "repo"),
-                    repo_label=repo_label,
-                )
-    _flush_text()
+    try:
+        async for chunk in response.chunks:
+            match chunk:
+                case types.Thought(text=text) if text.strip():
+                    _flush_text()
+                    console.print(
+                        Markdown(text.strip()),
+                        style="thinking",
+                        width=min(console.width, 100),
+                    )
+                case types.Text(text=text):
+                    text_buffer.append(text)
+                case types.ToolCall(name=name, args=args):
+                    _flush_text()
+                    render_tool_call(
+                        console,
+                        name,
+                        args,
+                        path_prefixes=path_prefixes,
+                        omit_keys=("owner", "repo"),
+                        repo_label=repo_label,
+                    )
+    finally:
+        _flush_text()
     return pr_outcomes
 
 
@@ -464,12 +467,12 @@ async def run_agent_for_repo(
             root_logger.addHandler(issues)
             try:
                 response = await agent.chat(prompt)
-                agent_outcomes = await _render_agent_response(
+                await _render_agent_response(
                     response,
                     workspace_tmp=workspace_tmp,
                     repo_label=repo_label,
+                    outcomes=None if dry_run else pr_outcomes,
                 )
-                pr_outcomes.update(agent_outcomes)
             except Exception as e:
                 logger.exception("Agent execution failed for %s", repo)
                 console.print(

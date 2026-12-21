@@ -1363,6 +1363,69 @@ async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining
 
 
 @pytest.mark.asyncio
+async def test_run_agent_for_repo_dry_run_does_not_count_agent_outcomes(
+    mock_agent_class: MagicMock,
+    github_token: str,
+) -> None:
+    """In dry-run mode, simulated agent completion lines are excluded from pr_counts."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+    settings.no_sandbox = True
+
+    async def _agent_chunks() -> AsyncGenerator[Any]:
+        yield types.Text(text="✓ #2 merged\n", step_index=0)
+
+    mock_response = MagicMock()
+    mock_response.chunks = _agent_chunks()
+    mock_response.stop_reason = types.StopReason.UNSPECIFIED
+    mock_agent_class.return_value.chat.return_value = mock_response
+
+    result = await run_agent_for_repo(
+        repo="test-owner/dry-run-repo",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+
+    assert result.status == "completed"
+    assert result.pr_counts == PrCounts()
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_preserves_partial_agent_outcomes_on_stream_error(
+    mock_agent_class: MagicMock,
+    github_token: str,
+) -> None:
+    """Agent PR outcomes flushed before a mid-stream error are preserved in the failed result."""
+    settings = Settings()
+    settings.github_token = github_token
+    settings.gemini_api_key = "placeholder-key"
+    settings.no_sandbox = True
+
+    async def _failing_chunks() -> AsyncGenerator[Any]:
+        yield types.Text(text="✓ #2 fixed and pushed\n", step_index=0)
+        yield types.ToolCall(name="get_pr_status", args={"pr_number": 3.0})
+        msg = "stream interrupted"
+        raise RuntimeError(msg)
+
+    mock_response = MagicMock()
+    mock_response.chunks = _failing_chunks()
+    mock_response.stop_reason = types.StopReason.UNSPECIFIED
+    mock_agent_class.return_value.chat.return_value = mock_response
+
+    result = await run_agent_for_repo(
+        repo="test-owner/error-repo",
+        settings=settings,
+        max_attempts=3,
+        dry_run=False,
+    )
+
+    assert result.status == "failed"
+    assert result.pr_counts.fixed == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("extra_kwargs",),
     [
