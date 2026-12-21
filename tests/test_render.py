@@ -482,9 +482,7 @@ def test_format_tool_call_shortens_embedded_paths_in_run_command() -> None:
     env_cmd = format_tool_call(
         "run_command_sandboxed",
         {
-            "command_line": (
-                f"env GOCACHE={workspace}/cache XDG_CONFIG_HOME={workspace}/.config go vet ./..."
-            ),
+            "command_line": (f"env GOCACHE={workspace}/cache XDG_CONFIG_HOME={workspace}/.config go vet ./..."),
         },
         path_prefixes=prefixes,
     )

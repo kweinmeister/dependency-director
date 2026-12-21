@@ -1330,6 +1330,14 @@ async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining
         {"number": 3, "title": "bump c", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
     )
 
+    async def _agent_chunks() -> AsyncGenerator[Any]:
+        yield types.Text(text="✓ #2 fixed and pushed\n⏭ #3 skipped (rebase requested)\n", step_index=0)
+
+    mock_response = MagicMock()
+    mock_response.chunks = _agent_chunks()
+    mock_response.stop_reason = types.StopReason.UNSPECIFIED
+    mock_agent_class.return_value.chat.return_value = mock_response
+
     with (
         patch("dependency_director.github_client.GitHubClient.list_open_prs", new_callable=AsyncMock) as mock_list,
         patch(
@@ -1339,7 +1347,7 @@ async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining
         ),
     ):
         mock_list.return_value = [pr1, pr2, pr3]
-        await run_agent_for_repo(
+        result = await run_agent_for_repo(
             repo="test-owner/partial-repo",
             settings=settings,
             max_attempts=3,
@@ -1351,6 +1359,7 @@ async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining
     assert '"number": 1' not in prompt_arg
     assert '"number": 2' in prompt_arg
     assert '"number": 3' in prompt_arg
+    assert result.pr_counts == PrCounts(merged=1, fixed=1, rebased=1, skipped=0)
 
 
 @pytest.mark.asyncio
