@@ -531,6 +531,43 @@ async def test_fast_path_mid_sequence_rebase_error_falls_back_to_agent() -> None
 
 
 @pytest.mark.asyncio
+async def test_fast_path_mid_sequence_rebase_timeout_falls_back_to_agent() -> None:
+    """When rebase_bot_pr raises httpx.TimeoutException, fall back that PR to the agent and continue."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+    client.comment_on_pr = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+
+    mock_check_ci = AsyncMock(
+        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
+            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 3),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_fast_path_mid_sequence_wait_timeout_hands_off_remaining() -> None:
     """When wait_for_ci returns a non-JSON timeout string, stop and hand remaining PRs to the agent."""
     prs = [_make_pr(1), _make_pr(2), _make_pr(3)]

@@ -12,7 +12,7 @@ from dependency_director.config import BotConfig
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.render import render_repo_header
 from dependency_director.schemas import PrStatus, PullRequest
-from dependency_director.tools import _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
+from dependency_director.tools import ToolFn, _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
 
 _INITIAL_STATUS_CONCURRENCY = 5
 
@@ -33,6 +33,38 @@ def _parse_pr_status(payload: str) -> PrStatus | None:
         return PrStatus.model_validate_json(payload)
     except ValidationError:
         return None
+
+
+async def _try_rebase_pr(
+    rebase_bot_pr: ToolFn,
+    owner: str,
+    repo_name: str,
+    pr_number: int,
+    merge_status: str,
+    label_prefix: str,
+) -> bool:
+    """Request a bot rebase and return True when the PR is handled and can be skipped."""
+    reason = merge_status.lower()
+    click.echo(f"  {label_prefix}→ Rebasing #{pr_number} ({reason})")
+    try:
+        rebase_result = await rebase_bot_pr(owner, repo_name, pr_number)
+    except (
+        httpx.HTTPStatusError,
+        httpx.RequestError,
+        PermissionError,
+        GitHubNotFoundError,
+        ValidationError,
+    ) as exc:
+        click.echo(f"  {label_prefix}↪ #{pr_number} rebase failed ({exc}); handing to agent.")
+        return False
+    if rebase_result.startswith("Successfully requested rebase"):
+        click.echo(f"  {label_prefix}⏭ #{pr_number} skipped (rebase requested)")
+        return True
+    if rebase_result.startswith("Rebase already requested"):
+        click.echo(f"  {label_prefix}⏭ #{pr_number} skipped (rebase already requested)")
+        return True
+    click.echo(f"  {label_prefix}↪ #{pr_number} rebase refused; handing to agent.")
+    return False
 
 
 async def try_merge_green_prs_fast_path(
@@ -80,12 +112,13 @@ async def try_merge_green_prs_fast_path(
         click.echo(f"  {label_prefix}• #{pr.number} {pr.title} — GREEN")
 
     merge_bot_pr = _make_merge_bot_pr(client, bots, dry_run=dry_run)
-    rebase_bot_pr = _make_rebase_bot_pr(client, bots, dry_run=dry_run)
+    rebase_bot_pr = None if dry_run else _make_rebase_bot_pr(client, bots, dry_run=False)
     wait_for_ci = _make_wait_for_ci(client)
     remaining: list[PullRequest] = []
 
     for idx, pr in enumerate(bot_prs):
         if idx > 0 and not dry_run:
+            assert rebase_bot_pr is not None
             initial_ci = initial_statuses[idx][0]
             if initial_ci == "NONE":
                 ci_status, merge_status, _ = await _check_ci(client, owner, repo_name, pr.number)
@@ -93,6 +126,7 @@ async def try_merge_green_prs_fast_path(
                 status_payload = await wait_for_ci(owner, repo_name, pr.number)
                 parsed = _parse_pr_status(status_payload)
                 if parsed is None:
+                    # Stop early on timeout/unparseable status to avoid hammering a stalled or failing API.
                     click.echo(
                         f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.",
                     )
@@ -101,22 +135,9 @@ async def try_merge_green_prs_fast_path(
                 ci_status, merge_status = parsed.ci_status, parsed.merge_status
 
             if _needs_rebase(ci_status, merge_status):
-                reason = merge_status.lower()
-                click.echo(f"  {label_prefix}→ Rebasing #{pr.number} ({reason})")
-                try:
-                    rebase_result = await rebase_bot_pr(owner, repo_name, pr.number)
-                except (httpx.HTTPStatusError, PermissionError, GitHubNotFoundError) as exc:
-                    click.echo(f"  {label_prefix}↪ #{pr.number} rebase failed ({exc}); handing to agent.")
+                handled = await _try_rebase_pr(rebase_bot_pr, owner, repo_name, pr.number, merge_status, label_prefix)
+                if not handled:
                     remaining.append(pr)
-                    continue
-                if rebase_result.startswith("Successfully requested rebase"):
-                    click.echo(f"  {label_prefix}⏭ #{pr.number} skipped (rebase requested)")
-                    continue
-                if rebase_result.startswith("Rebase already requested"):
-                    click.echo(f"  {label_prefix}⏭ #{pr.number} skipped (rebase already requested)")
-                    continue
-                click.echo(f"  {label_prefix}↪ #{pr.number} rebase refused; handing to agent.")
-                remaining.append(pr)
                 continue
 
             if not _is_green_and_clean(ci_status, merge_status):
@@ -132,10 +153,12 @@ async def try_merge_green_prs_fast_path(
         try:
             merge_result = await merge_bot_pr(owner, repo_name, pr.number)
         except (httpx.HTTPStatusError, PermissionError, GitHubNotFoundError) as exc:
+            # Stop early on merge failure to preserve merge-order safety and avoid hammering a failing API.
             click.echo(f"  {label_prefix}↪ #{pr.number} merge failed ({exc}); handing remaining PRs to agent.")
             remaining.extend(bot_prs[idx:])
             return remaining
         if not dry_run and not merge_result.startswith("Successfully merged"):
+            # Stop early on unexpected non-merge result to preserve merge-order safety.
             click.echo(f"  {label_prefix}↪ #{pr.number} could not be merged; handing remaining PRs to agent.")
             remaining.extend(bot_prs[idx:])
             return remaining
