@@ -1257,6 +1257,7 @@ async def test_sandbox_prevents_cross_workspace_and_root_tmp_writes(async_fs: ty
         ("files.pythonhosted.org", "python wheel downloads"),
         ("registry.npmjs.org", "npm registry"),
         ("proxy.golang.org", "go module proxy"),
+        ("storage.googleapis.com", "go module proxy zip redirects"),
         ("api.github.com", "github api"),
     ],
 )

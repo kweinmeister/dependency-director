@@ -238,18 +238,25 @@ point `DEPDIRECTOR_SRT_SETTINGS` at your own copy to change it.
 | Python             | `pypi.org`, `files.pythonhosted.org`                                                                                                        |
 | JavaScript         | `registry.npmjs.org`, `registry.yarnpkg.com`                                                                                                |
 | Rust               | `*.crates.io` (covers the `index.crates.io` sparse index and `static.crates.io` downloads), `crates.io`                                     |
-| Go                 | `proxy.golang.org`                                                                                                                          |
+| Go                 | `proxy.golang.org`, `storage.googleapis.com`                                                                                                |
 | Container images   | `*.docker.io`, `production.cloudflare.docker.com`, `ghcr.io`, `pkg-containers.githubusercontent.com`, `quay.io`, `mcr.microsoft.com`, `public.ecr.aws`, `*.pkg.dev` |
 
 <!-- markdownlint-enable MD013 MD060 -->
 
-Two entries are worth calling out:
+Three entries are worth calling out:
 
 - **`*.crates.io`** — Cargo's sparse protocol (the default since
   Rust 1.70) resolves the index at `index.crates.io`, which is a
   different host from `crates.io`. Without it, any repository with
   a compiled Rust extension fails at dependency resolution before a
   single crate is fetched.
+- **`storage.googleapis.com`** — `proxy.golang.org` issues HTTP 302
+  redirects to `storage.googleapis.com/proxy-golang-org-prod/...`
+  for module zips. Because the allowlist filters by host only (the
+  same trade-off as `objects.githubusercontent.com`,
+  `files.pythonhosted.org`, and `*.pkg.dev`), this allows all of
+  Google Cloud Storage. If you do not triage Go PRs, remove it via
+  `DEPDIRECTOR_SRT_SETTINGS`.
 - **Container registries** — Dependabot's `docker` ecosystem bumps
   base-image tags, and the only way to verify such a PR is to pull
   the new image. Each registry serves manifests and layer blobs from
