@@ -605,7 +605,7 @@ def _setup_cache_env(cache_dir: str, env: dict[str, str]) -> None:
 
 def _setup_tls_env(env: dict[str, str]) -> None:
     """Point Go 1.27+ (and OpenSSL/Python) at macOS's system CA bundle so TLS skips trustd."""
-    if sys.platform == "darwin" and "SSL_CERT_FILE" not in env and Path(_MACOS_SYSTEM_CA_BUNDLE).is_file():
+    if sys.platform == "darwin" and not env.get("SSL_CERT_FILE") and Path(_MACOS_SYSTEM_CA_BUNDLE).is_file():
         env["SSL_CERT_FILE"] = _MACOS_SYSTEM_CA_BUNDLE
 
 

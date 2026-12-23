@@ -812,12 +812,16 @@ def test_setup_tmp_env_unit(tmp_path: Path) -> None:
 
 
 def test_setup_tls_env_sets_macos_bundle_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
-    """On macOS with the system CA bundle present, set SSL_CERT_FILE to skip trustd."""
+    """On macOS with the system CA bundle present, set SSL_CERT_FILE when unset or empty."""
     monkeypatch.setattr("dependency_director.sandbox.sys.platform", "darwin")
     monkeypatch.setattr("dependency_director.sandbox.Path.is_file", lambda _self: True)
     env: dict[str, str] = {}
     _setup_tls_env(env)
     assert env["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
+
+    empty_env = {"SSL_CERT_FILE": ""}
+    _setup_tls_env(empty_env)
+    assert empty_env["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
 
 
 def test_setup_tls_env_preserves_existing_value(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -845,13 +849,18 @@ def test_setup_tls_env_noop_on_linux_or_missing_bundle(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_value", [None, ""], ids=["unset", "empty"])
 async def test_sandbox_sets_macos_ssl_cert_file_when_unset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     async_fs: type[AsyncFSHelper],
+    host_value: str | None,
 ) -> None:
-    """_run_single_argv invokes _setup_tls_env to default SSL_CERT_FILE on macOS when unset."""
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    """_run_single_argv invokes _setup_tls_env to default SSL_CERT_FILE on macOS when unset or empty."""
+    if host_value is None:
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    else:
+        monkeypatch.setenv("SSL_CERT_FILE", host_value)
     monkeypatch.setattr("dependency_director.sandbox.sys.platform", "darwin")
     monkeypatch.setattr(
         "dependency_director.sandbox.Path.is_file",
