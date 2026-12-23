@@ -4,14 +4,22 @@ import importlib.resources
 import shlex
 import tempfile
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple, get_args
 
 from google.antigravity import types
 from google.antigravity.hooks import policy
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dependency_director.argv import is_git_push_argv
+from dependency_director.schemas import RepoVisibility
+
+REPO_VISIBILITY_CHOICES: tuple[str, ...] = get_args(RepoVisibility)
+
+
+def _normalize_visibility(value: object) -> object:
+    """Strip and lowercase string visibility values from env vars."""
+    return value.strip().lower() if isinstance(value, str) else value
 
 
 class BotConfig(BaseModel):
@@ -220,6 +228,10 @@ class Settings(BaseSettings):
     srt_settings: str = Field(
         default="",
         validation_alias="depdirector_srt_settings",
+    )
+    visibility: Annotated[RepoVisibility, BeforeValidator(_normalize_visibility)] = Field(
+        default="all",
+        validation_alias="depdirector_visibility",
     )
     command_timeout: int = Field(
         default=DEFAULT_COMMAND_TIMEOUT,

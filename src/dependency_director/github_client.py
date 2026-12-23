@@ -25,6 +25,7 @@ from dependency_director.schemas import (
     PullRequest,
     PullRequestBody,
     RepositoryPayload,
+    RepoVisibility,
 )
 
 OWNER_RE = re.compile(r"^[a-zA-Z0-9-]{1,39}$")
@@ -172,10 +173,11 @@ class GitHubClient:
                 HTTPStatus.FORBIDDEN,
                 HTTPStatus.NOT_FOUND,
             ):
-                # Don't fail-fast on the organization-fallback check in get_repositories
+                # Don't fail-fast on the organization-first probe in get_repositories;
+                # a 404 on /orgs/{owner}/repos means 'owner' may be a user account.
                 if (
                     response.status_code == HTTPStatus.NOT_FOUND
-                    and str(response.url).startswith("https://api.github.com/users/")
+                    and str(response.url).startswith("https://api.github.com/orgs/")
                     and "/repos" in str(response.url)
                 ):
                     return
@@ -426,14 +428,14 @@ class GitHubClient:
             return None
         return PullRequest.model_validate(data[0])
 
-    async def check_repo_accessible(self, owner: str, repo: str) -> None:
+    async def check_repo_accessible(self, owner: str, repo: str) -> RepositoryPayload:
         """Verify that a repository exists and is accessible with the current token."""
-        await self._get("", owner, repo)
+        response = await self._get("", owner, repo)
+        return RepositoryPayload.model_validate(response.json())
 
     async def get_default_branch(self, owner: str, repo: str) -> str:
         """Fetch the repository's default branch, falling back to ``main``."""
-        response = await self._get("", owner, repo)
-        return RepositoryPayload.model_validate(response.json()).default_branch or "main"
+        return (await self.check_repo_accessible(owner, repo)).default_branch or "main"
 
     async def list_pr_commits(
         self,
@@ -754,31 +756,21 @@ class GitHubClient:
             response.raise_for_status()
             return is_authenticated_user, endpoint_prefix, response.json()
         except (httpx.HTTPStatusError, GitHubNotFoundError) as e:
-            is_404 = False
-            if isinstance(e, GitHubNotFoundError) or (
+            is_404 = isinstance(e, GitHubNotFoundError) or (
                 isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.NOT_FOUND
-            ):
-                is_404 = True
-
-            # If /user/repos returns 404, fall back to public /users/{owner}/repos
-            if is_authenticated_user and page == 1 and is_404:
-                endpoint_prefix = f"https://api.github.com/users/{owner}/repos"
-                return await self._fetch_repos_page(owner, endpoint_prefix, page, is_authenticated_user=False)
-
-            status_code = getattr(e, "status_code", None)
-            if status_code is None and isinstance(e, httpx.HTTPStatusError):
-                status_code = e.response.status_code
+            )
+            # /user/repos (authenticated owner) or /orgs/{owner}/repos (org-first
+            # probe) both fall back to /users/{owner}/repos on a page-1 404.
             if (
-                not is_authenticated_user
-                and status_code == HTTPStatus.NOT_FOUND
-                and page == 1
-                and endpoint_prefix.startswith("https://api.github.com/users/")
+                page == 1
+                and is_404
+                and (is_authenticated_user or endpoint_prefix.startswith("https://api.github.com/orgs/"))
             ):
-                endpoint_prefix = f"https://api.github.com/orgs/{owner}/repos"
+                endpoint_prefix = f"https://api.github.com/users/{owner}/repos"
                 return await self._fetch_repos_page(owner, endpoint_prefix, page, is_authenticated_user=False)
             raise
 
-    async def get_repositories(self, owner: str) -> list[str]:
+    async def get_repositories(self, owner: str, *, visibility: RepoVisibility = "all") -> list[str]:
         """Fetch active, non-forked repositories from GitHub API.
 
         Forks are skipped because their dependency PRs belong upstream.
@@ -794,7 +786,7 @@ class GitHubClient:
         if is_authenticated_user:
             endpoint_prefix = "https://api.github.com/user/repos"
         else:
-            endpoint_prefix = f"https://api.github.com/users/{owner}/repos"
+            endpoint_prefix = f"https://api.github.com/orgs/{owner}/repos"
 
         repos: list[str] = []
         page = 1
@@ -812,7 +804,9 @@ class GitHubClient:
             repos.extend(
                 f"{owner}/{repo.name}"
                 for repo in parsed_repos
-                if repo.name and not (repo.fork or repo.archived or repo.disabled)
+                if repo.name
+                and not (repo.fork or repo.archived or repo.disabled)
+                and repo.matches_visibility(visibility)
             )
             page += 1
 

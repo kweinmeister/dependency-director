@@ -323,6 +323,7 @@ file. A template is provided in [`.env.template`](.env.template).
 | `DEPDIRECTOR_OWNER`             | Default GitHub user or organization to scan (can be overridden by CLI argument).            | _(Optional)_                                                              |
 | `DEPDIRECTOR_REVIEW_WAIT`       | Minutes to poll for review bot comments after pushing a fix (0 = disabled).                 | `0`                                                                       |
 | `DEPDIRECTOR_SRT_SETTINGS`      | Custom settings JSON path for sandbox-runtime (srt).                                        | Bundled `srt-settings.json`                                               |
+| `DEPDIRECTOR_VISIBILITY`        | Filter repositories by visibility (`all`, `public`, `private`, or `internal`).              | `all`                                                                     |
 | `DEPDIRECTOR_WORKFLOW_LOG_TAIL_LINES` | Lines kept from the end of each failed job's log.                                     | `50`                                                                      |
 
 <!-- markdownlint-enable MD013 MD060 -->
@@ -430,6 +431,7 @@ depdirector --help
 | `-H, --hint`         | Extra context appended to the agent prompt (e.g. skip a PR or supply target guidance).                       |
 | `--no-sandbox`       | Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).         |
 | `--model`            | Gemini model identifier override (defaults to `DEPDIRECTOR_MODEL` / `gemini-helium`).                        |
+| `--visibility`       | Filter repositories by visibility: `all`, `public`, `private`, or `internal` (overrides `DEPDIRECTOR_VISIBILITY`). |
 
 <!-- markdownlint-enable MD013 MD060 -->
 

@@ -201,6 +201,42 @@ def test_settings_cache_dir_is_configurable(monkeypatch: pytest.MonkeyPatch) -> 
     assert Settings().cache_dir == "/tmp/custom-depdirector-cache"
 
 
+def test_settings_visibility_defaults_to_all(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify DEPDIRECTOR_VISIBILITY defaults to 'all' when unset."""
+    monkeypatch.delenv("DEPDIRECTOR_VISIBILITY", raising=False)
+    assert Settings(_env_file=None).visibility == "all"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("all", "all"),
+        (" PUBLIC ", "public"),
+        ("Private", "private"),
+        ("INTERNAL", "internal"),
+    ],
+)
+def test_settings_visibility_normalizes_env_value(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+    expected: str,
+) -> None:
+    """Verify DEPDIRECTOR_VISIBILITY strips whitespace and lowercases values."""
+    monkeypatch.setenv("DEPDIRECTOR_VISIBILITY", raw)
+    assert Settings(_env_file=None).visibility == expected
+
+
+@pytest.mark.parametrize("invalid_value", ["", "   ", "secret"])
+def test_settings_visibility_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_value: str,
+) -> None:
+    """Verify blank and unknown DEPDIRECTOR_VISIBILITY values fail loudly."""
+    monkeypatch.setenv("DEPDIRECTOR_VISIBILITY", invalid_value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
 @pytest.mark.asyncio
 async def test_repo_without_bot_prs_skips_workspace_and_sandbox_setup(
     mock_agent_class: MagicMock,

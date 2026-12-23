@@ -21,7 +21,7 @@ from dependency_director.main import (
     print_banner,
 )
 from dependency_director.render import _BANNER_MIN_WIDTH, _format_error
-from dependency_director.schemas import PullRequest
+from dependency_director.schemas import PullRequest, RepositoryPayload
 
 
 @pytest.fixture(autouse=True)
@@ -740,7 +740,11 @@ def test_cli_runs_startup_checks_once(
             wraps=_check_sandbox_requirements,
         ) as mock_check_sandbox,
         patch("dependency_director.main.is_srt_available", return_value=True) as mock_srt,
-        patch("dependency_director.main._validate_repo_accessibility", new_callable=AsyncMock),
+        patch(
+            "dependency_director.main._validate_repo_accessibility",
+            new_callable=AsyncMock,
+            return_value=RepositoryPayload.model_validate({"name": "some-repo"}),
+        ),
         patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock) as mock_run_repo,
     ):
         mock_settings = mock_settings_cls.return_value
@@ -751,6 +755,7 @@ def test_cli_runs_startup_checks_once(
         mock_settings.vertex = False
         mock_settings.gemini_api_key = "placeholder-key"
         mock_settings.github_token = github_token
+        mock_settings.visibility = "all"
 
         result = runner.invoke(cli, ["test-owner/some-repo", "--dry-run", *extra_args])
 
@@ -860,3 +865,40 @@ def test_print_banner_responsive_width() -> None:
         assert "/_____/" in wide_out
         assert "Autonomous Dependency Triage Agent" in wide_out
         assert all(len(line) <= width for line in wide_out.splitlines())
+
+
+def test_cli_exposes_visibility_flag() -> None:
+    """--visibility must appear in --help without claiming -v."""
+    result = CliRunner().invoke(cli, ["--help"])
+    assert result.exit_code == 0
+    assert "--visibility" in result.output
+    assert "public" in result.output
+    assert "private" in result.output
+    assert "internal" in result.output
+    assert "-v, --verify-all" in result.output
+    assert "-v, --visibility" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("public", "public"),
+        ("PRIVATE", "private"),
+        ("internal", "internal"),
+        ("all", "all"),
+    ],
+)
+def test_cli_visibility_forwards_normalized_choice(raw_value: str, expected: str) -> None:
+    """--visibility accepts case-insensitive choices and forwards the lowercased value."""
+    with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(cli, ["owner", "--visibility", raw_value])
+    assert result.exit_code == 0
+    assert mock_run.call_args.kwargs["visibility"] == expected
+
+
+def test_cli_visibility_rejects_invalid_choice() -> None:
+    """Invalid --visibility values exit with a Click usage error (code 2)."""
+    with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(cli, ["owner", "--visibility", "bogus"])
+    assert result.exit_code == 2
+    mock_run.assert_not_called()
