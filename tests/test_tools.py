@@ -23,7 +23,7 @@ from dependency_director.github_client import (
     GitHubRateLimitError,
     validate_repo_params,
 )
-from dependency_director.schemas import PullRequest, PullRequestReview
+from dependency_director.schemas import PullRequest, PullRequestReview, RepoVisibility
 from dependency_director.tools import (
     AgentTools,
     ToolFn,
@@ -1066,7 +1066,7 @@ async def test_github_client_owner_named_users_404_does_not_recurse(github_token
 )
 async def test_github_client_get_repositories_filters_org_by_visibility(
     github_token: str,
-    visibility: str,
+    visibility: RepoVisibility,
     expected: list[str],
 ) -> None:
     """Verify org repo listing filters public, private, legacy private, and internal repos client-side."""
@@ -1088,7 +1088,7 @@ async def test_github_client_get_repositories_filters_org_by_visibility(
         token=github_token,
     )
     try:
-        repos = await client.get_repositories("my-org", visibility=visibility)  # type: ignore[arg-type]
+        repos = await client.get_repositories("my-org", visibility=visibility)
     finally:
         await client.close()
 
@@ -1109,7 +1109,7 @@ async def test_github_client_get_repositories_filters_org_by_visibility(
 )
 async def test_github_client_get_repositories_filters_authenticated_user_client_side(
     github_token: str,
-    visibility: str,
+    visibility: RepoVisibility,
     expected: list[str],
 ) -> None:
     """Verify /user/repos uses the single client-side filter without adding a visibility query param."""
@@ -1129,7 +1129,7 @@ async def test_github_client_get_repositories_filters_authenticated_user_client_
         token=github_token,
     )
     try:
-        repos = await client.get_repositories("me", visibility=visibility)  # type: ignore[arg-type]
+        repos = await client.get_repositories("me", visibility=visibility)
     finally:
         await client.close()
 
@@ -1149,7 +1149,7 @@ async def test_github_client_get_repositories_filters_authenticated_user_client_
 )
 async def test_github_client_get_repositories_filters_other_user_fallback(
     github_token: str,
-    visibility: str,
+    visibility: RepoVisibility,
     expected: list[str],
 ) -> None:
     """Verify fallback to /users/{owner}/repos still applies visibility filtering."""
@@ -1163,7 +1163,7 @@ async def test_github_client_get_repositories_filters_other_user_fallback(
         token=github_token,
     )
     try:
-        repos = await client.get_repositories("some-user", visibility=visibility)  # type: ignore[arg-type]
+        repos = await client.get_repositories("some-user", visibility=visibility)
     finally:
         await client.close()
 

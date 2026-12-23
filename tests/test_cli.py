@@ -875,6 +875,8 @@ def test_cli_exposes_visibility_flag() -> None:
     assert "public" in result.output
     assert "private" in result.output
     assert "internal" in result.output
+    assert "-v, --verify-all" in result.output
+    assert "-v, --visibility" not in result.output
 
 
 @pytest.mark.parametrize(
