@@ -25,13 +25,15 @@ from dependency_director.render import (
     _preserve_status_line_breaks,
     _print_run_summary,
     _strip_ephemeral_file_links,
+    build_plan_summary_panel,
     build_run_summary_panel,
     build_token_usage_panel,
     extract_pr_outcome,
     format_tool_call,
     parse_pr_outcomes,
+    render_plan_summary,
 )
-from dependency_director.schemas import RepoVisibility
+from dependency_director.schemas import PlannedPr, PlanReport, RepoPlan, RepoVisibility
 
 STATUS_LINES = (
     "⚠ #51 not fixed: blocked on base fix PR #58\n"
@@ -766,3 +768,62 @@ def test_format_tool_call_compacts_long_env_values(command_line: str, expected: 
     """Compact oversized leading env values while leaving commands and quoted args intact."""
     rendered = format_tool_call("run_command_sandboxed", {"command_line": command_line})
     assert rendered.plain == expected
+
+
+def test_build_plan_summary_panel_and_render_plan_summary() -> None:
+    """Render Plan Summary with non-zero action counts, visibility scope, failures, and 80-col safety."""
+    report = PlanReport(
+        target="my-org",
+        visibility="private",
+        repos=[
+            RepoPlan(
+                repo="my-org/a",
+                status="planned",
+                prs=[
+                    PlannedPr(
+                        number=1,
+                        title="bump foo",
+                        author="dependabot[bot]",
+                        head_sha="abc",
+                        base_ref="main",
+                        ci_status="GREEN",
+                        merge_status="CLEAN",
+                        action="merge",
+                    ),
+                    PlannedPr(
+                        number=2,
+                        title="bump bar",
+                        author="dependabot[bot]",
+                        head_sha="def",
+                        base_ref="main",
+                        ci_status="RED",
+                        merge_status="CLEAN",
+                        action="fix",
+                    ),
+                ],
+            ),
+            RepoPlan(repo="my-org/b", status="no_prs"),
+            RepoPlan(repo="my-org/c", status="failed", error="boom"),
+        ],
+    )
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    render_plan_summary(console, report)
+    rendered = console.export_text()
+    assert "Plan Summary — my-org (private)" in rendered
+    assert "3 scanned, 1 with PRs, 1 idle, 1 failed" in rendered
+    assert "Planned PRs" in rendered
+    assert "1 merge, 1 fix" in rendered
+    assert "Failed" in rendered
+    assert "my-org/c" in rendered
+    assert all(len(line) <= 80 for line in rendered.splitlines())
+    assert build_plan_summary_panel(report).style == "bold yellow"
+
+    empty_report = PlanReport(target="my-org", repos=[RepoPlan(repo="my-org/b", status="no_prs")])
+    empty_console = Console(width=80, record=True, no_color=True, highlight=False)
+    render_plan_summary(empty_console, empty_report)
+    empty_rendered = empty_console.export_text()
+    assert "Plan Summary — my-org" in empty_rendered
+    assert "(all)" not in empty_rendered
+    assert "Planned PRs" not in empty_rendered
+    assert "Failed" not in empty_rendered
+    assert build_plan_summary_panel(empty_report).style == "bold cyan"

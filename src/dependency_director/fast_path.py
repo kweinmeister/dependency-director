@@ -14,10 +14,10 @@ from dependency_director.render import render_repo_header
 from dependency_director.schemas import PrStatus, PullRequest
 from dependency_director.tools import ToolFn, _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
 
-_INITIAL_STATUS_CONCURRENCY = 5
+INITIAL_STATUS_CONCURRENCY = 5
 
 
-def _is_green_and_clean(ci_status: str, merge_status: str) -> bool:
+def is_green_and_clean(ci_status: str, merge_status: str) -> bool:
     """Return True when a PR's CI is passing (or absent) and its merge state is CLEAN."""
     return ci_status in ("GREEN", "NONE") and merge_status == "CLEAN"
 
@@ -27,12 +27,40 @@ def _needs_rebase(ci_status: str, merge_status: str) -> bool:
     return merge_status in ("CONFLICT", "BEHIND") and ci_status != "RED"
 
 
-def _parse_pr_status(payload: str) -> PrStatus | None:
-    """Parse a PrStatus JSON string from wait_for_ci, returning None on timeout or invalid JSON."""
+def parse_pr_status(payload: str) -> PrStatus | None:
+    """Parse a PrStatus JSON string from _check_ci/wait_for_ci, returning None on timeout or invalid JSON."""
     try:
         return PrStatus.model_validate_json(payload)
     except ValidationError:
         return None
+
+
+async def list_open_bot_prs(
+    client: GitHubClient,
+    owner: str,
+    repo_name: str,
+    bots: Sequence[BotConfig],
+) -> list[PullRequest]:
+    """List open pull requests authored by the configured dependency bots."""
+    open_prs = await client.list_open_prs(owner, repo_name)
+    allowed_authors = {b.author for b in bots}
+    return [pr for pr in open_prs if pr.author in allowed_authors]
+
+
+async def check_prs_ci(
+    client: GitHubClient,
+    owner: str,
+    repo_name: str,
+    pr_numbers: Sequence[int],
+) -> list[tuple[str, str, str]]:
+    """Check CI and merge status for multiple PRs with bounded concurrency."""
+    semaphore = asyncio.Semaphore(INITIAL_STATUS_CONCURRENCY)
+
+    async def _bounded_check_ci(pr_number: int) -> tuple[str, str, str]:
+        async with semaphore:
+            return await _check_ci(client, owner, repo_name, pr_number)
+
+    return list(await asyncio.gather(*(_bounded_check_ci(pr_number) for pr_number in pr_numbers)))
 
 
 async def _try_rebase_pr(
@@ -87,15 +115,9 @@ async def try_merge_green_prs_fast_path(
     if not bot_prs:
         return []
 
-    semaphore = asyncio.Semaphore(_INITIAL_STATUS_CONCURRENCY)
+    initial_statuses = await check_prs_ci(client, owner, repo_name, [pr.number for pr in bot_prs])
 
-    async def _bounded_check_ci(pr_number: int) -> tuple[str, str, str]:
-        async with semaphore:
-            return await _check_ci(client, owner, repo_name, pr_number)
-
-    initial_statuses = await asyncio.gather(*(_bounded_check_ci(pr.number) for pr in bot_prs))
-
-    if not all(_is_green_and_clean(ci_status, merge_status) for ci_status, merge_status, _ in initial_statuses):
+    if not all(is_green_and_clean(ci_status, merge_status) for ci_status, merge_status, _ in initial_statuses):
         return list(bot_prs)
 
     active_console = console or Console(highlight=False)
@@ -124,7 +146,7 @@ async def try_merge_green_prs_fast_path(
                 ci_status, merge_status, _ = await _check_ci(client, owner, repo_name, pr.number)
             else:
                 status_payload = await wait_for_ci(owner, repo_name, pr.number)
-                parsed = _parse_pr_status(status_payload)
+                parsed = parse_pr_status(status_payload)
                 if parsed is None:
                     # Stop early on timeout/unparseable status to avoid hammering a stalled or failing API.
                     click.echo(
@@ -140,7 +162,7 @@ async def try_merge_green_prs_fast_path(
                     remaining.append(pr)
                 continue
 
-            if not _is_green_and_clean(ci_status, merge_status):
+            if not is_green_and_clean(ci_status, merge_status):
                 click.echo(f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing to agent.")
                 remaining.append(pr)
                 continue

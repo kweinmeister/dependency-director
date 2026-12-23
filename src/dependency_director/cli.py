@@ -2,14 +2,29 @@
 
 import asyncio
 import sys
-from typing import TypedDict
+from collections.abc import Coroutine
+from typing import Any, TypedDict
 
 import click
 
 from dependency_director import main
+from dependency_director import plan as plan_mod
 from dependency_director.config import DEFAULT_MODEL, REPO_VISIBILITY_CHOICES, Settings
 from dependency_director.schemas import RepoVisibility
 from dependency_director.target import resolve_target
+
+
+def _run_async(coro: Coroutine[Any, Any, Any]) -> None:
+    """Run an async entrypoint, handling Ctrl+C cleanly with exit code 130."""
+    try:
+        asyncio.run(coro)
+    except* KeyboardInterrupt:
+        click.secho(
+            "\n🛑 Execution interrupted by user. Shutting down...",
+            fg="yellow",
+            bold=True,
+        )
+        sys.exit(130)
 
 
 class _RunAgentKwargs(TypedDict, total=False):
@@ -48,6 +63,11 @@ class _RunAgentKwargs(TypedDict, total=False):
     "-d",
     is_flag=True,
     help="Enable dry-run mode (skip writing pull requests or merging).",
+)
+@click.option(
+    "--plan",
+    is_flag=True,
+    help="Preview matched repositories, open bot PRs, and planned actions without cloning, writing, or calling the LLM.",
 )
 @click.option(
     "--auto-merge",
@@ -113,6 +133,7 @@ def cli(
     max_attempts: int | None,
     *,
     dry_run: bool,
+    plan: bool,
     auto_merge: bool,
     verify_all: bool,
     standalone_fix: bool,
@@ -129,6 +150,22 @@ def cli(
     If omitted, uses DEPDIRECTOR_OWNER from env.
     """
     main.print_banner()
+    if plan:
+        settings = Settings()
+        owner, repo = resolve_target(target, settings.owner)
+        concurrency_val = concurrency if concurrency is not None else settings.concurrency
+        _run_async(
+            plan_mod.run_plan(
+                owner,
+                concurrency_val,
+                repo,
+                verify_all=verify_all,
+                visibility=visibility,
+                settings=settings,
+            ),
+        )
+        return
+
     settings = main.load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
     owner, repo = resolve_target(target, settings.owner)
 
@@ -136,40 +173,32 @@ def cli(
     max_attempts_val = max_attempts if max_attempts is not None else settings.max_fix_attempts
     review_wait_val = review_wait if review_wait is not None else settings.review_wait
 
-    try:
-        run_kwargs: _RunAgentKwargs = {
-            "dry_run": dry_run,
-            "auto_merge": auto_merge,
-            "verify_all": verify_all,
-            "standalone_fix": standalone_fix,
-            "fix_base": fix_base,
-            "review_wait": review_wait_val,
-            "hint": hint,
-            "no_sandbox": settings.no_sandbox,
-            "settings": settings,
-            "sandbox_validated": True,
-        }
-        if model is not None:
-            run_kwargs["model"] = model
-        if visibility is not None:
-            run_kwargs["visibility"] = visibility
+    run_kwargs: _RunAgentKwargs = {
+        "dry_run": dry_run,
+        "auto_merge": auto_merge,
+        "verify_all": verify_all,
+        "standalone_fix": standalone_fix,
+        "fix_base": fix_base,
+        "review_wait": review_wait_val,
+        "hint": hint,
+        "no_sandbox": settings.no_sandbox,
+        "settings": settings,
+        "sandbox_validated": True,
+    }
+    if model is not None:
+        run_kwargs["model"] = model
+    if visibility is not None:
+        run_kwargs["visibility"] = visibility
 
-        asyncio.run(
-            main.run_agent(
-                owner,
-                concurrency_val,
-                max_attempts_val,
-                repo,
-                **run_kwargs,
-            ),
-        )
-    except* KeyboardInterrupt:
-        click.secho(
-            "\n🛑 Execution interrupted by user. Shutting down...",
-            fg="yellow",
-            bold=True,
-        )
-        sys.exit(130)
+    _run_async(
+        main.run_agent(
+            owner,
+            concurrency_val,
+            max_attempts_val,
+            repo,
+            **run_kwargs,
+        ),
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover
