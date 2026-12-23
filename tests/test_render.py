@@ -724,9 +724,11 @@ _LONG_LEAF = "/tmp/extremely-long-single-filename-bundle.pem"
             "env FLAGS=abcdefghijklmnopqrstuvwxyz123456 pytest",
             "  $ env FLAGS=abcdefghijklmnopqrstuvw… pytest",
         ),
-        # Bare leading KEY=val, path-prefixed env, and case-insensitive Env
+        # Bare leading KEY=val, path-prefixed env, nested env, and case-insensitive Env
         (f"GOCACHE={_LONG_GO_CACHE} go test ./...", "  $ GOCACHE=…/go/build go test ./..."),
         (f"/usr/bin/env GOCACHE={_LONG_GO_CACHE} go test ./...", "  $ /usr/bin/env GOCACHE=…/go/build go test ./..."),
+        (f"Env GOCACHE={_LONG_GO_CACHE} go test ./...", "  $ Env GOCACHE=…/go/build go test ./..."),
+        (f"env -i env GOCACHE={_LONG_GO_CACHE} go test", "  $ env -i env GOCACHE=…/go/build go test"),
         # env flags, quoted flag arguments with spaces, and -- terminator
         (f"env -i -u OLD GOCACHE={_LONG_GO_CACHE} go test", "  $ env -i -u OLD GOCACHE=…/go/build go test"),
         (

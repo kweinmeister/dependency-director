@@ -218,7 +218,7 @@ def _compact_env_assignments(cmd: str) -> str:
                 out.append(f"{key}={shortened}")
                 last_end = match.end()
             continue
-        if not in_env and Path(token).name.lower() == "env":
+        if Path(token).name.lower() == "env":
             in_env = True
             continue
         if in_env and token == "--":
