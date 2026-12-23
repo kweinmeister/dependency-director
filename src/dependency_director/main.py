@@ -683,7 +683,7 @@ async def run_agent(
             return
 
         click.secho(
-            f"📚 Found {len(repos)} repositories to process with concurrency={concurrency}.",
+            f"📚 Found {len(repos)} {vis_label}repositories to process with concurrency={concurrency}.",
             fg="green",
         )
 
@@ -738,7 +738,13 @@ async def run_agent(
                 return result
 
         results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
-        _print_run_summary(console, owner, list(results))
+        _print_run_summary(
+            console,
+            owner,
+            list(results),
+            visibility=effective_visibility,
+            dry_run=dry_run,
+        )
 
 
 def print_banner() -> None:

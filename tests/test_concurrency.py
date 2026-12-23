@@ -1463,6 +1463,31 @@ async def test_run_agent_pads_progress_indices_and_skips_idle_repos_in_one_line(
 
 
 @pytest.mark.asyncio
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
+async def test_run_agent_echoes_visibility_and_dry_run_in_summary(
+    mock_get_repos: MagicMock,
+    mock_run_repo: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Multi-repo output echoes active visibility in the count line and Run Summary title."""
+    mock_get_repos.return_value = ["test-owner/priv-a"]
+    mock_run_repo.return_value = RepoRunResult(repo="test-owner/priv-a", status="completed")
+    settings = make_settings(visibility="private")
+    await run_agent(
+        "test-owner",
+        concurrency=1,
+        max_attempts=3,
+        dry_run=True,
+        settings=settings,
+        sandbox_validated=True,
+    )
+    output = capsys.readouterr().out
+    assert "Found 1 private repositories to process with concurrency=1." in output
+    assert "Run Summary — test-owner (private · dry-run)" in output
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("settings_visibility", "cli_visibility", "expected"),
     [

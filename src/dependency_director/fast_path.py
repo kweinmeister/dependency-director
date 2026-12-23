@@ -145,9 +145,7 @@ async def try_merge_green_prs_fast_path(
                 remaining.append(pr)
                 continue
 
-        if dry_run:
-            click.echo(f"  {label_prefix}→ [DRY-RUN] Merging #{pr.number} (green)")
-        else:
+        if not dry_run:
             click.echo(f"  {label_prefix}→ Merging #{pr.number} (green)")
 
         try:
@@ -164,7 +162,7 @@ async def try_merge_green_prs_fast_path(
             return remaining
 
         if dry_run:
-            click.echo(f"  {label_prefix}{merge_result}")
+            click.echo(f"  {label_prefix}→ {merge_result}")
         else:
             click.echo(f"  {label_prefix}✓ #{pr.number} merged")
 
