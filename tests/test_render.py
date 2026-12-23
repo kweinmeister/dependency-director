@@ -31,6 +31,7 @@ from dependency_director.render import (
     format_tool_call,
     parse_pr_outcomes,
 )
+from dependency_director.schemas import RepoVisibility
 
 STATUS_LINES = (
     "⚠ #51 not fixed: blocked on base fix PR #58\n"
@@ -653,3 +654,115 @@ def test_print_run_summary_rolls_up_pr_counts() -> None:
     rendered = console.export_text()
     assert "PRs" in rendered
     assert "3 merged, 1 fixed, 2 rebase requested, 1 skipped" in rendered
+
+
+@pytest.mark.parametrize(
+    ("visibility", "dry_run", "expected_title"),
+    [
+        ("all", False, "Run Summary — org"),
+        ("all", True, "Run Summary — org (dry-run)"),
+        ("private", False, "Run Summary — org (private)"),
+        ("private", True, "Run Summary — org (private · dry-run)"),
+    ],
+)
+def test_build_run_summary_panel_title_includes_scope(
+    visibility: RepoVisibility,
+    *,
+    dry_run: bool,
+    expected_title: str,
+) -> None:
+    """Include active visibility and dry-run scope in the Run Summary panel title."""
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=2,
+            completed=1,
+            incomplete=[],
+            skipped=1,
+            failed=[],
+            total_usage=TokenUsage(),
+            visibility=visibility,
+            dry_run=dry_run,
+        ),
+    )
+    rendered = console.export_text()
+    assert expected_title in rendered
+    assert all(len(line) <= 80 for line in rendered.splitlines())
+
+
+_LONG_GO_CACHE = "/var/folders/4x/9jqgft7d09z48y65tc6snnwc00l9wv/T/dependency-director-cache/go/build"
+_LONG_PARENT_SHORT_LEAF = "/very/long/parent-directory-name/cache"
+_LONG_LEAF = "/tmp/extremely-long-single-filename-bundle.pem"
+
+
+@pytest.mark.parametrize(
+    ("command_line", "expected"),
+    [
+        # Path compaction tiers: tail_two, tail_one, and last-resort tail slice
+        (f"env GOCACHE={_LONG_GO_CACHE} go test ./...", "  $ env GOCACHE=…/go/build go test ./..."),
+        (f"env CACHE={_LONG_PARENT_SHORT_LEAF} pytest", "  $ env CACHE=…/cache pytest"),
+        (
+            f"env CERT={_LONG_LEAF} curl https://example.com",
+            "  $ env CERT=…gle-filename-bundle.pem curl https://example.com",
+        ),
+        # Short values and non-env commands untouched
+        (
+            "env SSL_CERT_FILE=/etc/ssl/cert.pem go mod download",
+            "  $ env SSL_CERT_FILE=/etc/ssl/cert.pem go mod download",
+        ),
+        (f"ls {_LONG_GO_CACHE}", f"  $ ls {_LONG_GO_CACHE}"),
+        # Quoted values (double, single, and containing &&)
+        (f'env FOO="{_LONG_GO_CACHE}" pytest -q', '  $ env FOO="…/go/build" pytest -q'),
+        (f"env FOO='{_LONG_GO_CACHE}' pytest -q", "  $ env FOO='…/go/build' pytest -q"),
+        (
+            'env MSG="hello && BAR=abcdefghijklmnopqrstuvwxyz123456" pytest',
+            '  $ env MSG="hello && BAR=abcdefghij…" pytest',
+        ),
+        # Non-path long value
+        (
+            "env FLAGS=abcdefghijklmnopqrstuvwxyz123456 pytest",
+            "  $ env FLAGS=abcdefghijklmnopqrstuvw… pytest",
+        ),
+        # Bare leading KEY=val, path-prefixed env, nested env, and case-insensitive Env
+        (f"GOCACHE={_LONG_GO_CACHE} go test ./...", "  $ GOCACHE=…/go/build go test ./..."),
+        (f"/usr/bin/env GOCACHE={_LONG_GO_CACHE} go test ./...", "  $ /usr/bin/env GOCACHE=…/go/build go test ./..."),
+        (f"Env GOCACHE={_LONG_GO_CACHE} go test ./...", "  $ Env GOCACHE=…/go/build go test ./..."),
+        (f"env -i env GOCACHE={_LONG_GO_CACHE} go test", "  $ env -i env GOCACHE=…/go/build go test"),
+        # env flags, quoted flag arguments with spaces, and -- terminator
+        (f"env -i -u OLD GOCACHE={_LONG_GO_CACHE} go test", "  $ env -i -u OLD GOCACHE=…/go/build go test"),
+        (
+            f'env -C "/tmp/my repo" GOCACHE={_LONG_GO_CACHE} go test',
+            '  $ env -C "/tmp/my repo" GOCACHE=…/go/build go test',
+        ),
+        (f"env -- FOO={_LONG_GO_CACHE}", f"  $ env -- FOO={_LONG_GO_CACHE}"),
+        # Empty unquoted env assignment does not abort compaction
+        (
+            f"env GOFLAGS= GOCACHE={_LONG_GO_CACHE} go test ./...",
+            "  $ env GOFLAGS= GOCACHE=…/go/build go test ./...",
+        ),
+        # Compound separators (&& and ||)
+        (
+            f"cd repo && env GOCACHE={_LONG_GO_CACHE} go test ./...",
+            "  $ cd repo && env GOCACHE=…/go/build go test ./...",
+        ),
+        (
+            f"false || env GOCACHE={_LONG_GO_CACHE} go test ./...",
+            "  $ false || env GOCACHE=…/go/build go test ./...",
+        ),
+        # Post-executable KEY=val args and quoted && inside non-env commands stay untouched
+        (f"pytest FOO={_LONG_GO_CACHE}", f"  $ pytest FOO={_LONG_GO_CACHE}"),
+        (
+            'git commit -m "fix a && BAR=abcdefghijklmnopqrstuvwxyz123456"',
+            '  $ git commit -m "fix a && BAR=abcdefghijklmnopqrstuvwxyz123456"',
+        ),
+        (
+            'echo "a || env BAR=abcdefghijklmnopqrstuvwxyz123456 baz"',
+            '  $ echo "a || env BAR=abcdefghijklmnopqrstuvwxyz123456 baz"',
+        ),
+    ],
+)
+def test_format_tool_call_compacts_long_env_values(command_line: str, expected: str) -> None:
+    """Compact oversized leading env values while leaving commands and quoted args intact."""
+    rendered = format_tool_call("run_command_sandboxed", {"command_line": command_line})
+    assert rendered.plain == expected

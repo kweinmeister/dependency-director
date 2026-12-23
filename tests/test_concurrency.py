@@ -1277,6 +1277,31 @@ async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
 
 
 @pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_suppresses_banner_in_multi_repo_scan(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In multi-repo scans (progress_prefix set), omit the redundant ✨ banner before the worker line."""
+    settings = make_settings(github_token=github_token)
+
+    with patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]):
+        result = await run_agent_for_repo(
+            repo="test-owner/green-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=True,
+            progress_prefix="[1/3]",
+        )
+
+    assert result.status == "completed"
+    mock_agent_class.assert_not_called()
+    output = capsys.readouterr().out
+    assert "✨" not in output
+    assert "Fast-path" not in output
+
+
+@pytest.mark.asyncio
 async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining_prs(
     mock_agent_class: MagicMock,
     github_token: str,
@@ -1460,6 +1485,31 @@ async def test_run_agent_pads_progress_indices_and_skips_idle_repos_in_one_line(
     first_call_kwargs = mock_run_agent_for_repo.call_args_list[0].kwargs
     assert first_call_kwargs["progress_prefix"] == "[ 1/12]"
     assert first_call_kwargs["repo_label"] is None
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock)
+async def test_run_agent_echoes_visibility_and_dry_run_in_summary(
+    mock_get_repos: MagicMock,
+    mock_run_repo: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Multi-repo output echoes active visibility in the count line and Run Summary title."""
+    mock_get_repos.return_value = ["test-owner/priv-a"]
+    mock_run_repo.return_value = RepoRunResult(repo="test-owner/priv-a", status="completed")
+    settings = make_settings(visibility="private")
+    await run_agent(
+        "test-owner",
+        concurrency=1,
+        max_attempts=3,
+        dry_run=True,
+        settings=settings,
+        sandbox_validated=True,
+    )
+    output = capsys.readouterr().out
+    assert "Found 1 private repositories to process with concurrency=1." in output
+    assert "Run Summary — test-owner (private · dry-run)" in output
 
 
 @pytest.mark.asyncio

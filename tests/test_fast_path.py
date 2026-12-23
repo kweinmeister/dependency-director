@@ -227,8 +227,9 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
     assert client.get_pr_author.await_count == 2
     assert "0 LLM tokens · dry-run" in recording_console.export_text()
     stdout = capsys.readouterr().out
-    assert "[DRY-RUN] Would have merged PR #1 in owner/repo." in stdout
-    assert "[DRY-RUN] Would have merged PR #2 in owner/repo." in stdout
+    assert "→ [DRY-RUN] Would have merged PR #1 in owner/repo." in stdout
+    assert "→ [DRY-RUN] Would have merged PR #2 in owner/repo." in stdout
+    assert "→ [DRY-RUN] Merging" not in stdout
 
 
 @pytest.mark.asyncio

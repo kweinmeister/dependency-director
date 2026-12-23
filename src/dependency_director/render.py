@@ -12,7 +12,13 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from dependency_director.argv import COMPOUND_OPERATORS, ENV_FLAGS_WITH_ARG
+from dependency_director.schemas import RepoVisibility
+
 MAX_ARGS_DISPLAY_LEN = 80
+_MAX_ENV_VALUE_DISPLAY_LEN: Final[int] = 24
+_SHELL_TOKEN_RE = re.compile(r"""(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"'])+""")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # The glyphs the agent is told to open a per-PR status line with. A line
 # starting with one is a log entry, not prose, and belongs on its own line.
@@ -157,6 +163,78 @@ def _shorten_embedded_paths(text: str, path_prefixes: Sequence[tuple[str, str]])
 
         result = pattern.sub(_replace, result)
     return result
+
+
+def _shorten_env_value(value: str) -> str:
+    """Compact an oversized env assignment value while keeping its informative tail."""
+    max_len = _MAX_ENV_VALUE_DISPLAY_LEN
+    quote = ""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        quote = value[0]
+        inner = value[1:-1]
+    else:
+        inner = value
+    if len(inner) <= max_len:
+        return value
+    if "/" in inner:
+        parts = [p for p in inner.split("/") if p]
+        if len(parts) >= 2:
+            tail_two = f"…/{parts[-2]}/{parts[-1]}"
+            if len(tail_two) <= max_len:
+                return f"{quote}{tail_two}{quote}"
+        if parts:
+            tail_one = f"…/{parts[-1]}"
+            if len(tail_one) <= max_len:
+                return f"{quote}{tail_one}{quote}"
+        return f"{quote}…{inner[-(max_len - 1) :]}{quote}"
+    return f"{quote}{inner[: max_len - 1]}…{quote}"
+
+
+def _compact_env_assignments(cmd: str) -> str:
+    """Compact oversized leading env values per compound segment so the command stays visible."""
+    in_env = False
+    in_cmd = False
+    skip_next = False
+    out: list[str] = []
+    last_end = 0
+
+    for match in _SHELL_TOKEN_RE.finditer(cmd):
+        token = match.group(0)
+        if token in COMPOUND_OPERATORS:
+            in_env = False
+            in_cmd = False
+            skip_next = False
+            continue
+        if in_cmd:
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        if _ENV_KEY_RE.match(token):
+            key, _, val = token.partition("=")
+            shortened = _shorten_env_value(val)
+            if shortened != val:
+                out.append(cmd[last_end : match.start()])
+                out.append(f"{key}={shortened}")
+                last_end = match.end()
+            continue
+        if Path(token).name.lower() == "env":
+            in_env = True
+            continue
+        if in_env and token == "--":
+            in_cmd = True
+            continue
+        if in_env and token in ENV_FLAGS_WITH_ARG:
+            skip_next = True
+            continue
+        if in_env and token.startswith("-"):
+            continue
+        in_cmd = True
+
+    if last_end == 0:
+        return cmd
+    out.append(cmd[last_end:])
+    return "".join(out)
 
 
 def _normalize_tool_arg(
@@ -360,6 +438,8 @@ def build_run_summary_panel(
     failed: Sequence[str],
     total_usage: TokenUsage,
     pr_counts: PrCounts | None = None,
+    visibility: RepoVisibility = "all",
+    dry_run: bool = False,
 ) -> Panel:
     """Build an 80-col-safe rollup summary panel for a multi-repo scan."""
     counts = [f"{scanned} scanned", f"{completed} completed"]
@@ -397,14 +477,28 @@ def build_run_summary_panel(
     if failed:
         grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
 
+    scope_parts: list[str] = []
+    if visibility != "all":
+        scope_parts.append(visibility)
+    if dry_run:
+        scope_parts.append("dry-run")
+    scope_suffix = f" ({' · '.join(scope_parts)})" if scope_parts else ""
+
     return Panel(
         grid,
-        title=f"Run Summary — {escape_markup(owner)}",
+        title=f"Run Summary — {escape_markup(owner)}{scope_suffix}",
         style="bold cyan" if not (failed or incomplete) else "bold yellow",
     )
 
 
-def _print_run_summary(target_console: Console, owner: str, results: list[RepoRunResult]) -> None:
+def _print_run_summary(
+    target_console: Console,
+    owner: str,
+    results: list[RepoRunResult],
+    *,
+    visibility: RepoVisibility = "all",
+    dry_run: bool = False,
+) -> None:
     """Print a rollup summary panel after a multi-repo scan completes."""
     completed = sum(1 for r in results if r.status == "completed")
     incomplete = [r.repo for r in results if r.status == "incomplete"]
@@ -421,6 +515,8 @@ def _print_run_summary(target_console: Console, owner: str, results: list[RepoRu
             failed=failed,
             total_usage=TokenUsage.sum(r.usage for r in results),
             pr_counts=PrCounts.sum(r.pr_counts for r in results),
+            visibility=visibility,
+            dry_run=dry_run,
         ),
     )
 
@@ -500,6 +596,7 @@ def format_tool_call(
             single_line_cmd = " ".join(part.strip() for part in cmd.splitlines() if part.strip())
             if path_prefixes:
                 single_line_cmd = _shorten_embedded_paths(single_line_cmd, path_prefixes)
+            single_line_cmd = _compact_env_assignments(single_line_cmd)
             tool_line = _prefixed_line(repo_label)
             tool_line.append("$", style="tool.name")
             tool_line.append(" ")
