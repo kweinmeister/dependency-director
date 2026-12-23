@@ -4,7 +4,7 @@ import asyncio
 import logging
 import shutil
 import tempfile
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any, Never
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,6 +26,13 @@ from dependency_director.render import PrCounts, TokenUsage
 from dependency_director.schemas import RepositoryPayload, RepoVisibility
 
 from .conftest import make_settings
+
+
+@pytest.fixture(autouse=True)
+def mock_srt() -> Generator[None]:
+    """Mock SRT availability by default; tests checking missing SRT override locally."""
+    with patch("dependency_director.main.is_srt_available", return_value=True):
+        yield
 
 
 @pytest.mark.asyncio
