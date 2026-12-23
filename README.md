@@ -161,9 +161,15 @@ The agent operates under two modes of programmatic safety:
      faithfully quoted for the underlying shell, neutralizing
      shell metacharacters (redirections, substitutions,
      backticks) in argument values.
-   - **macOS + Go caveat** — Go's TLS stack queries
-     `com.apple.trustd.agent`, which the sandbox blocks. Go
-     dependency upgrades may fail with TLS errors unless you add
+   - **macOS + Go caveat** — `dependency-director` automatically
+     sets `GOCACHE` inside the shared cache directory on all
+     platforms, and on macOS defaults
+     `SSL_CERT_FILE=/etc/ssl/cert.pem` when unset (preserving any
+     user-supplied `SSL_CERT_FILE`), which lets Go 1.27+ verify TLS
+     without contacting `com.apple.trustd.agent` or weakening
+     sandbox isolation. On Go 1.26 and earlier, `SSL_CERT_FILE` is
+     ignored on `darwin`, so Go dependency upgrades may still fail
+     with TLS errors unless you add
      `"enableWeakerNetworkIsolation": true` to your sandbox
      settings file (e.g. `~/.srt-settings.json` or a custom
      settings JSON) — see the

@@ -181,6 +181,7 @@ SAFE_ENV_ALLOWLIST: set[str] = {
     "RUNNER_OS",
     "RUSTUP_HOME",
     "SHELL",
+    "SSL_CERT_FILE",
     "TERM",
     "TMPDIR",
     "TZ",

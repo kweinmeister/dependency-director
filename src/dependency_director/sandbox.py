@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -570,6 +571,9 @@ def _format_command_result(
     return "\n".join(parts)
 
 
+_MACOS_SYSTEM_CA_BUNDLE = "/etc/ssl/cert.pem"
+
+
 def _setup_cache_env(cache_dir: str, env: dict[str, str]) -> None:
     cache_base = Path(cache_dir)
     env["BUN_INSTALL"] = str(cache_base / "bun")
@@ -579,6 +583,7 @@ def _setup_cache_env(cache_dir: str, env: dict[str, str]) -> None:
     env["DOTNET_CLI_HOME"] = str(cache_base / "dotnet")
     env["GEM_HOME"] = str(cache_base / "gems")
     env["GEM_PATH"] = str(cache_base / "gems")
+    env["GOCACHE"] = str(cache_base / "go" / "build")
     env["GOMODCACHE"] = str(cache_base / "go" / "pkg" / "mod")
     env["GRADLE_USER_HOME"] = str(cache_base / "gradle")
     env["MIX_HOME"] = str(cache_base / "mix")
@@ -596,6 +601,12 @@ def _setup_cache_env(cache_dir: str, env: dict[str, str]) -> None:
     env["UV_TOOL_DIR"] = str(cache_base / "uv" / "tools")
     env["XDG_CACHE_HOME"] = str(cache_base)
     env["YARN_CACHE_FOLDER"] = str(cache_base / "yarn")
+
+
+def _setup_tls_env(env: dict[str, str]) -> None:
+    """Point Go 1.27+ (and OpenSSL/Python) at macOS's system CA bundle so TLS skips trustd."""
+    if sys.platform == "darwin" and not env.get("SSL_CERT_FILE") and Path(_MACOS_SYSTEM_CA_BUNDLE).is_file():
+        env["SSL_CERT_FILE"] = _MACOS_SYSTEM_CA_BUNDLE
 
 
 def _ensure_workspace_tmp(workspace_dir: str) -> Path:
@@ -765,6 +776,7 @@ class SandboxedCommandRunner:
         env = {k: v for k, v in os.environ.items() if k in SAFE_ENV_ALLOWLIST}
         _setup_cache_env(self.cfg.cache_dir, env)
         _setup_tmp_env(self.cfg.workspace_dir, env)
+        _setup_tls_env(env)
 
         is_git_command = _is_git_command_argv(argv)
         token = self.cfg.github_token or os.environ.get("GITHUB_TOKEN")

@@ -22,6 +22,7 @@ from dependency_director.sandbox import (
     SandboxedCommandRunner,
     _format_command_result,
     _is_git_command_argv,
+    _setup_tls_env,
     _setup_tmp_env,
     create_run_command_tool,
     is_ripgrep_available,
@@ -749,6 +750,7 @@ CACHE_ENV_SUBPATHS = {
     "DOTNET_CLI_HOME": "dotnet",
     "GEM_HOME": "gems",
     "GEM_PATH": "gems",
+    "GOCACHE": "go/build",
     "GOMODCACHE": "go/pkg/mod",
     "GRADLE_USER_HOME": "gradle",
     "MIX_HOME": "mix",
@@ -807,6 +809,92 @@ def test_setup_tmp_env_unit(tmp_path: Path) -> None:
     assert env["TMP"] == expected_tmp
     assert env["TMPDIR"] != "/var/folders/host_leak"
     assert len(env["TMPDIR"]) < 50
+
+
+def test_setup_tls_env_sets_macos_bundle_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On macOS with the system CA bundle present, set SSL_CERT_FILE when unset or empty."""
+    monkeypatch.setattr("dependency_director.sandbox.sys.platform", "darwin")
+    monkeypatch.setattr("dependency_director.sandbox.Path.is_file", lambda _self: True)
+    env: dict[str, str] = {}
+    _setup_tls_env(env)
+    assert env["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
+
+    empty_env = {"SSL_CERT_FILE": ""}
+    _setup_tls_env(empty_env)
+    assert empty_env["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
+
+
+def test_setup_tls_env_preserves_existing_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user-supplied SSL_CERT_FILE must never be overwritten."""
+    monkeypatch.setattr("dependency_director.sandbox.sys.platform", "darwin")
+    monkeypatch.setattr("dependency_director.sandbox.Path.is_file", lambda _self: True)
+    env = {"SSL_CERT_FILE": "/custom/ca.pem"}
+    _setup_tls_env(env)
+    assert env["SSL_CERT_FILE"] == "/custom/ca.pem"
+
+
+def test_setup_tls_env_noop_on_linux_or_missing_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave SSL_CERT_FILE unset on Linux or when the macOS bundle is absent."""
+    monkeypatch.setattr("dependency_director.sandbox.sys.platform", "linux")
+    monkeypatch.setattr("dependency_director.sandbox.Path.is_file", lambda _self: True)
+    linux_env: dict[str, str] = {}
+    _setup_tls_env(linux_env)
+    assert "SSL_CERT_FILE" not in linux_env
+
+    monkeypatch.setattr("dependency_director.sandbox.sys.platform", "darwin")
+    monkeypatch.setattr("dependency_director.sandbox.Path.is_file", lambda _self: False)
+    missing_env: dict[str, str] = {}
+    _setup_tls_env(missing_env)
+    assert "SSL_CERT_FILE" not in missing_env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_value", [None, ""], ids=["unset", "empty"])
+async def test_sandbox_sets_macos_ssl_cert_file_when_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    async_fs: type[AsyncFSHelper],
+    host_value: str | None,
+) -> None:
+    """_run_single_argv invokes _setup_tls_env to default SSL_CERT_FILE on macOS when unset or empty."""
+    if host_value is None:
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    else:
+        monkeypatch.setenv("SSL_CERT_FILE", host_value)
+    monkeypatch.setattr("dependency_director.sandbox.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "dependency_director.sandbox.Path.is_file",
+        lambda self: str(self) == "/etc/ssl/cert.pem",
+    )
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text('{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+    env = (await _capture_sandbox_exec(run_command)).kwargs.get("env", {})
+    assert env.get("SSL_CERT_FILE") == "/etc/ssl/cert.pem"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_preserves_host_ssl_cert_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """SAFE_ENV_ALLOWLIST passes a host SSL_CERT_FILE through without _setup_tls_env overwriting it."""
+    monkeypatch.setenv("SSL_CERT_FILE", "/custom/host-ca.pem")
+    monkeypatch.setattr("dependency_director.sandbox.sys.platform", "darwin")
+    monkeypatch.setattr(
+        "dependency_director.sandbox.Path.is_file",
+        lambda self: str(self) == "/etc/ssl/cert.pem",
+    )
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text('{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+    env = (await _capture_sandbox_exec(run_command)).kwargs.get("env", {})
+    assert env.get("SSL_CERT_FILE") == "/custom/host-ca.pem"
 
 
 @pytest.mark.asyncio
