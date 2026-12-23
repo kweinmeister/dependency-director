@@ -7,6 +7,7 @@ promise, because the model parses them by name.
 """
 
 from datetime import UTC, datetime
+from typing import Literal
 
 import pytest
 from pydantic import ValidationError
@@ -459,6 +460,56 @@ def test_repository_payload_defaults_flags_to_false() -> None:
     assert repo.fork is False
     assert repo.archived is False
     assert repo.disabled is False
+    assert repo.private is False
+    assert repo.visibility == "public"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_visibility"),
+    [
+        ({"name": "r"}, "public"),
+        ({"name": "r", "visibility": "public"}, "public"),
+        ({"name": "r", "visibility": "private"}, "private"),
+        ({"name": "r", "visibility": "internal"}, "internal"),
+        ({"name": "r", "visibility": " PRIVATE "}, "private"),
+        ({"name": "r", "private": True}, "private"),
+        ({"name": "r", "private": True, "visibility": None}, "private"),
+        ({"name": "r", "private": True, "visibility": "internal"}, "internal"),
+        ({"name": "r", "visibility": "enterprise-only"}, "enterprise-only"),
+    ],
+)
+def test_repository_payload_resolves_visibility(
+    payload: dict[str, object],
+    expected_visibility: str,
+) -> None:
+    """RepositoryPayload normalizes visibility at parse time with legacy private fallback."""
+    repo = RepositoryPayload.model_validate(payload)
+    assert repo.visibility == expected_visibility
+
+
+@pytest.mark.parametrize(
+    ("repo_visibility", "filter_value", "expected"),
+    [
+        ("public", "all", True),
+        ("private", "all", True),
+        ("internal", "all", True),
+        ("public", "public", True),
+        ("private", "public", False),
+        ("private", "private", True),
+        ("internal", "private", False),
+        ("internal", "internal", True),
+        ("public", "internal", False),
+    ],
+)
+def test_repository_payload_matches_visibility(
+    repo_visibility: str,
+    filter_value: Literal["all", "public", "private", "internal"],
+    *,
+    expected: bool,
+) -> None:
+    """Verify matches_visibility handles 'all' and exact visibility matches."""
+    repo = RepositoryPayload.model_validate({"name": "r", "visibility": repo_visibility})
+    assert repo.matches_visibility(filter_value) is expected
 
 
 def test_srt_settings_preserves_extra_fields() -> None:

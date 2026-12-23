@@ -18,9 +18,9 @@ strings with no schema, and validating them would be ceremony.
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 # Sorts oldest so a run with a missing or malformed timestamp loses ties
 # rather than being mistaken for the most recent attempt.
@@ -57,6 +57,7 @@ def _empty_if_none(value: object) -> object:
 
 UtcTimestamp = Annotated[datetime, BeforeValidator(to_aware_utc)]
 NonNullStr = Annotated[str, BeforeValidator(_empty_if_none)]
+RepoVisibility = Literal["all", "public", "private", "internal"]
 
 
 class _Inbound(BaseModel):
@@ -288,6 +289,19 @@ class RepositoryPayload(_Inbound):
     fork: bool = False
     archived: bool = False
     disabled: bool = False
+    private: bool = False
+    visibility: NonNullStr = ""
+
+    @model_validator(mode="after")
+    def _resolve_visibility(self) -> Self:
+        """Normalize visibility at parse time, falling back to the legacy ``private`` bool."""
+        normalized = self.visibility.strip().lower()
+        self.visibility = normalized or ("private" if self.private else "public")
+        return self
+
+    def matches_visibility(self, visibility: RepoVisibility) -> bool:
+        """Return True when this repository satisfies the requested visibility filter."""
+        return visibility == "all" or self.visibility == visibility
 
 
 # --- Sandbox configuration boundary (srt-settings.json) ---

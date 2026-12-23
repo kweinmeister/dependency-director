@@ -617,20 +617,22 @@ async def test_github_client_get_pr_reviews_paginates(github_token: str) -> None
 
 @pytest.mark.asyncio
 async def test_github_client_check_repo_accessible(github_token: str) -> None:
-    """Verify check_repo_accessible validates params, hits /repos/{owner}/{repo}, and retries rate limits."""
+    """Verify check_repo_accessible validates params, hits /repos/{owner}/{repo}, returns payload, and retries."""
     client, transport = make_client_with_responses(
         [
             httpx_mod.Response(429, headers={"Retry-After": "1"}),
-            httpx_mod.Response(200, json={"full_name": "owner/repo"}),
+            httpx_mod.Response(200, json={"name": "repo", "full_name": "owner/repo", "visibility": "internal"}),
         ],
         token=github_token,
     )
     try:
         with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await client.check_repo_accessible("owner", "repo")
+            payload = await client.check_repo_accessible("owner", "repo")
     finally:
         await client.close()
 
+    assert payload.name == "repo"
+    assert payload.visibility == "internal"
     mock_sleep.assert_awaited_once_with(1.0)
     requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
     assert len(requests) == 2
@@ -973,11 +975,10 @@ async def test_github_client_post_does_not_retry_read_failure(
 
 @pytest.mark.asyncio
 async def test_github_client_org_repositories_pagination_uses_type_sources(github_token: str) -> None:
-    """Verify org repo fallback keeps type=sources on page 1 and all subsequent pages."""
+    """Verify org repo listing probes /orgs/{owner}/repos directly with type=sources on all pages."""
     client, transport = make_client_with_responses(
         [
             httpx_mod.Response(200, json={"login": "not-my-org"}),
-            httpx_mod.Response(404, json={"message": "Not Found"}),
             httpx_mod.Response(200, json=[{"name": "org-repo-1", "fork": False}]),
             httpx_mod.Response(200, json=[{"name": "org-repo-2", "fork": False}]),
             httpx_mod.Response(200, json=[]),
@@ -999,10 +1000,11 @@ async def test_github_client_org_repositories_pagination_uses_type_sources(githu
 
 @pytest.mark.asyncio
 async def test_github_client_owner_named_orgs_uses_type_owner(github_token: str) -> None:
-    """Verify an owner literally named 'orgs' still uses type=owner on /users/orgs/repos."""
+    """Verify an owner literally named 'orgs' falls back to type=owner on /users/orgs/repos after org 404."""
     client, transport = make_client_with_responses(
         [
             httpx_mod.Response(200, json={"login": "someone-else"}),
+            httpx_mod.Response(404, json={"message": "Not Found"}),
             httpx_mod.Response(200, json=[{"name": "repo-1", "fork": False}]),
             httpx_mod.Response(200, json=[]),
         ],
@@ -1015,14 +1017,19 @@ async def test_github_client_owner_named_orgs_uses_type_owner(github_token: str)
 
     assert repos == ["orgs/repo-1"]
     requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    assert [req.url.path for req in requests] == [
+        "/user",
+        "/orgs/orgs/repos",
+        "/users/orgs/repos",
+        "/users/orgs/repos",
+    ]
     user_requests = [req for req in requests if req.url.path == "/users/orgs/repos"]
-    assert len(user_requests) == 2
     assert all(req.url.params["type"] == "owner" for req in user_requests)
 
 
 @pytest.mark.asyncio
 async def test_github_client_owner_named_users_404_does_not_recurse(github_token: str) -> None:
-    """Verify an owner literally named 'users' raises 404 cleanly when both /users and /orgs 404."""
+    """Verify an owner literally named 'users' raises 404 cleanly when both /orgs and /users 404."""
     client, transport = make_client_with_responses(
         [
             httpx_mod.Response(200, json={"login": "someone-else"}),
@@ -1040,11 +1047,127 @@ async def test_github_client_owner_named_users_404_does_not_recurse(github_token
     requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
     assert [req.url.path for req in requests] == [
         "/user",
-        "/users/users/repos",
         "/orgs/users/repos",
+        "/users/users/repos",
     ]
-    assert requests[1].url.params["type"] == "owner"
-    assert requests[2].url.params["type"] == "sources"
+    assert requests[1].url.params["type"] == "sources"
+    assert requests[2].url.params["type"] == "owner"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visibility", "expected"),
+    [
+        ("all", ["my-org/pub", "my-org/priv", "my-org/legacy-priv", "my-org/int"]),
+        ("public", ["my-org/pub"]),
+        ("private", ["my-org/priv", "my-org/legacy-priv"]),
+        ("internal", ["my-org/int"]),
+    ],
+)
+async def test_github_client_get_repositories_filters_org_by_visibility(
+    github_token: str,
+    visibility: str,
+    expected: list[str],
+) -> None:
+    """Verify org repo listing filters public, private, legacy private, and internal repos client-side."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "someone-else"}),
+            httpx_mod.Response(
+                200,
+                json=[
+                    {"name": "pub", "visibility": "public", "private": False},
+                    {"name": "priv", "visibility": "private", "private": True},
+                    {"name": "legacy-priv", "private": True},
+                    {"name": "int", "visibility": "internal", "private": True},
+                    {"name": "forked", "visibility": "public", "fork": True},
+                ],
+            ),
+            httpx_mod.Response(200, json=[]),
+        ],
+        token=github_token,
+    )
+    try:
+        repos = await client.get_repositories("my-org", visibility=visibility)  # type: ignore[arg-type]
+    finally:
+        await client.close()
+
+    assert repos == expected
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    org_requests = [req for req in requests if req.url.path == "/orgs/my-org/repos"]
+    assert all("visibility" not in req.url.params for req in org_requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visibility", "expected"),
+    [
+        ("public", ["me/pub"]),
+        ("private", ["me/priv"]),
+        ("internal", ["me/int"]),
+    ],
+)
+async def test_github_client_get_repositories_filters_authenticated_user_client_side(
+    github_token: str,
+    visibility: str,
+    expected: list[str],
+) -> None:
+    """Verify /user/repos uses the single client-side filter without adding a visibility query param."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "me"}),
+            httpx_mod.Response(
+                200,
+                json=[
+                    {"name": "pub", "visibility": "public"},
+                    {"name": "priv", "visibility": "private"},
+                    {"name": "int", "visibility": "internal", "private": True},
+                ],
+            ),
+            httpx_mod.Response(200, json=[]),
+        ],
+        token=github_token,
+    )
+    try:
+        repos = await client.get_repositories("me", visibility=visibility)  # type: ignore[arg-type]
+    finally:
+        await client.close()
+
+    assert repos == expected
+    requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
+    user_repo_requests = [req for req in requests if req.url.path == "/user/repos"]
+    assert all("visibility" not in req.url.params for req in user_repo_requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visibility", "expected"),
+    [
+        ("public", ["some-user/pub"]),
+        ("private", []),
+    ],
+)
+async def test_github_client_get_repositories_filters_other_user_fallback(
+    github_token: str,
+    visibility: str,
+    expected: list[str],
+) -> None:
+    """Verify fallback to /users/{owner}/repos still applies visibility filtering."""
+    client, _ = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "me"}),
+            httpx_mod.Response(404, json={"message": "Not Found"}),
+            httpx_mod.Response(200, json=[{"name": "pub", "visibility": "public"}]),
+            httpx_mod.Response(200, json=[]),
+        ],
+        token=github_token,
+    )
+    try:
+        repos = await client.get_repositories("some-user", visibility=visibility)  # type: ignore[arg-type]
+    finally:
+        await client.close()
+
+    assert repos == expected
 
 
 # --- wait_for_ci tests (TDD) ---
@@ -1784,6 +1907,7 @@ async def test_get_pr_diff_handles_empty_diff(
         "render",
         "sandbox",
         "schemas",
+        "target",
         "tools",
         "workflow_tools",
     ],

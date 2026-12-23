@@ -10,7 +10,6 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import click
 import httpx
@@ -22,6 +21,7 @@ from rich.theme import Theme
 
 from dependency_director.config import (
     DEFAULT_MODEL,
+    REPO_VISIBILITY_CHOICES,
     BotConfig,
     Settings,
     get_dry_run_policies,
@@ -57,12 +57,10 @@ from dependency_director.sandbox import (
     is_ripgrep_available,
     is_srt_available,
 )
-from dependency_director.schemas import BotPrList, PullRequest, json_payload
+from dependency_director.schemas import BotPrList, PullRequest, RepositoryPayload, RepoVisibility, json_payload
+from dependency_director.target import GITHUB_HOSTS as GITHUB_HOSTS  # noqa: PLC0414
+from dependency_director.target import resolve_target
 from dependency_director.tools import create_agent_tools
-
-# The hosts a target may name. Everything we do runs against api.github.com,
-# so a target pointing anywhere else is a mistake, not a destination.
-GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SKILLS_PATH = PROJECT_ROOT / ".agents" / "skills"
@@ -93,11 +91,19 @@ logger = logging.getLogger("dependency_director")
 logger.setLevel(logging.INFO)
 
 
-async def get_repositories(owner: str, token: str) -> list[str]:
-    """Fetch non-forked repositories from GitHub API."""
+_GITHUB_TOKEN_HELP = "   Get a token: run 'gh auth token' or visit https://github.com/settings/tokens"
+
+
+async def get_repositories(
+    owner: str,
+    token: str,
+    *,
+    visibility: RepoVisibility = "all",
+) -> list[str]:
+    """Fetch active, non-forked repositories from GitHub API."""
     client = GitHubClient(token=token)
     try:
-        return await client.get_repositories(owner)
+        return await client.get_repositories(owner, visibility=visibility)
     finally:
         await client.close()
 
@@ -551,11 +557,11 @@ def _check_api_keys(settings: Settings) -> None:
         sys.exit(1)
 
 
-async def _validate_repo_accessibility(repo: str, token: str | None) -> None:
+async def _validate_repo_accessibility(repo: str, token: str | None) -> RepositoryPayload:
     owner_name, repo_name = repo.split("/", 1)
     client = GitHubClient(token=token)
     try:
-        await client.check_repo_accessible(owner_name, repo_name)
+        return await client.check_repo_accessible(owner_name, repo_name)
     except (httpx.HTTPError, GitHubClientError, ValueError) as e:
         click.secho(
             f"❌ Failed to access repository '{repo}': {_format_error(e)}",
@@ -591,6 +597,7 @@ async def run_agent(
     hint: str | None = None,
     no_sandbox: bool = False,
     model: str | None = None,
+    visibility: RepoVisibility | None = None,
     settings: Settings | None = None,
     _sandbox_validated: bool = False,
 ) -> None:
@@ -607,10 +614,19 @@ async def run_agent(
 
     _check_api_keys(settings)
 
+    effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
+
     if not settings.github_token:
+        if effective_visibility in ("private", "internal"):
+            click.secho(
+                f"❌ GITHUB_TOKEN is required when filtering for '{effective_visibility}' repositories.\n"
+                f"{_GITHUB_TOKEN_HELP}",
+                fg="red",
+                bold=True,
+            )
+            sys.exit(1)
         click.secho(
-            "⚠️ GITHUB_TOKEN is not set. API calls to private repos will fail.\n"
-            "   Get a token: run 'gh auth token' or visit https://github.com/settings/tokens",
+            f"⚠️ GITHUB_TOKEN is not set. API calls to private repos will fail.\n{_GITHUB_TOKEN_HELP}",
             fg="yellow",
         )
 
@@ -635,7 +651,13 @@ async def run_agent(
             fg="magenta",
             bold=True,
         )
-        await _validate_repo_accessibility(repo, settings.github_token)
+        repo_info = await _validate_repo_accessibility(repo, settings.github_token)
+        if not repo_info.matches_visibility(effective_visibility):
+            click.secho(
+                f"⏭ Skipping {repo} — visibility is '{repo_info.visibility}' (filter: '{effective_visibility}').",
+                fg="yellow",
+            )
+            return
 
         await run_agent_for_repo(
             repo,
@@ -644,9 +666,10 @@ async def run_agent(
             **repo_kwargs,
         )
     else:
-        click.secho(f"🔍 Fetching repositories for owner '{owner}'...", fg="cyan")
+        vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
+        click.secho(f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", fg="cyan")
         try:
-            repos = await get_repositories(owner, settings.github_token)
+            repos = await get_repositories(owner, settings.github_token, visibility=effective_visibility)
         except Exception as e:  # noqa: BLE001
             click.secho(
                 f"❌ Failed to fetch repositories for owner '{owner}': {_format_error(e)}",
@@ -657,7 +680,7 @@ async def run_agent(
 
         if not repos:
             click.secho(
-                f"ℹ️  No active repositories found for owner '{owner}'.",
+                f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",
                 fg="yellow",
             )
             return
@@ -773,80 +796,6 @@ def _check_sandbox_requirements(*, verify_all: bool, no_sandbox: bool) -> None:
         )
 
 
-def _require_github_host(host: str, target: str) -> None:
-    """Reject a target that names a host we do not talk to.
-
-    Only the path is ever read out of a target, and it is then looked up on
-    api.github.com. Without this a clone URL for another forge, or a lookalike
-    host, would quietly resolve to whatever github.com carries at that path.
-    """
-    if host.lower() not in GITHUB_HOSTS:
-        msg = f"Invalid target '{target}'. Only {', '.join(sorted(GITHUB_HOSTS))} targets are supported."
-        raise click.UsageError(msg)
-
-
-def _parse_target_string(s: str, target: str) -> tuple[str, str | None]:
-    """Parse a cleaned target string into (owner, full_repo | None).
-
-    Handles SSH (git@), URL (https://), bare github.com/, and plain owner/repo formats.
-    A trailing slash is tolerated on the host-qualified forms only.
-    Raises click.UsageError on invalid input.
-    """
-    if "git@" in s and ":" in s:
-        # e.g., git@github.com:owner/repo
-        location, _, path = s.partition(":")
-        _require_github_host(location.rpartition("@")[2], target)
-        target_path = path.rstrip("/")
-    elif "://" in s:
-        # e.g., https://github.com/owner/repo. Read the host off the parse, not
-        # the raw string: in https://github.com@evil.com/o/r it is the userinfo.
-        parsed = urlparse(s)
-        _require_github_host(parsed.hostname or "", target)
-        target_path = parsed.path.strip("/")
-    elif (host := s.partition("/")[0]).lower() in GITHUB_HOSTS:
-        # e.g., github.com/owner/repo
-        target_path = s[len(host) :].strip("/")
-    else:
-        target_path = s
-
-    if "/" in target_path:
-        owner, repo_part = target_path.split("/", 1)
-        if not repo_part:
-            msg = f"Invalid target '{target}'. Use 'owner/repo' format or just 'owner' to scan all repos."
-            raise click.UsageError(msg)
-        # Strip trailing slash but reject further nested paths
-        repo_part = repo_part.rstrip("/")
-        if not repo_part or "/" in repo_part:
-            msg = f"Invalid target '{target}'. Use 'owner/repo' format or just 'owner' to scan all repos."
-            raise click.UsageError(msg)
-        return owner, f"{owner}/{repo_part}"
-
-    if not target_path:
-        msg = f"Invalid target '{target}'."
-        raise click.UsageError(msg)
-
-    return target_path, None
-
-
-def _resolve_target(target: str | None, default_owner: str | None) -> tuple[str, str | None]:
-    """Resolve the owner and repository targets from the input string."""
-    if not target:
-        if default_owner:
-            return default_owner, None
-        msg = (
-            "No target specified. Provide a GitHub user/org or owner/repo "
-            "as an argument, or set DEPDIRECTOR_OWNER in your environment."
-        )
-        raise click.UsageError(msg)
-
-    # Clean target string (remove .git suffix). Trailing slashes are left to
-    # the parser: they are noise on a URL, but 'owner/' is a malformed repo.
-    s = target.strip()
-    s = s.removesuffix(".git")
-
-    return _parse_target_string(s, target)
-
-
 @click.command()
 @click.argument("target", required=False)
 @click.option(
@@ -921,6 +870,12 @@ def _resolve_target(target: str | None, default_owner: str | None) -> tuple[str,
     default=None,
     help=f"Gemini model identifier (defaults to {DEFAULT_MODEL}).",
 )
+@click.option(
+    "--visibility",
+    type=click.Choice(REPO_VISIBILITY_CHOICES, case_sensitive=False),
+    default=None,
+    help="Filter repositories by visibility (defaults to DEPDIRECTOR_VISIBILITY or all).",
+)
 def cli(
     target: str | None,
     concurrency: int | None,
@@ -935,6 +890,7 @@ def cli(
     hint: str | None,
     no_sandbox: bool,
     model: str | None = None,
+    visibility: RepoVisibility | None = None,
 ) -> None:
     """dependency-director: Autonomous dependency triage and patching agent.
 
@@ -943,7 +899,7 @@ def cli(
     """
     print_banner()
     settings = _load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
-    owner, repo = _resolve_target(target, settings.owner)
+    owner, repo = resolve_target(target, settings.owner)
 
     concurrency_val = concurrency if concurrency is not None else settings.concurrency
     max_attempts_val = max_attempts if max_attempts is not None else settings.max_fix_attempts
@@ -964,6 +920,8 @@ def cli(
         }
         if model is not None:
             run_kwargs["model"] = model
+        if visibility is not None:
+            run_kwargs["visibility"] = visibility
 
         asyncio.run(
             run_agent(

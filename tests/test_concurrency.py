@@ -23,6 +23,17 @@ from dependency_director.main import (
     run_agent_for_repo,
 )
 from dependency_director.render import PrCounts, TokenUsage
+from dependency_director.schemas import RepositoryPayload, RepoVisibility
+
+
+def _make_settings(**overrides: Any) -> Settings:
+    """Build a real Settings instance with defaults without reading .env."""
+    defaults: dict[str, Any] = {
+        "gemini_api_key": "placeholder",
+        "github_token": "placeholder",
+    }
+    defaults.update(overrides)
+    return Settings.model_construct(**defaults)
 
 
 @pytest.mark.asyncio
@@ -121,6 +132,7 @@ async def test_run_agent_concurrency(
         mock_settings.gemini_api_key = "placeholder"
         mock_settings.github_token = github_token
         mock_settings.no_sandbox = False
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=2,
@@ -133,7 +145,7 @@ async def test_run_agent_concurrency(
             fix_base=False,
             review_wait=5,
         )
-        mock_get_repos.assert_called_once_with("test-owner", "placeholder")
+        mock_get_repos.assert_called_once_with("test-owner", "placeholder", visibility="all")
         assert mock_run_agent_for_repo.call_count == 3
         mock_run_agent_for_repo.assert_any_call(
             "test-owner/repo-1",
@@ -232,11 +244,11 @@ async def test_get_repositories_no_repos(github_token: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_repositories_falls_back_to_orgs_on_404(github_token: str) -> None:
-    """Verify get_repositories falls back to org repos if the user repos API returns 404."""
+async def test_get_repositories_falls_back_to_users_on_org_404(github_token: str) -> None:
+    """Verify get_repositories probes /orgs/{owner}/repos first and falls back to /users/{owner}/repos on 404."""
     mock_user = MagicMock()
     mock_user.status_code = 200
-    mock_user.json.return_value = {"login": "not-my-org"}
+    mock_user.json.return_value = {"login": "not-my-user"}
     mock_404 = MagicMock()
     mock_404.status_code = 404
     mock_404.raise_for_status.side_effect = httpx_mod.HTTPStatusError(
@@ -244,17 +256,17 @@ async def test_get_repositories_falls_back_to_orgs_on_404(github_token: str) -> 
         request=MagicMock(),
         response=mock_404,
     )
-    mock_org_page1 = MagicMock()
-    mock_org_page1.json.return_value = [{"name": "org-repo-1", "fork": False}, {"name": "org-repo-2", "fork": True}]
-    mock_org_page2 = MagicMock()
-    mock_org_page2.json.return_value = []
+    mock_user_page1 = MagicMock()
+    mock_user_page1.json.return_value = [{"name": "user-repo-1", "fork": False}, {"name": "user-repo-2", "fork": True}]
+    mock_user_page2 = MagicMock()
+    mock_user_page2.json.return_value = []
     with patch("httpx.AsyncClient.get") as mock_get:
-        mock_get.side_effect = [mock_user, mock_404, mock_org_page1, mock_org_page2]
-        repos = await get_repositories(owner="my-org", token=github_token)
-        assert repos == ["my-org/org-repo-1"]
+        mock_get.side_effect = [mock_user, mock_404, mock_user_page1, mock_user_page2]
+        repos = await get_repositories(owner="my-user", token=github_token)
+        assert repos == ["my-user/user-repo-1"]
         calls = mock_get.call_args_list
-        assert "/users/my-org/repos?type=owner" in calls[1][0][0]
-        assert "/orgs/my-org/repos?type=sources" in calls[2][0][0]
+        assert "/orgs/my-user/repos?type=sources" in calls[1][0][0]
+        assert "/users/my-user/repos?type=owner" in calls[2][0][0]
 
 
 @pytest.mark.asyncio
@@ -282,6 +294,7 @@ async def test_run_agent_worker_error_isolates(
         mock_settings = mock_settings_cls.return_value
         mock_settings.gemini_api_key = "placeholder"
         mock_settings.github_token = github_token
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=2,
@@ -358,6 +371,7 @@ async def test_run_agent_no_repos_found(mock_get_repos: MagicMock, github_token:
         mock_settings = mock_settings_cls.return_value
         mock_settings.gemini_api_key = "placeholder"
         mock_settings.github_token = github_token
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -416,6 +430,7 @@ async def test_run_agent_vertex_no_api_key_succeeds(
 ) -> None:
     """Vertex AI mode with project+location should not require GEMINI_API_KEY."""
     _ = mock_validate_repo
+    mock_validate_repo.return_value = RepositoryPayload.model_validate({"name": "repo", "visibility": "public"})
     with patch("dependency_director.main.Settings") as mock_settings_cls:
         mock_settings = mock_settings_cls.return_value
         mock_settings.gemini_api_key = ""
@@ -423,6 +438,7 @@ async def test_run_agent_vertex_no_api_key_succeeds(
         mock_settings.vertex = True
         mock_settings.google_cloud_project = "my-project"
         mock_settings.google_cloud_location = "us-central1"
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -499,6 +515,7 @@ async def test_run_agent_no_github_token_warns(mock_get_repos: MagicMock, mock_r
         mock_settings.github_token = ""
         mock_settings.vertex = False
         mock_settings.bots = []
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -524,6 +541,7 @@ async def test_run_agent_get_repos_exception(mock_get_repos: MagicMock, github_t
         mock_settings.gemini_api_key = "placeholder"
         mock_settings.github_token = github_token
         mock_settings.vertex = False
+        mock_settings.visibility = "all"
         with pytest.raises(SystemExit) as exc_info:
             await run_agent(
                 "test-owner",
@@ -602,7 +620,7 @@ async def test_get_repositories_authenticated_owner(github_token: str) -> None:
 
 @pytest.mark.asyncio
 async def test_get_repositories_other_owner(github_token: str) -> None:
-    """Verify that get_repositories fetches public repositories for other target owners."""
+    """Verify that get_repositories probes /orgs/{owner}/repos first for other target owners."""
     owner = "other-owner"
     token = github_token
     mock_user_response = MagicMock()
@@ -620,7 +638,7 @@ async def test_get_repositories_other_owner(github_token: str) -> None:
         calls.append(url)
         if "api.github.com/user" in str(url) and "repos" not in str(url):
             return mock_user_response
-        if f"api.github.com/users/{owner}/repos" in str(url):
+        if f"api.github.com/orgs/{owner}/repos" in str(url):
             if len(calls) == 2:
                 return mock_repos_response
             return mock_repos_empty
@@ -631,12 +649,12 @@ async def test_get_repositories_other_owner(github_token: str) -> None:
         repos = await get_repositories(owner=owner, token=token)
         assert repos == [f"{owner}/repo-pub"]
         assert len(calls) == 3
-        assert f"users/{owner}/repos?type=owner" in str(calls[1])
+        assert f"orgs/{owner}/repos?type=sources" in str(calls[1])
 
 
 @pytest.mark.asyncio
 async def test_get_repositories_user_endpoint_fails(github_token: str) -> None:
-    """Verify get_repositories falls back to org endpoint if user endpoint fails with HTTP error."""
+    """Verify get_repositories probes /orgs/{owner}/repos if /user identity probe fails with HTTP error."""
     owner = "test-owner"
     token = github_token
     mock_user_response = MagicMock()
@@ -653,7 +671,7 @@ async def test_get_repositories_user_endpoint_fails(github_token: str) -> None:
         calls.append(url)
         if "api.github.com/user" in str(url) and "repos" not in str(url):
             raise httpx_mod.HTTPStatusError(message="Unauthorized", request=MagicMock(), response=mock_user_response)
-        if f"api.github.com/users/{owner}/repos" in str(url):
+        if f"api.github.com/orgs/{owner}/repos" in str(url):
             if len(calls) == 2:
                 return mock_repos_response
             return mock_repos_empty
@@ -664,7 +682,7 @@ async def test_get_repositories_user_endpoint_fails(github_token: str) -> None:
         repos = await get_repositories(owner=owner, token=token)
         assert repos == [f"{owner}/repo-pub"]
         assert len(calls) == 3
-        assert f"users/{owner}/repos?type=owner" in str(calls[1])
+        assert f"orgs/{owner}/repos?type=sources" in str(calls[1])
 
 
 @pytest.mark.asyncio
@@ -988,6 +1006,7 @@ async def test_run_agent_worker_does_not_print_finished_on_failed_result(
         mock_settings.github_token = github_token
         mock_settings.no_sandbox = False
         mock_settings.vertex = False
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1053,6 +1072,7 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
         mock_settings.github_token = github_token
         mock_settings.no_sandbox = False
         mock_settings.vertex = False
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1225,6 +1245,7 @@ async def test_run_agent_worker_and_summary_report_incomplete_runs(
         mock_settings.github_token = github_token
         mock_settings.no_sandbox = False
         mock_settings.vertex = False
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1478,6 +1499,7 @@ async def test_run_agent_pads_progress_indices_and_skips_idle_repos_in_one_line(
         mock_settings.github_token = github_token
         mock_settings.no_sandbox = False
         mock_settings.vertex = False
+        mock_settings.visibility = "all"
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1495,3 +1517,132 @@ async def test_run_agent_pads_progress_indices_and_skips_idle_repos_in_one_line(
     first_call_kwargs = mock_run_agent_for_repo.call_args_list[0].kwargs
     assert first_call_kwargs["progress_prefix"] == "[ 1/12]"
     assert first_call_kwargs["repo_label"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings_visibility", "cli_visibility", "expected"),
+    [
+        ("public", None, "public"),
+        ("public", "all", "all"),
+        ("all", "private", "private"),
+    ],
+)
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock, return_value=[])
+async def test_run_agent_visibility_precedence(
+    mock_get_repos: MagicMock,
+    _mock_run_repo: MagicMock,
+    settings_visibility: RepoVisibility,
+    cli_visibility: RepoVisibility | None,
+    expected: RepoVisibility,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI --visibility overrides settings.visibility, including --visibility all."""
+    settings = _make_settings(visibility=settings_visibility)
+    await run_agent(
+        "test-owner",
+        concurrency=1,
+        max_attempts=3,
+        visibility=cli_visibility,
+        settings=settings,
+        _sandbox_validated=True,
+    )
+    mock_get_repos.assert_called_once_with("test-owner", "placeholder", visibility=expected)
+    output = capsys.readouterr().out
+    if expected == "all":
+        assert "Fetching repositories for owner 'test-owner'" in output
+        assert "No active repositories found" in output
+    else:
+        assert f"Fetching {expected} repositories for owner 'test-owner'" in output
+        assert f"No active {expected} repositories found" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visibility", ["private", "internal"])
+async def test_run_agent_missing_token_fails_fast_for_non_public_visibility(
+    visibility: RepoVisibility,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Filtering for private or internal repos without GITHUB_TOKEN exits with code 1."""
+    settings = _make_settings(github_token="")
+    with pytest.raises(SystemExit) as exc_info:
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            visibility=visibility,
+            settings=settings,
+            _sandbox_validated=True,
+        )
+    assert exc_info.value.code == 1
+    output = capsys.readouterr().out
+    assert f"GITHUB_TOKEN is required when filtering for '{visibility}' repositories" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visibility", ["all", "public"])
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main.get_repositories", new_callable=AsyncMock, return_value=[])
+async def test_run_agent_missing_token_warns_for_all_and_public(
+    mock_get_repos: MagicMock,
+    _mock_run_repo: MagicMock,
+    visibility: RepoVisibility,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Missing GITHUB_TOKEN only warns when filtering for all or public repos."""
+    settings = _make_settings(github_token="")
+    await run_agent(
+        "test-owner",
+        concurrency=1,
+        max_attempts=3,
+        visibility=visibility,
+        settings=settings,
+        _sandbox_validated=True,
+    )
+    mock_get_repos.assert_called_once_with("test-owner", "", visibility=visibility)
+    assert "GITHUB_TOKEN is not set" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main._validate_repo_accessibility", new_callable=AsyncMock)
+async def test_run_agent_single_repo_skips_on_visibility_mismatch(
+    mock_validate_repo: MagicMock,
+    mock_run_repo: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Single-repo target is skipped cleanly when its visibility does not match the filter."""
+    mock_validate_repo.return_value = RepositoryPayload.model_validate({"name": "repo", "visibility": "private"})
+    settings = _make_settings(visibility="public")
+    await run_agent(
+        "test-owner",
+        concurrency=1,
+        max_attempts=3,
+        repo="test-owner/repo",
+        settings=settings,
+        _sandbox_validated=True,
+    )
+    mock_run_repo.assert_not_awaited()
+    assert "Skipping test-owner/repo — visibility is 'private' (filter: 'public')" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main._validate_repo_accessibility", new_callable=AsyncMock)
+async def test_run_agent_single_repo_runs_on_visibility_match(
+    mock_validate_repo: MagicMock,
+    mock_run_repo: MagicMock,
+) -> None:
+    """Single-repo target proceeds when its visibility matches the filter."""
+    mock_validate_repo.return_value = RepositoryPayload.model_validate({"name": "repo", "visibility": "private"})
+    settings = _make_settings(visibility="private")
+    await run_agent(
+        "test-owner",
+        concurrency=1,
+        max_attempts=3,
+        repo="test-owner/repo",
+        settings=settings,
+        _sandbox_validated=True,
+    )
+    mock_run_repo.assert_awaited_once()
