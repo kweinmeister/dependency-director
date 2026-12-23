@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-depdirector = "dependency_director.main:cli"
+depdirector = "dependency_director.cli:cli"
 
 [dependency-groups]
 dev = [

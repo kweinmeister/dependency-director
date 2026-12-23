@@ -1,0 +1,176 @@
+"""Command-line entrypoint for dependency-director."""
+
+import asyncio
+import sys
+from typing import TypedDict
+
+import click
+
+from dependency_director import main
+from dependency_director.config import DEFAULT_MODEL, REPO_VISIBILITY_CHOICES, Settings
+from dependency_director.schemas import RepoVisibility
+from dependency_director.target import resolve_target
+
+
+class _RunAgentKwargs(TypedDict, total=False):
+    dry_run: bool
+    auto_merge: bool
+    verify_all: bool
+    standalone_fix: bool
+    fix_base: bool
+    review_wait: int
+    hint: str | None
+    no_sandbox: bool
+    model: str
+    visibility: RepoVisibility
+    settings: Settings
+    sandbox_validated: bool
+
+
+@click.command()
+@click.argument("target", required=False)
+@click.option(
+    "--concurrency",
+    "-c",
+    type=int,
+    default=None,
+    help="Number of repository tasks to run concurrently.",
+)
+@click.option(
+    "--max-attempts",
+    "-m",
+    type=int,
+    default=None,
+    help="Maximum fix-and-test attempts per failing PR before it is skipped.",
+)
+@click.option(
+    "--dry-run",
+    "-d",
+    is_flag=True,
+    help="Enable dry-run mode (skip writing pull requests or merging).",
+)
+@click.option(
+    "--auto-merge",
+    "-a",
+    is_flag=True,
+    help="Automatically merge successful PRs (if verified and all status checks pass).",
+)
+@click.option(
+    "--verify-all",
+    "-v",
+    is_flag=True,
+    help="Force local test verification of all PRs, including green ones, before merging.",
+)
+@click.option(
+    "--standalone-fix",
+    is_flag=True,
+    help=(
+        "Create fixes on a new branch with a separate PR instead of pushing to the original dependency update branch."
+    ),
+)
+@click.option(
+    "--fix-base",
+    is_flag=True,
+    help=(
+        "When the base branch is already failing CI, fix it in a separate PR "
+        "against the base instead of only reporting it. Never merged automatically."
+    ),
+)
+@click.option(
+    "--review-wait",
+    "-w",
+    type=int,
+    default=None,
+    help="Number of minutes to wait for PR review approval checks to pass.",
+)
+@click.option(
+    "--hint",
+    "-H",
+    type=str,
+    default=None,
+    help=("Extra context appended to the agent prompt (e.g., 'skip PR #5, known upstream issue')."),
+)
+@click.option(
+    "--no-sandbox",
+    is_flag=True,
+    help="Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).",
+)
+@click.option(
+    "--model",
+    type=str,
+    default=None,
+    help=f"Gemini model identifier (defaults to {DEFAULT_MODEL}).",
+)
+@click.option(
+    "--visibility",
+    type=click.Choice(REPO_VISIBILITY_CHOICES, case_sensitive=False),
+    default=None,
+    help="Filter repositories by visibility (defaults to DEPDIRECTOR_VISIBILITY or all).",
+)
+def cli(
+    target: str | None,
+    concurrency: int | None,
+    max_attempts: int | None,
+    *,
+    dry_run: bool,
+    auto_merge: bool,
+    verify_all: bool,
+    standalone_fix: bool,
+    fix_base: bool,
+    review_wait: int | None,
+    hint: str | None,
+    no_sandbox: bool,
+    model: str | None = None,
+    visibility: RepoVisibility | None = None,
+) -> None:
+    """dependency-director: Autonomous dependency triage and patching agent.
+
+    TARGET is a GitHub user/org (scan all repos) or owner/repo (scan one repo).
+    If omitted, uses DEPDIRECTOR_OWNER from env.
+    """
+    main.print_banner()
+    settings = main.load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
+    owner, repo = resolve_target(target, settings.owner)
+
+    concurrency_val = concurrency if concurrency is not None else settings.concurrency
+    max_attempts_val = max_attempts if max_attempts is not None else settings.max_fix_attempts
+    review_wait_val = review_wait if review_wait is not None else settings.review_wait
+
+    try:
+        run_kwargs: _RunAgentKwargs = {
+            "dry_run": dry_run,
+            "auto_merge": auto_merge,
+            "verify_all": verify_all,
+            "standalone_fix": standalone_fix,
+            "fix_base": fix_base,
+            "review_wait": review_wait_val,
+            "hint": hint,
+            "no_sandbox": settings.no_sandbox,
+            "settings": settings,
+            "sandbox_validated": True,
+        }
+        if model is not None:
+            run_kwargs["model"] = model
+        if visibility is not None:
+            run_kwargs["visibility"] = visibility
+
+        asyncio.run(
+            main.run_agent(
+                owner,
+                concurrency_val,
+                max_attempts_val,
+                repo,
+                **run_kwargs,
+            ),
+        )
+    except* KeyboardInterrupt:
+        click.secho(
+            "\n🛑 Execution interrupted by user. Shutting down...",
+            fg="yellow",
+            bold=True,
+        )
+        sys.exit(130)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    cli()

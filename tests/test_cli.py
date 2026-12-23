@@ -10,6 +10,7 @@ from click.testing import CliRunner
 from rich.console import Console
 from rich.theme import Theme
 
+from dependency_director.cli import cli
 from dependency_director.config import Settings
 from dependency_director.github_client import GitHubNotFoundError
 from dependency_director.main import (
@@ -17,11 +18,12 @@ from dependency_director.main import (
     _build_agent_prompt,
     _check_sandbox_requirements,
     _validate_repo_accessibility,
-    cli,
     print_banner,
 )
 from dependency_director.render import _BANNER_MIN_WIDTH, _format_error
 from dependency_director.schemas import PullRequest, RepositoryPayload
+
+from .conftest import make_settings
 
 
 @pytest.fixture(autouse=True)
@@ -50,13 +52,8 @@ def test_cli_max_attempts_help_describes_the_unit_it_counts() -> None:
 def test_cli_target_owner_repo(mock_run_agent: MagicMock) -> None:
     """Verify CLI execution when provided with an owner/repository target."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, ["test-owner/some-repo", "--dry-run"])
 
         assert result.exit_code == 0
@@ -73,8 +70,8 @@ def test_cli_target_owner_repo(mock_run_agent: MagicMock) -> None:
             review_wait=0,
             hint=None,
             no_sandbox=False,
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -82,14 +79,8 @@ def test_cli_target_owner_repo(mock_run_agent: MagicMock) -> None:
 def test_cli_model_option(mock_run_agent: MagicMock) -> None:
     """Verify CLI execution with explicit --model flag."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-        mock_settings.model = "gemini-helium"
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, ["test-owner/some-repo", "--model", "gemini-3.6-pro"])
 
         assert result.exit_code == 0
@@ -107,8 +98,8 @@ def test_cli_model_option(mock_run_agent: MagicMock) -> None:
             hint=None,
             no_sandbox=False,
             model="gemini-3.6-pro",
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -116,13 +107,8 @@ def test_cli_model_option(mock_run_agent: MagicMock) -> None:
 def test_cli_target_owner_only(mock_run_agent: MagicMock) -> None:
     """Verify CLI execution when provided with an owner-only target."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 2
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
+    settings = make_settings(concurrency=2)
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, ["some-org"])
 
         assert result.exit_code == 0
@@ -139,8 +125,8 @@ def test_cli_target_owner_only(mock_run_agent: MagicMock) -> None:
             review_wait=0,
             hint=None,
             no_sandbox=False,
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -172,13 +158,8 @@ def test_cli_target_formats(
 ) -> None:
     """Verify CLI parses and normalizes various target formats correctly."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [target_input])
 
         assert result.exit_code == 0
@@ -195,8 +176,8 @@ def test_cli_target_formats(
             review_wait=0,
             hint=None,
             no_sandbox=False,
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -220,14 +201,8 @@ def test_cli_invalid_target_formats_rejected(
 ) -> None:
     """Verify CLI rejects invalid target formats with a non-zero exit code."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
-        mock_settings.owner = None
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [invalid_target] if invalid_target else [])
 
         assert result.exit_code != 0
@@ -256,14 +231,8 @@ def test_cli_rejects_targets_hosted_elsewhere(
     happened to be — a different repo than the one that was asked for.
     """
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-        mock_settings.owner = None
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [foreign_target])
 
         assert result.exit_code != 0
@@ -276,14 +245,8 @@ def test_cli_rejects_targets_hosted_elsewhere(
 def test_cli_no_target_uses_env(mock_run_agent: MagicMock) -> None:
     """Verify CLI falls back to the owner environment variable if target is omitted."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
+    settings = make_settings(owner="test-owner")
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [])
 
         assert result.exit_code == 0
@@ -300,8 +263,8 @@ def test_cli_no_target_uses_env(mock_run_agent: MagicMock) -> None:
             review_wait=0,
             hint=None,
             no_sandbox=False,
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -309,13 +272,8 @@ def test_cli_no_target_uses_env(mock_run_agent: MagicMock) -> None:
 def test_cli_no_target_no_env_errors(mock_run_agent: MagicMock) -> None:
     """Verify CLI returns an error when neither target nor environment owner is set."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = ""
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-
+    settings = make_settings(owner="")
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [])
 
         assert result.exit_code != 0
@@ -326,13 +284,8 @@ def test_cli_no_target_no_env_errors(mock_run_agent: MagicMock) -> None:
 def test_cli_all_overrides(mock_run_agent: MagicMock) -> None:
     """Verify CLI successfully overrides default configuration with command-line flags."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(
             cli,
             [
@@ -364,8 +317,8 @@ def test_cli_all_overrides(mock_run_agent: MagicMock) -> None:
             review_wait=5,
             hint=None,
             no_sandbox=False,
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -373,13 +326,8 @@ def test_cli_all_overrides(mock_run_agent: MagicMock) -> None:
 def test_cli_short_flags_overrides(mock_run_agent: MagicMock) -> None:
     """Verify CLI successfully overrides default configuration with short command-line flags."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(
             cli,
             [
@@ -410,8 +358,8 @@ def test_cli_short_flags_overrides(mock_run_agent: MagicMock) -> None:
             review_wait=5,
             hint=None,
             no_sandbox=False,
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -424,12 +372,8 @@ def test_cli_short_flags_overrides(mock_run_agent: MagicMock) -> None:
 def test_cli_target_trailing_slash_rejected(mock_run_agent: MagicMock) -> None:
     """Verify CLI rejects target strings containing a trailing slash."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, ["owner/"])
 
         assert result.exit_code != 0
@@ -448,14 +392,8 @@ def test_cli_help_contains_target_description() -> None:
 def test_cli_review_wait_default_from_env(mock_run_agent: MagicMock) -> None:
     """Verify CLI review wait time defaults to the environment variable if not specified."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 7
-        mock_settings.no_sandbox = False
-
+    settings = make_settings(owner="test-owner", review_wait=7)
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [])
 
         assert result.exit_code == 0
@@ -472,8 +410,8 @@ def test_cli_review_wait_default_from_env(mock_run_agent: MagicMock) -> None:
             review_wait=7,
             hint=None,
             no_sandbox=False,
-            settings=mock_settings,
-            _sandbox_validated=True,
+            settings=settings,
+            sandbox_validated=True,
         )
 
 
@@ -481,13 +419,8 @@ def test_cli_review_wait_default_from_env(mock_run_agent: MagicMock) -> None:
 def test_cli_print_banner(_mock_run_agent: MagicMock) -> None:
     """Verify CLI prints the startup banner as part of its execution."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-
+    settings = make_settings(owner="test-owner")
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [])
 
         assert result.exit_code == 0
@@ -498,12 +431,8 @@ def test_cli_print_banner(_mock_run_agent: MagicMock) -> None:
 def test_cli_hint_passed_to_run_agent(mock_run_agent: MagicMock) -> None:
     """Verify CLI passes a user-provided hint directly to the agent run function."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-
+    settings = make_settings()
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(
             cli,
             ["test-owner/test-repo", "--hint", "PR #42 needs google-adk>=2.0"],
@@ -519,13 +448,8 @@ def test_cli_hint_passed_to_run_agent(mock_run_agent: MagicMock) -> None:
 def test_cli_no_hint_passes_none(mock_run_agent: MagicMock) -> None:
     """Verify CLI passes None for hints when the option is not specified."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-
+    settings = make_settings(owner="test-owner")
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, [])
 
         assert result.exit_code == 0
@@ -539,18 +463,12 @@ def test_cli_no_hint_passes_none(mock_run_agent: MagicMock) -> None:
 def test_cli_srt_not_available_exits(mock_run_agent: MagicMock) -> None:
     """Verify CLI exits with an error when srt is missing and sandboxing is active."""
     runner = CliRunner()
+    settings = make_settings(owner="test-owner")
     with (
-        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.Settings", return_value=settings),
         patch("dependency_director.main.is_srt_available", return_value=False),
         patch("shutil.which", return_value=None),
     ):
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
         result = runner.invoke(cli, [])
 
         assert result.exit_code != 0
@@ -564,17 +482,11 @@ def test_cli_srt_not_available_but_no_sandbox_allowed(
 ) -> None:
     """Verify CLI runs successfully when srt is missing but sandboxing is bypassed."""
     runner = CliRunner()
+    settings = make_settings(owner="test-owner")
     with (
-        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.Settings", return_value=settings),
         patch("dependency_director.main.is_srt_available", return_value=False),
     ):
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
         result = runner.invoke(cli, ["--no-sandbox"])
 
         assert result.exit_code == 0
@@ -588,20 +500,14 @@ def test_cli_srt_installed_but_missing_ripgrep_on_linux(
 ) -> None:
     """Verify CLI exits when running on Linux with srt but missing ripgrep."""
     runner = CliRunner()
+    settings = make_settings(owner="test-owner")
     with (
-        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.Settings", return_value=settings),
         patch("dependency_director.main.is_srt_available", return_value=False),
         patch("shutil.which", return_value="/path/to/srt"),
         patch("sys.platform", "linux"),
         patch("dependency_director.main.is_ripgrep_available", return_value=False),
     ):
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
         result = runner.invoke(cli, [])
 
         assert result.exit_code != 0
@@ -615,19 +521,13 @@ def test_cli_srt_installed_but_not_functioning(
 ) -> None:
     """Verify CLI exits when srt is installed but fails to execute commands."""
     runner = CliRunner()
+    settings = make_settings(owner="test-owner")
     with (
-        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.Settings", return_value=settings),
         patch("dependency_director.main.is_srt_available", return_value=False),
         patch("shutil.which", return_value="/path/to/srt"),
         patch("sys.platform", "darwin"),
     ):
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
         result = runner.invoke(cli, [])
 
         assert result.exit_code != 0
@@ -639,14 +539,8 @@ def test_cli_srt_installed_but_not_functioning(
 def test_cli_verify_all_with_no_sandbox_rejected(mock_run_agent: MagicMock) -> None:
     """Verify CLI rejects running in verify-all mode if sandboxing is disabled."""
     runner = CliRunner()
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.owner = "test-owner"
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-
+    settings = make_settings(owner="test-owner")
+    with patch("dependency_director.main.Settings", return_value=settings):
         result = runner.invoke(cli, ["--verify-all", "--no-sandbox"])
 
         assert result.exit_code != 0
@@ -733,8 +627,9 @@ def test_cli_runs_startup_checks_once(
 ) -> None:
     """Verify invoking cli loads Settings and runs sandbox checks (and warnings) only once."""
     runner = CliRunner()
+    settings = make_settings(gemini_api_key="placeholder-key", github_token=github_token)
     with (
-        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.Settings", return_value=settings) as mock_settings_cls,
         patch(
             "dependency_director.main._check_sandbox_requirements",
             wraps=_check_sandbox_requirements,
@@ -747,16 +642,6 @@ def test_cli_runs_startup_checks_once(
         ),
         patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock) as mock_run_repo,
     ):
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.concurrency = 1
-        mock_settings.max_fix_attempts = 3
-        mock_settings.review_wait = 0
-        mock_settings.no_sandbox = False
-        mock_settings.vertex = False
-        mock_settings.gemini_api_key = "placeholder-key"
-        mock_settings.github_token = github_token
-        mock_settings.visibility = "all"
-
         result = runner.invoke(cli, ["test-owner/some-repo", "--dry-run", *extra_args])
 
         assert result.exit_code == 0
@@ -764,7 +649,7 @@ def test_cli_runs_startup_checks_once(
         assert mock_check_sandbox.call_count == 1
         assert mock_srt.call_count == expected_srt_calls
         assert result.output.count("Running in --no-sandbox mode") == expected_no_sandbox_warnings
-        assert mock_settings.no_sandbox is bool(expected_no_sandbox_warnings)
+        assert settings.no_sandbox is bool(expected_no_sandbox_warnings)
         mock_run_repo.assert_awaited_once()
 
 
