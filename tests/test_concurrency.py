@@ -4,7 +4,7 @@ import asyncio
 import logging
 import shutil
 import tempfile
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any, Never
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,15 +25,14 @@ from dependency_director.main import (
 from dependency_director.render import PrCounts, TokenUsage
 from dependency_director.schemas import RepositoryPayload, RepoVisibility
 
+from .conftest import make_settings
 
-def _make_settings(**overrides: Any) -> Settings:
-    """Build a real Settings instance with defaults without reading .env."""
-    defaults: dict[str, Any] = {
-        "gemini_api_key": "placeholder",
-        "github_token": "placeholder",
-    }
-    defaults.update(overrides)
-    return Settings.model_construct(**defaults)
+
+@pytest.fixture(autouse=True)
+def mock_srt() -> Generator[None]:
+    """Mock SRT availability by default; tests checking missing SRT override locally."""
+    with patch("dependency_director.main.is_srt_available", return_value=True):
+        yield
 
 
 @pytest.mark.asyncio
@@ -127,12 +126,8 @@ async def test_run_agent_concurrency(
     """Verify that run_agent limits concurrent executions to the configured value."""
     mock_get_repos.return_value = ["test-owner/repo-1", "test-owner/repo-2", "test-owner/repo-3"]
     mock_run_agent_for_repo.side_effect = lambda r, *_args, **_kwargs: RepoRunResult(repo=r, status="completed")
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.no_sandbox = False
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=2,
@@ -149,7 +144,7 @@ async def test_run_agent_concurrency(
         assert mock_run_agent_for_repo.call_count == 3
         mock_run_agent_for_repo.assert_any_call(
             "test-owner/repo-1",
-            mock_settings,
+            settings,
             3,
             quiet_no_prs=True,
             progress_prefix="[1/3]",
@@ -164,7 +159,7 @@ async def test_run_agent_concurrency(
         )
         mock_run_agent_for_repo.assert_any_call(
             "test-owner/repo-2",
-            mock_settings,
+            settings,
             3,
             quiet_no_prs=True,
             progress_prefix="[2/3]",
@@ -179,7 +174,7 @@ async def test_run_agent_concurrency(
         )
         mock_run_agent_for_repo.assert_any_call(
             "test-owner/repo-3",
-            mock_settings,
+            settings,
             3,
             quiet_no_prs=True,
             progress_prefix="[3/3]",
@@ -290,11 +285,8 @@ async def test_run_agent_worker_error_isolates(
         Exception("repo-1 failed"),
         RepoRunResult(repo="test-owner/repo-2", status="completed"),
     ]
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=2,
@@ -367,11 +359,8 @@ async def test_sdk_issues_are_reported_under_the_repo_that_caused_them(
 async def test_run_agent_no_repos_found(mock_get_repos: MagicMock, github_token: str) -> None:
     """Verify that run_agent exits cleanly with a warning when no repositories are found."""
     mock_get_repos.return_value = []
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -394,14 +383,11 @@ async def test_run_agent_single_repo_checks_accessibility_before_spawning(
 ) -> None:
     """An unreachable repository must fail the pre-check in any process, tests included."""
     request = httpx_mod.Request("GET", "https://api.github.com/repos/test-owner/missing")
+    settings = make_settings(gemini_api_key="placeholder-key", github_token=github_token)
     with (
-        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.Settings", return_value=settings),
         patch("httpx.AsyncClient.get") as mock_get,
     ):
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder-key"
-        mock_settings.github_token = github_token
-        mock_settings.vertex = False
         mock_response = MagicMock()
         mock_response.raise_for_status.side_effect = httpx_mod.HTTPStatusError(
             "404 Not Found",
@@ -431,14 +417,14 @@ async def test_run_agent_vertex_no_api_key_succeeds(
     """Vertex AI mode with project+location should not require GEMINI_API_KEY."""
     _ = mock_validate_repo
     mock_validate_repo.return_value = RepositoryPayload.model_validate({"name": "repo", "visibility": "public"})
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = ""
-        mock_settings.github_token = github_token
-        mock_settings.vertex = True
-        mock_settings.google_cloud_project = "my-project"
-        mock_settings.google_cloud_location = "us-central1"
-        mock_settings.visibility = "all"
+    settings = make_settings(
+        gemini_api_key="",
+        github_token=github_token,
+        vertex=True,
+        google_cloud_project="my-project",
+        google_cloud_location="us-central1",
+    )
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -457,49 +443,45 @@ async def test_run_agent_vertex_no_api_key_succeeds(
 @pytest.mark.asyncio
 async def test_run_agent_no_api_key_no_vertex_exits(github_token: str) -> None:
     """Without Vertex and without API key, should exit."""
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = ""
-        mock_settings.github_token = github_token
-        mock_settings.vertex = False
-        with pytest.raises(SystemExit):
-            await run_agent(
-                "test-owner",
-                concurrency=1,
-                max_attempts=3,
-                repo=None,
-                dry_run=False,
-                auto_merge=False,
-                verify_all=False,
-                standalone_fix=False,
-                fix_base=False,
-                review_wait=0,
-            )
+    settings = make_settings(gemini_api_key="", github_token=github_token, vertex=False)
+    with patch("dependency_director.main.Settings", return_value=settings), pytest.raises(SystemExit):
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=False,
+            auto_merge=False,
+            verify_all=False,
+            standalone_fix=False,
+            fix_base=False,
+            review_wait=0,
+        )
 
 
 @pytest.mark.asyncio
 async def test_run_agent_vertex_missing_project_exits(github_token: str) -> None:
     """Vertex AI without project+location should exit."""
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = ""
-        mock_settings.github_token = github_token
-        mock_settings.vertex = True
-        mock_settings.google_cloud_project = ""
-        mock_settings.google_cloud_location = ""
-        with pytest.raises(SystemExit):
-            await run_agent(
-                "test-owner",
-                concurrency=1,
-                max_attempts=3,
-                repo=None,
-                dry_run=False,
-                auto_merge=False,
-                verify_all=False,
-                standalone_fix=False,
-                fix_base=False,
-                review_wait=0,
-            )
+    settings = make_settings(
+        gemini_api_key="",
+        github_token=github_token,
+        vertex=True,
+        google_cloud_project="",
+        google_cloud_location="",
+    )
+    with patch("dependency_director.main.Settings", return_value=settings), pytest.raises(SystemExit):
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=False,
+            auto_merge=False,
+            verify_all=False,
+            standalone_fix=False,
+            fix_base=False,
+            review_wait=0,
+        )
 
 
 @pytest.mark.asyncio
@@ -509,13 +491,8 @@ async def test_run_agent_no_github_token_warns(mock_get_repos: MagicMock, mock_r
     """Missing GITHUB_TOKEN should warn but not exit."""
     mock_get_repos.return_value = ["test-owner/repo-1"]
     mock_run_agent_for_repo.return_value = RepoRunResult(repo="test-owner/repo-1", status="completed")
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = ""
-        mock_settings.vertex = False
-        mock_settings.bots = []
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token="", bots=[])
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -536,52 +513,42 @@ async def test_run_agent_no_github_token_warns(mock_get_repos: MagicMock, mock_r
 async def test_run_agent_get_repos_exception(mock_get_repos: MagicMock, github_token: str) -> None:
     """When get_repositories raises an exception, run_agent should print error and exit."""
     mock_get_repos.side_effect = Exception("GitHub API down")
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.vertex = False
-        mock_settings.visibility = "all"
-        with pytest.raises(SystemExit) as exc_info:
-            await run_agent(
-                "test-owner",
-                concurrency=1,
-                max_attempts=3,
-                repo=None,
-                dry_run=False,
-                auto_merge=False,
-                verify_all=False,
-                standalone_fix=False,
-                fix_base=False,
-                review_wait=0,
-            )
-        assert exc_info.value.code == 1
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings), pytest.raises(SystemExit) as exc_info:
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=False,
+            auto_merge=False,
+            verify_all=False,
+            standalone_fix=False,
+            fix_base=False,
+            review_wait=0,
+        )
+    assert exc_info.value.code == 1
 
 
 @pytest.mark.asyncio
 async def test_run_agent_verify_all_no_sandbox_incompatible(github_token: str) -> None:
     """run_agent should raise SystemExit(1) if both verify_all and no_sandbox are True."""
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.vertex = False
-        mock_settings.no_sandbox = False
-        with pytest.raises(SystemExit) as exc_info:
-            await run_agent(
-                "test-owner",
-                concurrency=1,
-                max_attempts=3,
-                repo=None,
-                dry_run=False,
-                auto_merge=False,
-                verify_all=True,
-                standalone_fix=False,
-                fix_base=False,
-                review_wait=0,
-                no_sandbox=True,
-            )
-        assert exc_info.value.code == 1
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings), pytest.raises(SystemExit) as exc_info:
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo=None,
+            dry_run=False,
+            auto_merge=False,
+            verify_all=True,
+            standalone_fix=False,
+            fix_base=False,
+            review_wait=0,
+            no_sandbox=True,
+        )
+    assert exc_info.value.code == 1
 
 
 @pytest.mark.asyncio
@@ -792,16 +759,12 @@ async def test_get_repositories_token_caching(github_token: str) -> None:
 @pytest.mark.asyncio
 async def test_run_agent_without_settings_validates_sandbox_requirements(github_token: str) -> None:
     """Direct run_agent() calls without pre-built settings must still validate sandbox requirements."""
+    settings = make_settings(github_token=github_token)
     with (
-        patch("dependency_director.main.Settings") as mock_settings_cls,
+        patch("dependency_director.main.Settings", return_value=settings),
         patch("dependency_director.main.is_srt_available", return_value=False) as mock_srt,
         patch("shutil.which", return_value=None),
     ):
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.vertex = False
-        mock_settings.no_sandbox = False
         with pytest.raises(SystemExit) as exc_info:
             await run_agent(
                 "test-owner",
@@ -1000,13 +963,8 @@ async def test_run_agent_worker_does_not_print_finished_on_failed_result(
         status="failed",
         error="RuntimeError: model failed",
     )
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.no_sandbox = False
-        mock_settings.vertex = False
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1066,13 +1024,8 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
         ),
         httpx_mod.ReadTimeout(""),
     ]
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.no_sandbox = False
-        mock_settings.vertex = False
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1239,13 +1192,8 @@ async def test_run_agent_worker_and_summary_report_incomplete_runs(
         status="incomplete",
         usage=TokenUsage(input_tokens=400, cached_tokens=100, output_tokens=80, thinking_tokens=20, total_tokens=480),
     )
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.no_sandbox = False
-        mock_settings.vertex = False
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1493,13 +1441,8 @@ async def test_run_agent_pads_progress_indices_and_skips_idle_repos_in_one_line(
     repos = [f"test-owner/repo-{i}" for i in range(1, 13)]
     mock_get_repos.return_value = repos
     mock_run_agent_for_repo.side_effect = lambda r, *_args, **_kwargs: RepoRunResult(repo=r, status="no_prs")
-    with patch("dependency_director.main.Settings") as mock_settings_cls:
-        mock_settings = mock_settings_cls.return_value
-        mock_settings.gemini_api_key = "placeholder"
-        mock_settings.github_token = github_token
-        mock_settings.no_sandbox = False
-        mock_settings.vertex = False
-        mock_settings.visibility = "all"
+    settings = make_settings(github_token=github_token)
+    with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
             concurrency=1,
@@ -1539,14 +1482,14 @@ async def test_run_agent_visibility_precedence(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """CLI --visibility overrides settings.visibility, including --visibility all."""
-    settings = _make_settings(visibility=settings_visibility)
+    settings = make_settings(visibility=settings_visibility)
     await run_agent(
         "test-owner",
         concurrency=1,
         max_attempts=3,
         visibility=cli_visibility,
         settings=settings,
-        _sandbox_validated=True,
+        sandbox_validated=True,
     )
     mock_get_repos.assert_called_once_with("test-owner", "placeholder", visibility=expected)
     output = capsys.readouterr().out
@@ -1565,7 +1508,7 @@ async def test_run_agent_missing_token_fails_fast_for_non_public_visibility(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Filtering for private or internal repos without GITHUB_TOKEN exits with code 1."""
-    settings = _make_settings(github_token="")
+    settings = make_settings(github_token="")
     with pytest.raises(SystemExit) as exc_info:
         await run_agent(
             "test-owner",
@@ -1573,7 +1516,7 @@ async def test_run_agent_missing_token_fails_fast_for_non_public_visibility(
             max_attempts=3,
             visibility=visibility,
             settings=settings,
-            _sandbox_validated=True,
+            sandbox_validated=True,
         )
     assert exc_info.value.code == 1
     output = capsys.readouterr().out
@@ -1591,14 +1534,14 @@ async def test_run_agent_missing_token_warns_for_all_and_public(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Missing GITHUB_TOKEN only warns when filtering for all or public repos."""
-    settings = _make_settings(github_token="")
+    settings = make_settings(github_token="")
     await run_agent(
         "test-owner",
         concurrency=1,
         max_attempts=3,
         visibility=visibility,
         settings=settings,
-        _sandbox_validated=True,
+        sandbox_validated=True,
     )
     mock_get_repos.assert_called_once_with("test-owner", "", visibility=visibility)
     assert "GITHUB_TOKEN is not set" in capsys.readouterr().out
@@ -1614,14 +1557,14 @@ async def test_run_agent_single_repo_skips_on_visibility_mismatch(
 ) -> None:
     """Single-repo target is skipped cleanly when its visibility does not match the filter."""
     mock_validate_repo.return_value = RepositoryPayload.model_validate({"name": "repo", "visibility": "private"})
-    settings = _make_settings(visibility="public")
+    settings = make_settings(visibility="public")
     await run_agent(
         "test-owner",
         concurrency=1,
         max_attempts=3,
         repo="test-owner/repo",
         settings=settings,
-        _sandbox_validated=True,
+        sandbox_validated=True,
     )
     mock_run_repo.assert_not_awaited()
     assert "Skipping test-owner/repo — visibility is 'private' (filter: 'public')" in capsys.readouterr().out
@@ -1636,13 +1579,13 @@ async def test_run_agent_single_repo_runs_on_visibility_match(
 ) -> None:
     """Single-repo target proceeds when its visibility matches the filter."""
     mock_validate_repo.return_value = RepositoryPayload.model_validate({"name": "repo", "visibility": "private"})
-    settings = _make_settings(visibility="private")
+    settings = make_settings(visibility="private")
     await run_agent(
         "test-owner",
         concurrency=1,
         max_attempts=3,
         repo="test-owner/repo",
         settings=settings,
-        _sandbox_validated=True,
+        sandbox_validated=True,
     )
     mock_run_repo.assert_awaited_once()

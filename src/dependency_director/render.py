@@ -147,10 +147,15 @@ def _shorten_embedded_paths(text: str, path_prefixes: Sequence[tuple[str, str]])
         pattern = re.compile(
             rf"(?<![/\w.-]){re.escape(base)}(?:(?P<sep>/)(?=[^\s:'\";|&)])|/?(?=$|[\s:'\";|&)]))",
         )
-        result = pattern.sub(
-            lambda m, repl=replacement, bare=bare_replacement: repl if m.group("sep") else bare,
-            result,
-        )
+
+        def _replace(
+            match: re.Match[str],
+            repl: str = replacement,
+            bare: str = bare_replacement,
+        ) -> str:
+            return repl if match.group("sep") else bare
+
+        result = pattern.sub(_replace, result)
     return result
 
 

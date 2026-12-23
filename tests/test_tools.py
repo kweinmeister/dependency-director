@@ -1899,6 +1899,7 @@ async def test_get_pr_diff_handles_empty_diff(
     "mod_name",
     [
         "argv",
+        "cli",
         "config",
         "fast_path",
         "github_client",
