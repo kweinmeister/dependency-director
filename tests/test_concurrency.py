@@ -1277,6 +1277,31 @@ async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
 
 
 @pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_suppresses_banner_in_multi_repo_scan(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In multi-repo scans (progress_prefix set), omit the redundant ✨ banner before the worker line."""
+    settings = make_settings(github_token=github_token)
+
+    with patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]):
+        result = await run_agent_for_repo(
+            repo="test-owner/green-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=True,
+            progress_prefix="[1/3]",
+        )
+
+    assert result.status == "completed"
+    mock_agent_class.assert_not_called()
+    output = capsys.readouterr().out
+    assert "✨" not in output
+    assert "Fast-path" not in output
+
+
+@pytest.mark.asyncio
 async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining_prs(
     mock_agent_class: MagicMock,
     github_token: str,
