@@ -1,0 +1,100 @@
+"""Shared Rich console, theme, banner, headers, and low-level text primitives."""
+
+import re
+from typing import Final
+
+from rich.cells import cell_len
+from rich.console import Console, Group
+from rich.rule import Rule
+from rich.text import Text
+from rich.theme import Theme
+
+console = Console(
+    theme=Theme(
+        {
+            "thinking": "dim",
+            "tool.name": "bold yellow",
+            "tool.args": "dim",
+            "tool.ok": "green",
+            "tool.fail": "bold red",
+            "banner": "bold cyan",
+            "status": "cyan",
+            "diff.header": "bold cyan",
+            "diff.meta": "dim",
+            "diff.hunk": "cyan",
+            "diff.add": "green",
+            "diff.del": "red",
+            "diff.note": "dim italic",
+        },
+    ),
+    highlight=False,
+)
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]"
+)
+
+
+def strip_ansi(text: str) -> str:
+    """Strip ANSI/OSC/C1 terminal control sequences from untrusted text."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def format_error(exc: Exception) -> str:
+    """Format an exception with its class name so empty-message errors stay readable."""
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {detail}" if detail else name
+
+
+def prefixed_line(repo_label: str | None = None) -> Text:
+    """Create a single-line Rich Text with indent and optional ``[repo_label]`` prefix."""
+    line = Text("  ", overflow="ellipsis", no_wrap=True)
+    if repo_label:
+        line.append(f"[{repo_label}] ", style="dim")
+    return line
+
+
+_BANNER_ART = r"""
+    ____                            __                      ____  _                __
+   / __ \___  ____  ___  ____  ____/ /__  ____  _______  __/ __ \(_)_______  _____/ /_____  _____
+  / / / / _ \/ __ \/ _ \/ __ \/ __  / _ \/ __ \/ ___/ / / / / / / / ___/ _ \/ ___/ __/ __ \/ ___/
+ / /_/ /  __/ /_/ /  __/ / / / /_/ /  __/ / / / /__/ /_/ / /_/ / / /  /  __/ /__/ /_/ /_/ / /
+/_____/\___/ .___/\___/_/ /_/\__,_/\___/_/ /_/\___/\__, /_____/_/_/   \___/\___/\__/\____/_/
+          /_/                                     /____/
+"""
+BANNER_MIN_WIDTH: Final[int] = max(len(line) for line in _BANNER_ART.splitlines())
+
+
+def render_banner(target_console: Console) -> None:
+    """Render the responsive startup banner onto ``target_console``."""
+    if target_console.width >= BANNER_MIN_WIDTH:
+        target_console.print(_BANNER_ART, style="banner", highlight=False)
+        target_console.print("Autonomous Dependency Triage Agent", style="status")
+    else:
+        target_console.print(
+            "[banner]dependency-director[/banner] — [status]Autonomous Dependency Triage Agent[/status]",
+        )
+    target_console.rule(style="dim")
+
+
+_RULE_LEFT_PADDING: Final[int] = 2
+
+
+def render_repo_header(
+    target_console: Console,
+    repo: str,
+    model: str,
+    mode_str: str,
+    *,
+    progress_prefix: str | None = None,
+) -> None:
+    """Render the opening rule header for an active repository run."""
+    prefix = f"{progress_prefix} " if progress_prefix else ""
+    title_text = Text(f"{prefix}{repo}", style="bold cyan")
+    meta_text = Text(f"({model} · {mode_str})", style="dim")
+    single_line_width = cell_len(title_text.plain) + 2 + cell_len(meta_text.plain) + _RULE_LEFT_PADDING
+    if single_line_width <= target_console.width:
+        target_console.print(Rule(Text.assemble(title_text, "  ", meta_text), align="left", style="dim cyan"))
+        return
+    target_console.print(Group(Rule(title_text, align="left", style="dim cyan"), Text.assemble("  ", meta_text)))

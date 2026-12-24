@@ -7,7 +7,7 @@ import click
 import httpx
 
 from dependency_director.github_client import GitHubClient, GitHubClientError
-from dependency_director.render import _format_error
+from dependency_director.render import format_error
 from dependency_director.schemas import RepositoryPayload, RepoVisibility
 
 # The hosts a target may name. Everything we do runs against api.github.com,
@@ -113,7 +113,7 @@ async def check_repo_accessible_or_exit(client: GitHubClient, repo: str) -> Repo
         return await client.check_repo_accessible(owner_name, repo_name)
     except (httpx.HTTPError, GitHubClientError, ValueError) as e:
         click.secho(
-            f"❌ Failed to access repository '{repo}': {_format_error(e)}",
+            f"❌ Failed to access repository '{repo}': {format_error(e)}",
             fg="red",
             bold=True,
         )

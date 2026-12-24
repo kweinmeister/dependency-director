@@ -10,6 +10,7 @@ from rich.console import Console
 
 from dependency_director.config import BotConfig
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
+from dependency_director.render import console as default_console
 from dependency_director.render import render_repo_header
 from dependency_director.schemas import PrStatus, PullRequest
 from dependency_director.tools import ToolFn, _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
@@ -120,7 +121,7 @@ async def try_merge_green_prs_fast_path(
     if not all(is_green_and_clean(ci_status, merge_status) for ci_status, merge_status, _ in initial_statuses):
         return list(bot_prs)
 
-    active_console = console or Console(highlight=False)
+    active_console = console or default_console
     mode_str = "0 LLM tokens · dry-run" if dry_run else "0 LLM tokens"
     render_repo_header(
         active_console,

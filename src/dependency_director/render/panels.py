@@ -1,0 +1,167 @@
+"""Rich summary panels for token usage, multi-repo runs, and ``--plan`` reports."""
+
+from collections.abc import Sequence
+from typing import get_args
+
+from rich.console import Console
+from rich.markup import escape as escape_markup
+from rich.panel import Panel
+from rich.table import Table
+
+from dependency_director.metrics import PrCounts, RepoRunResult, TokenUsage
+from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
+
+
+def build_token_usage_panel(repo: str, usage: TokenUsage) -> Panel:
+    """Build a compact, 80-col-safe token usage panel for a single repository run."""
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column()
+    grid.add_column()
+    grid.add_row(
+        f"Input: {usage.input_tokens:,} (Cached: {usage.cached_tokens:,})",
+        "",
+    )
+    grid.add_row(
+        f"Output: {usage.output_tokens:,} (Thinking: {usage.thinking_tokens:,})",
+        f"Total: {usage.total_tokens:,}",
+    )
+    return Panel(
+        grid,
+        title=f"Token Usage — {escape_markup(repo)}",
+        style="dim cyan",
+    )
+
+
+def build_run_summary_panel(
+    owner: str,
+    *,
+    scanned: int,
+    completed: int,
+    incomplete: Sequence[str],
+    skipped: int,
+    failed: Sequence[str],
+    total_usage: TokenUsage,
+    pr_counts: PrCounts | None = None,
+    visibility: RepoVisibility = "all",
+    dry_run: bool = False,
+) -> Panel:
+    """Build an 80-col-safe rollup summary panel for a multi-repo scan."""
+    counts = [f"{scanned} scanned", f"{completed} completed"]
+    if incomplete:
+        counts.append(f"{len(incomplete)} incomplete")
+    counts.extend([f"{skipped} skipped", f"{len(failed)} failed"])
+
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold")
+    grid.add_column()
+    grid.add_row("Repositories", ", ".join(counts))
+    effective_pr_counts = pr_counts if pr_counts is not None else PrCounts()
+    if effective_pr_counts.total:
+        pr_parts = [
+            f"{count} {label}"
+            for count, label in (
+                (effective_pr_counts.merged, "merged"),
+                (effective_pr_counts.fixed, "fixed"),
+                (effective_pr_counts.rebased, "rebase requested"),
+                (effective_pr_counts.skipped, "skipped"),
+            )
+            if count
+        ]
+        grid.add_row("PRs", ", ".join(pr_parts))
+    grid.add_row(
+        "Tokens",
+        (
+            f"Input: {total_usage.input_tokens:,} (Cached: {total_usage.cached_tokens:,})\n"
+            f"Output: {total_usage.output_tokens:,} (Thinking: {total_usage.thinking_tokens:,})\n"
+            f"Total: {total_usage.total_tokens:,}"
+        ),
+    )
+    if incomplete:
+        grid.add_row("Incomplete", ", ".join(escape_markup(r) for r in incomplete))
+    if failed:
+        grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
+
+    scope_parts: list[str] = []
+    if visibility != "all":
+        scope_parts.append(visibility)
+    if dry_run:
+        scope_parts.append("dry-run")
+    scope_suffix = f" ({' · '.join(scope_parts)})" if scope_parts else ""
+
+    return Panel(
+        grid,
+        title=f"Run Summary — {escape_markup(owner)}{scope_suffix}",
+        style="bold cyan" if not (failed or incomplete) else "bold yellow",
+    )
+
+
+def render_run_summary(
+    target_console: Console,
+    owner: str,
+    results: list[RepoRunResult],
+    *,
+    visibility: RepoVisibility = "all",
+    dry_run: bool = False,
+) -> None:
+    """Print a rollup summary panel after a multi-repo scan completes."""
+    completed = sum(1 for r in results if r.status == "completed")
+    incomplete = [r.repo for r in results if r.status == "incomplete"]
+    skipped = sum(1 for r in results if r.status == "no_prs")
+    failed = [r.repo for r in results if r.status == "failed"]
+
+    target_console.print(
+        build_run_summary_panel(
+            owner,
+            scanned=len(results),
+            completed=completed,
+            incomplete=incomplete,
+            skipped=skipped,
+            failed=failed,
+            total_usage=TokenUsage.sum(r.usage for r in results),
+            pr_counts=PrCounts.sum(r.pr_counts for r in results),
+            visibility=visibility,
+            dry_run=dry_run,
+        ),
+    )
+
+
+_PLANNED_ACTION_ORDER: tuple[PlannedAction, ...] = get_args(PlannedAction)
+
+
+def build_plan_summary_panel(report: PlanReport) -> Panel:
+    """Build an 80-col-safe summary panel for a read-only ``--plan`` report."""
+    scanned = len(report.repos)
+    with_prs = sum(1 for r in report.repos if r.status == "planned")
+    idle = sum(1 for r in report.repos if r.status == "no_prs")
+    failed = [r.repo for r in report.repos if r.status == "failed"]
+
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold")
+    grid.add_column()
+    grid.add_row(
+        "Repositories",
+        f"{scanned} scanned, {with_prs} with PRs, {idle} idle, {len(failed)} failed",
+    )
+
+    action_counts: dict[PlannedAction, int] = dict.fromkeys(_PLANNED_ACTION_ORDER, 0)
+    for repo_plan in report.repos:
+        for pr in repo_plan.prs:
+            action_counts[pr.action] += 1
+    if sum(action_counts.values()):
+        parts = [f"{action_counts[action]} {action}" for action in _PLANNED_ACTION_ORDER if action_counts[action]]
+        grid.add_row("Planned PRs", ", ".join(parts))
+
+    if failed:
+        grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
+
+    scope_suffix = f" ({report.visibility})" if report.visibility != "all" else ""
+    return Panel(
+        grid,
+        title=f"Plan Summary — {escape_markup(report.target)}{scope_suffix}",
+        style="bold cyan" if not failed else "bold yellow",
+    )
+
+
+def render_plan_summary(target_console: Console, report: PlanReport) -> None:
+    """Print the rollup summary panel for a read-only ``--plan`` scan."""
+    target_console.print(build_plan_summary_panel(report))

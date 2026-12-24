@@ -768,7 +768,7 @@ async def test_run_agent_for_repo_renders_dry_run_diff_before_cleanup(
             AsyncMock(return_value=(workspace_dir, [], None)),
         ),
         patch("dependency_director.main.Agent", side_effect=fake_agent_cm),
-        patch("dependency_director.main._extract_token_usage", return_value=MagicMock()),
+        patch("dependency_director.main.extract_token_usage", return_value=MagicMock()),
         patch("dependency_director.main.build_token_usage_panel", return_value="usage"),
         patch("dependency_director.main._maybe_render_dry_run_diff", side_effect=fake_diff) as mock_diff,
         patch("dependency_director.main._cleanup_workspace", side_effect=fake_cleanup),

@@ -10,12 +10,12 @@ from rich.console import Console
 from dependency_director.config import BotConfig, Settings
 from dependency_director.fast_path import check_prs_ci, is_green_and_clean, list_open_bot_prs, parse_pr_status
 from dependency_director.github_client import GitHubClient
+from dependency_director.render import console as default_console
 from dependency_director.render import (
-    _format_error,
+    format_error,
     render_plan_summary,
     render_repo_header,
 )
-from dependency_director.render import console as default_console
 from dependency_director.schemas import PlannedAction, PlannedPr, PlanReport, RepoPlan, RepoVisibility
 from dependency_director.target import check_github_token, check_repo_accessible_or_exit, check_repo_visibility
 
@@ -131,7 +131,7 @@ async def run_plan(
                     console=active_console,
                 )
             except Exception as e:  # noqa: BLE001
-                err_msg = _format_error(e)
+                err_msg = format_error(e)
                 click.secho(
                     f"❌ Failed planning repository: {repo}: {err_msg}",
                     fg="red",
@@ -149,7 +149,7 @@ async def run_plan(
             repos = await client.get_repositories(owner, visibility=effective_visibility)
         except Exception as e:  # noqa: BLE001
             click.secho(
-                f"❌ Failed to fetch repositories for owner '{owner}': {_format_error(e)}",
+                f"❌ Failed to fetch repositories for owner '{owner}': {format_error(e)}",
                 fg="red",
                 bold=True,
             )
@@ -184,7 +184,7 @@ async def run_plan(
                         console=active_console,
                     )
                 except Exception as e:  # noqa: BLE001
-                    err_msg = _format_error(e)
+                    err_msg = format_error(e)
                     click.secho(
                         f"❌ {progress} Failed planning repository: {r}: {err_msg}",
                         fg="red",
