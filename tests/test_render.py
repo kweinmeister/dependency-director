@@ -1497,6 +1497,18 @@ async def test_agent_status_lines_align_with_two_space_indent_without_repo_label
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repo_label", [None, "demo"], ids=["plain", "labeled"])
+async def test_agent_status_lines_wrap_instead_of_truncating_on_narrow_console(
+    repo_label: str | None,
+) -> None:
+    """Long status explanations wrap across lines rather than silently truncating with an ellipsis."""
+    reason = "upstream package foo>=2.0 constrains bar<1.5 and cannot be co-upgraded cleanly"
+    output = await _render(f"⚠ #51 not fixed: {reason}\n", console_width=40, repo_label=repo_label)
+    assert "…" not in output
+    assert "co-upgraded cleanly" in " ".join(output.split())
+
+
+@pytest.mark.asyncio
 async def test_render_tool_call_splits_compound_shell_commands_onto_indented_lines() -> None:
     """Compound run_command_sandboxed calls render one segment per line so git push stays visible."""
     call = types.ToolCall(

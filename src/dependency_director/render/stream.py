@@ -111,7 +111,9 @@ def render_cleaned_text(target_console: Console, cleaned: str, *, repo_label: st
             continue
         if not in_fence and stripped.startswith(STATUS_GLYPHS):
             _flush_md()
-            status_line = prefixed_line(repo_label)
+            status_line = Text("  ", overflow="fold")
+            if repo_label:
+                status_line.append(f"[{strip_ansi(repo_label)}] ", style="muted")
             status_line.append(stripped)
             target_console.print(status_line)
         else:
