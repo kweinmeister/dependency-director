@@ -12,25 +12,25 @@ from dependency_director.config import BotConfig
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.render import console as default_console
 from dependency_director.render import emit_line, format_error, render_repo_header
-from dependency_director.schemas import PrStatus, PullRequest
+from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest
 from dependency_director.tools import ToolFn, _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
 
 logger = logging.getLogger(__name__)
 INITIAL_STATUS_CONCURRENCY = 5
 
 
-def is_green_and_clean(ci_status: str, merge_status: str) -> bool:
+def is_green_and_clean(ci_status: CiStatus, merge_status: MergeStatus) -> bool:
     """Return True when a PR's CI is passing (or absent) and its merge state is CLEAN."""
     return ci_status in ("GREEN", "NONE") and merge_status == "CLEAN"
 
 
-def _needs_rebase(ci_status: str, merge_status: str) -> bool:
+def _needs_rebase(ci_status: CiStatus, merge_status: MergeStatus) -> bool:
     """Return True when a PR became CONFLICT or BEHIND without failing CI."""
     return merge_status in ("CONFLICT", "BEHIND") and ci_status != "RED"
 
 
 def parse_pr_status(payload: str) -> PrStatus | None:
-    """Parse a PrStatus JSON string from _check_ci/wait_for_ci, returning None on timeout or invalid JSON."""
+    """Parse a PrStatus JSON string from wait_for_ci, returning None on timeout or invalid JSON."""
     try:
         return PrStatus.model_validate_json(payload)
     except ValidationError:
@@ -54,11 +54,11 @@ async def check_prs_ci(
     owner: str,
     repo_name: str,
     pr_numbers: Sequence[int],
-) -> list[tuple[str, str, str]]:
+) -> list[PrStatus]:
     """Check CI and merge status for multiple PRs with bounded concurrency."""
     semaphore = asyncio.Semaphore(INITIAL_STATUS_CONCURRENCY)
 
-    async def _bounded_check_ci(pr_number: int) -> tuple[str, str, str]:
+    async def _bounded_check_ci(pr_number: int) -> PrStatus:
         async with semaphore:
             return await _check_ci(client, owner, repo_name, pr_number)
 
@@ -70,7 +70,7 @@ async def _try_rebase_pr(
     owner: str,
     repo_name: str,
     pr_number: int,
-    merge_status: str,
+    merge_status: MergeStatus,
     label_prefix: str,
     active_console: Console,
 ) -> bool:
@@ -105,7 +105,7 @@ async def try_merge_green_prs_fast_path(
     repo_name: str,
     bot_prs: Sequence[PullRequest],
     client: GitHubClient,
-    bots: list[BotConfig],
+    bots: Sequence[BotConfig],
     *,
     dry_run: bool,
     progress_prefix: str = "",
@@ -122,7 +122,7 @@ async def try_merge_green_prs_fast_path(
 
     initial_statuses = await check_prs_ci(client, owner, repo_name, [pr.number for pr in bot_prs])
 
-    if not all(is_green_and_clean(ci_status, merge_status) for ci_status, merge_status, _ in initial_statuses):
+    if not all(is_green_and_clean(s.ci_status, s.merge_status) for s in initial_statuses):
         return list(bot_prs)
 
     active_console = console or default_console
@@ -146,9 +146,10 @@ async def try_merge_green_prs_fast_path(
     for idx, pr in enumerate(bot_prs):
         if idx > 0 and not dry_run:
             assert rebase_bot_pr is not None
-            initial_ci = initial_statuses[idx][0]
+            initial_ci = initial_statuses[idx].ci_status
             if initial_ci == "NONE":
-                ci_status, merge_status, _ = await _check_ci(client, owner, repo_name, pr.number)
+                status = await _check_ci(client, owner, repo_name, pr.number)
+                ci_status, merge_status = status.ci_status, status.merge_status
             else:
                 status_payload = await wait_for_ci(owner, repo_name, pr.number)
                 parsed = parse_pr_status(status_payload)

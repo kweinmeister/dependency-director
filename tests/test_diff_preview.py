@@ -660,6 +660,8 @@ def test_build_readonly_srt_settings_locks_down_network_and_writes(tmp_path: Pat
     raw = _build_readonly_srt_settings(str(tmp_path))
     data = json.loads(raw)
     assert data["network"]["allowedDomains"] == []
+    assert data["network"]["deniedDomains"] == []
+    assert data["network"]["deniedDomainReasons"] == {}
     assert data["filesystem"]["allowWrite"] == []
     assert data["filesystem"]["denyRead"] == ["~"]
     assert data["filesystem"]["allowGitConfig"] is False

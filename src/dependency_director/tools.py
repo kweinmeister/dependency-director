@@ -29,10 +29,12 @@ from dependency_director.schemas import (
     BranchCiStatus,
     CheckRunsResponse,
     CheckSummary,
+    CiStatus,
     CommitResponse,
     CommitStatusResponse,
     FileContents,
     IssueComment,
+    MergeStatus,
     OpenPrSummary,
     PrStatus,
     PullRequest,
@@ -48,7 +50,7 @@ from dependency_director.workflow_tools import (
 )
 
 
-def _check_bot_author(author: str, bots: list[BotConfig]) -> BotConfig:
+def _check_bot_author(author: str, bots: Sequence[BotConfig]) -> BotConfig:
     """Validate that the PR author is an allowed bot.
 
     Returns the matching BotConfig if allowed, else raises PermissionError.
@@ -116,7 +118,7 @@ class AgentTools(NamedTuple):
     wait_for_reviews: ToolFn
 
 
-def _make_merge_bot_pr(client: GitHubClient, bots: list[BotConfig], *, dry_run: bool) -> ToolFn:
+def _make_merge_bot_pr(client: GitHubClient, bots: Sequence[BotConfig], *, dry_run: bool) -> ToolFn:
     async def merge_bot_pr(owner: str, repo: str, pr_number: int) -> str:
         """Merge a pull request authored by a configured bot.
 
@@ -146,7 +148,7 @@ def _make_merge_bot_pr(client: GitHubClient, bots: list[BotConfig], *, dry_run: 
 
 def _find_foreign_commit_author(
     commits: Sequence[CommitResponse],
-    bots: list[BotConfig],
+    bots: Sequence[BotConfig],
 ) -> str | None:
     """Return a description of the first commit on the PR the bot did not author.
 
@@ -186,7 +188,7 @@ def _has_pending_rebase_comment(
     return any(c.body.strip() == target and c.created_at >= latest_commit_at for c in comments)
 
 
-def _make_rebase_bot_pr(client: GitHubClient, bots: list[BotConfig], *, dry_run: bool) -> ToolFn:
+def _make_rebase_bot_pr(client: GitHubClient, bots: Sequence[BotConfig], *, dry_run: bool) -> ToolFn:
     async def rebase_bot_pr(owner: str, repo: str, pr_number: int) -> str:
         """Post a rebase comment on a pull request.
 
@@ -379,7 +381,7 @@ def _make_wait_for_reviews(client: GitHubClient, review_wait: int) -> ToolFn:
 
 def _make_write_tools(
     client: GitHubClient,
-    bots: list[BotConfig],
+    bots: Sequence[BotConfig],
     *,
     dry_run: bool,
     review_wait: int,
@@ -404,13 +406,12 @@ def _make_get_pr_status(client: GitHubClient) -> ToolFn:
 
         Returns a JSON string detailing PR status, mergeable state, and CI results.
         """
-        _ci_status, _merge_status, result_json = await _check_ci(client, owner, repo, pr_number)
-        return result_json
+        return json_payload(await _check_ci(client, owner, repo, pr_number))
 
     return get_pr_status
 
 
-async def _checks_for_ref(client: GitHubClient, owner: str, repo: str, ref: str) -> tuple[str, list[CheckSummary]]:
+async def _checks_for_ref(client: GitHubClient, owner: str, repo: str, ref: str) -> tuple[CiStatus, list[CheckSummary]]:
     """Fetch and reduce both check APIs for one commit ref."""
     check_runs_data, commit_status_data = await asyncio.gather(
         client.get_commit_check_runs(owner, repo, ref),
@@ -497,7 +498,7 @@ MERGEABLE_RETRY_ATTEMPTS = 2
 MERGEABLE_RETRY_DELAY_SECONDS = 1.5
 
 
-def _classify_pr_status(pr: PullRequest) -> str:
+def _classify_pr_status(pr: PullRequest) -> MergeStatus:
     """Classify pull request mergeability into CLEAN, CONFLICT, BEHIND, BLOCKED, or UNKNOWN."""
     if pr.mergeable is False or pr.mergeable_state in ("dirty", "conflict"):
         return "CONFLICT"
@@ -533,8 +534,8 @@ async def _check_ci(
     pr_number: int,
     *,
     retry_mergeable: bool = True,
-) -> tuple[str, str, str]:
-    """Single CI check — returns (ci_status, merge_status, json_summary).
+) -> PrStatus:
+    """Single CI check returning the typed ``PrStatus`` summary.
 
     ci_status reflects CI pass/fail: GREEN, RED, PENDING, or NONE.
     merge_status reflects mergeability: CLEAN, CONFLICT, BEHIND, BLOCKED, or UNKNOWN.
@@ -548,14 +549,14 @@ async def _check_ci(
     )
 
     checks_summary: list[CheckSummary] = []
-    ci_status = "NONE"
+    ci_status: CiStatus = "NONE"
     if pr.head.sha:
         ci_status, checks_summary = await _checks_for_ref(client, owner, repo, pr.head.sha)
 
     # Merge status is independent of CI status
     merge_status = _classify_pr_status(pr)
 
-    summary = PrStatus(
+    return PrStatus(
         pr_number=pr_number,
         title=pr.title,
         head_sha=pr.head.sha,
@@ -567,7 +568,6 @@ async def _check_ci(
         merge_status=merge_status,
         checks=checks_summary,
     )
-    return ci_status, merge_status, json_payload(summary)
 
 
 def _make_wait_for_ci(client: GitHubClient) -> ToolFn:
@@ -577,18 +577,16 @@ def _make_wait_for_ci(client: GitHubClient) -> ToolFn:
         owner: str,
         repo: str,
         pr_number: int,
-        ci_status: str,
-        merge_status: str,
-        result_json: str,
+        status: PrStatus,
     ) -> str:
         """Retry mergeability once CI settles if GitHub still reports mergeable=None."""
         if (
-            merge_status == "UNKNOWN"
-            and ci_status not in ("NONE", "PENDING")
-            and PrStatus.model_validate_json(result_json).mergeable is None
+            status.merge_status == "UNKNOWN"
+            and status.ci_status not in ("NONE", "PENDING")
+            and status.mergeable is None
         ):
-            _, _, result_json = await _check_ci(client, owner, repo, pr_number, retry_mergeable=True)
-        return result_json
+            status = await _check_ci(client, owner, repo, pr_number, retry_mergeable=True)
+        return json_payload(status)
 
     async def wait_for_ci(owner: str, repo: str, pr_number: int) -> str:
         """Poll CI status until it settles (GREEN/RED/CONFLICT) or times out.
@@ -600,34 +598,34 @@ def _make_wait_for_ci(client: GitHubClient) -> ToolFn:
         max_retries = 10
         delays = [min(10 * (i + 1), 30) for i in range(max_retries)]
 
-        ci_status, merge_status, result_json = await _check_ci(
+        status = await _check_ci(
             client,
             owner,
             repo,
             pr_number,
             retry_mergeable=False,
         )
-        if ci_status not in ("NONE", "PENDING") or merge_status == "CONFLICT":
-            return await _settle_mergeability(owner, repo, pr_number, ci_status, merge_status, result_json)
+        if status.ci_status not in ("NONE", "PENDING") or status.merge_status == "CONFLICT":
+            return await _settle_mergeability(owner, repo, pr_number, status)
 
         for delay in delays:
             await asyncio.sleep(delay)
-            ci_status, merge_status, result_json = await _check_ci(
+            status = await _check_ci(
                 client,
                 owner,
                 repo,
                 pr_number,
                 retry_mergeable=False,
             )
-            if ci_status not in ("NONE", "PENDING") or merge_status == "CONFLICT":
-                return await _settle_mergeability(owner, repo, pr_number, ci_status, merge_status, result_json)
+            if status.ci_status not in ("NONE", "PENDING") or status.merge_status == "CONFLICT":
+                return await _settle_mergeability(owner, repo, pr_number, status)
 
-        return f"CI still pending for PR #{pr_number} after polling {max_retries} times. " + result_json
+        return f"CI still pending for PR #{pr_number} after polling {max_retries} times. " + json_payload(status)
 
     return wait_for_ci
 
 
-def _make_list_bot_prs(client: GitHubClient, bots: list[BotConfig]) -> ToolFn:
+def _make_list_bot_prs(client: GitHubClient, bots: Sequence[BotConfig]) -> ToolFn:
     async def list_bot_prs(owner: str, repo: str) -> str:
         """List open dependency-bot pull requests for a repository.
 
@@ -812,7 +810,7 @@ def _make_legacy_tools(
 
 def create_agent_tools(
     client: GitHubClient,
-    bots: list[BotConfig],
+    bots: Sequence[BotConfig],
     *,
     dry_run: bool,
     review_wait: int,

@@ -1,5 +1,6 @@
 """Tests for system instructions generation in dependency-director."""
 
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -13,7 +14,7 @@ from dependency_director.instructions import (
 
 def _get_instructions(
     max_attempts: int = 3,
-    bots: list[BotConfig] = DEFAULT_BOTS,
+    bots: Sequence[BotConfig] = DEFAULT_BOTS,
     **kwargs: Any,
 ) -> types.TemplatedSystemInstructions:
     return get_system_instructions(

@@ -162,7 +162,7 @@ def cli(
             sys.exit(1)
         owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
         effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
-        require_github_token_for_visibility(settings.github_token, effective_visibility)
+        require_github_token_for_visibility(settings.github_token.get_secret_value(), effective_visibility)
         main.print_banner()
         concurrency_val = concurrency if concurrency is not None else settings.concurrency
         _run_async(
@@ -181,7 +181,7 @@ def cli(
     owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
     effective_visibility = visibility if visibility is not None else settings.visibility
     main.check_api_keys(settings)
-    require_github_token_for_visibility(settings.github_token, effective_visibility)
+    require_github_token_for_visibility(settings.github_token.get_secret_value(), effective_visibility)
     main.print_banner()
 
     concurrency_val = concurrency if concurrency is not None else settings.concurrency

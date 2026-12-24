@@ -320,9 +320,10 @@ async def test_sdk_issues_are_reported_under_the_repo_that_caused_them(
     warnings. The barrier holds both runs inside 'chat' at once, which is the
     only arrangement in which the interleaving happens.
     """
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     both_inside_chat = asyncio.Barrier(2)
 
@@ -490,7 +491,7 @@ async def test_run_agent_no_github_token_warns(mock_get_repos: MagicMock, mock_r
     """Missing GITHUB_TOKEN should warn but not exit."""
     mock_get_repos.return_value = ["test-owner/repo-1"]
     mock_run_agent_for_repo.return_value = RepoRunResult(repo="test-owner/repo-1", status="completed")
-    settings = make_settings(github_token="", bots=[])
+    settings = make_settings(github_token="")
     with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
@@ -803,10 +804,11 @@ async def test_run_agent_with_settings_and_no_sandbox_does_not_mutate_or_bypass(
 @pytest.mark.asyncio
 async def test_prepare_agent_environment_isolates_concurrent_workspaces(github_token: str) -> None:
     """Two runs for the same repo must get distinct workspaces without deleting each other."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder",
+        no_sandbox=True,
+    )
 
     ws1: str | None = None
     ws2: str | None = None
@@ -832,10 +834,11 @@ async def test_prepare_agent_environment_cleans_up_workspace_on_setup_failure(
     github_token: str,
 ) -> None:
     """If create_run_command_tool fails, _prepare_agent_environment must remove the temp dir."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder"
-    settings.no_sandbox = False
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder",
+        no_sandbox=False,
+    )
 
     created: list[str] = []
     real_mkdtemp = tempfile.mkdtemp
@@ -866,10 +869,11 @@ async def test_run_agent_for_repo_seeds_bot_prs_into_chat_prompt(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """run_agent_for_repo passes the pre-fetched bot PRs into the initial agent prompt."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+        no_sandbox=True,
+    )
 
     await run_agent_for_repo(
         repo="test-owner/test-repo",
@@ -897,10 +901,11 @@ async def test_run_agent_for_repo_omits_prompt_boilerplate_and_dry_run_by_defaul
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Default run_agent_for_repo omits Agent Prompt boilerplate and dry-run tag in header."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+        no_sandbox=True,
+    )
 
     await run_agent_for_repo(
         repo="test-owner/test-repo",
@@ -924,10 +929,11 @@ async def test_run_agent_for_repo_preserves_multiparagraph_hint_in_console_log(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Non-default hint is printed cleanly with multi-paragraph text intact and no prompt boilerplate."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+        no_sandbox=True,
+    )
 
     await run_agent_for_repo(
         repo="test-owner/test-repo",
@@ -1059,9 +1065,10 @@ async def test_run_agent_for_repo_returns_structured_results(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify run_agent_for_repo returns RepoRunResult for no_prs, failed, and completed runs."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     # 1. no_prs with quiet_no_prs=True suppresses verbose header
     with patch("dependency_director.github_client.GitHubClient.list_open_prs", new_callable=AsyncMock) as mock_list:
@@ -1137,9 +1144,10 @@ async def test_run_agent_for_repo_returns_incomplete_on_early_stop_or_sdk_issues
     github_token: str,
 ) -> None:
     """Verify run_agent_for_repo returns status='incomplete' when stopped early or SDK issues occur."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     # 1. Early stop_reason
     early_response = MagicMock()
@@ -1218,9 +1226,10 @@ async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Pure-GREEN fast path merges all PRs with 0 Agent instantiations and 0 workspace creation."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     with (
         patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]),
@@ -1252,9 +1261,10 @@ async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Dry-run fast path reports simulated merge completion rather than claiming PRs were merged."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     with patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]):
         result = await run_agent_for_repo(
@@ -1308,10 +1318,11 @@ async def test_run_agent_for_repo_fast_path_partial_handoff_seeds_only_remaining
     """When fast path stops mid-sequence, only remaining PRs are seeded into the LLM agent prompt."""
     from dependency_director.schemas import PullRequest
 
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+        no_sandbox=True,
+    )
 
     pr1 = PullRequest.model_validate(
         {"number": 1, "title": "bump a", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
@@ -1361,10 +1372,11 @@ async def test_run_agent_for_repo_dry_run_does_not_count_agent_outcomes(
     github_token: str,
 ) -> None:
     """In dry-run mode, simulated agent completion lines are excluded from pr_counts."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+        no_sandbox=True,
+    )
 
     async def _agent_chunks() -> AsyncGenerator[Any]:
         yield types.Text(text="✓ #2 merged\n", step_index=0)
@@ -1391,10 +1403,11 @@ async def test_run_agent_for_repo_preserves_partial_agent_outcomes_on_stream_err
     github_token: str,
 ) -> None:
     """Agent PR outcomes flushed before a mid-stream error are preserved in the failed result."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+        no_sandbox=True,
+    )
 
     async def _failing_chunks() -> AsyncGenerator[Any]:
         yield types.Text(text="✓ #2 fixed and pushed\n", step_index=0)
@@ -1432,10 +1445,11 @@ async def test_run_agent_for_repo_bypasses_fast_path_for_verify_all_and_hint(
     extra_kwargs: dict[str, Any],
 ) -> None:
     """--verify-all and --hint must bypass the deterministic fast path and spawn the LLM agent."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
-    settings.no_sandbox = True
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+        no_sandbox=True,
+    )
 
     with patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock) as mock_fast:
         await run_agent_for_repo(

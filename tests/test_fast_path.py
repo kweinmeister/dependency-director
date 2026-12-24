@@ -15,7 +15,7 @@ from dependency_director.github_client import (
     GitHubNotFoundError,
 )
 from dependency_director.render import console as default_render_console
-from dependency_director.schemas import PrStatus, PullRequest, json_payload
+from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest, json_payload
 
 
 def _make_pr(number: int, author: str = "dependabot[bot]") -> PullRequest:
@@ -31,13 +31,13 @@ def _make_pr(number: int, author: str = "dependabot[bot]") -> PullRequest:
     )
 
 
-def _status_tuple(
+def _pr_status(
     pr_number: int,
     *,
-    ci_status: str = "GREEN",
-    merge_status: str = "CLEAN",
-) -> tuple[str, str, str]:
-    summary = PrStatus(
+    ci_status: CiStatus = "GREEN",
+    merge_status: MergeStatus = "CLEAN",
+) -> PrStatus:
+    return PrStatus(
         pr_number=pr_number,
         title=f"bump pkg-{pr_number}",
         head_sha=f"sha-{pr_number}",
@@ -49,7 +49,15 @@ def _status_tuple(
         merge_status=merge_status,
         checks=[],
     )
-    return ci_status, merge_status, json_payload(summary)
+
+
+def _pr_status_json(
+    pr_number: int,
+    *,
+    ci_status: CiStatus = "GREEN",
+    merge_status: MergeStatus = "CLEAN",
+) -> str:
+    return json_payload(_pr_status(pr_number, ci_status=ci_status, merge_status=merge_status))
 
 
 def _make_mock_client() -> MagicMock:
@@ -87,10 +95,10 @@ async def test_fast_path_merges_all_green_prs_in_order(capsys: pytest.CaptureFix
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
-        side_effect=[_status_tuple(2)[2], _status_tuple(3)[2]],
+        side_effect=[_pr_status_json(2), _pr_status_json(3)],
     )
 
     with (
@@ -135,7 +143,7 @@ async def test_fast_path_uses_themed_default_console_when_console_omitted() -> N
     """Pass dependency_director.render.console to render_repo_header when console=None."""
     prs = [_make_pr(1)]
     client = _make_mock_client()
-    mock_check_ci = AsyncMock(return_value=_status_tuple(1))
+    mock_check_ci = AsyncMock(return_value=_pr_status(1))
 
     with (
         patch("dependency_director.fast_path._check_ci", mock_check_ci),
@@ -161,8 +169,8 @@ async def test_fast_path_prints_progress_prefix_and_repo_label(capsys: pytest.Ca
     """Fast path renders progress prefix in header and prefixes PR lines with [repo_label]."""
     prs = [_make_pr(1), _make_pr(2)]
     client = _make_mock_client()
-    mock_check_ci = AsyncMock(side_effect=[_status_tuple(1), _status_tuple(2)])
-    mock_wait_for_ci = AsyncMock(side_effect=[_status_tuple(2)[2]])
+    mock_check_ci = AsyncMock(side_effect=[_pr_status(1), _pr_status(2)])
+    mock_wait_for_ci = AsyncMock(side_effect=[_pr_status_json(2)])
 
     with (
         patch("dependency_director.fast_path._check_ci", mock_check_ci),
@@ -197,10 +205,10 @@ async def test_fast_path_none_ci_clean_prs_do_not_stall_in_wait_for_ci() -> None
 
     mock_check_ci = AsyncMock(
         side_effect=[
-            _status_tuple(1, ci_status="NONE", merge_status="CLEAN"),
-            _status_tuple(2, ci_status="NONE", merge_status="CLEAN"),
+            _pr_status(1, ci_status="NONE", merge_status="CLEAN"),
+            _pr_status(2, ci_status="NONE", merge_status="CLEAN"),
             # Re-check of PR #2 after PR #1 merges
-            _status_tuple(2, ci_status="NONE", merge_status="CLEAN"),
+            _pr_status(2, ci_status="NONE", merge_status="CLEAN"),
         ],
     )
     mock_wait_for_ci = AsyncMock()
@@ -231,7 +239,7 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
     client = _make_mock_client()
     recording_console = Console(width=120, record=True, no_color=True, highlight=False)
 
-    mock_check_ci = AsyncMock(side_effect=[_status_tuple(1), _status_tuple(2)])
+    mock_check_ci = AsyncMock(side_effect=[_pr_status(1), _pr_status(2)])
     mock_wait_for_ci = AsyncMock()
 
     with (
@@ -271,15 +279,15 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
         ("GREEN", "UNKNOWN"),
     ],
 )
-async def test_fast_path_mixed_repo_returns_all_prs_untouched(bad_ci: str, bad_merge: str) -> None:
+async def test_fast_path_mixed_repo_returns_all_prs_untouched(bad_ci: CiStatus, bad_merge: MergeStatus) -> None:
     """If ANY PR is not immediately green & clean, return all PRs untouched to the LLM agent."""
     prs = [_make_pr(1), _make_pr(2)]
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
         side_effect=[
-            _status_tuple(1, ci_status="GREEN", merge_status="CLEAN"),
-            _status_tuple(2, ci_status=bad_ci, merge_status=bad_merge),
+            _pr_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status(2, ci_status=bad_ci, merge_status=bad_merge),
         ],
     )
 
@@ -306,12 +314,12 @@ async def test_fast_path_mid_sequence_conflict_rebases_and_merges_later_prs(
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
-            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="GREEN", merge_status="CONFLICT"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
         ],
     )
 
@@ -350,12 +358,12 @@ async def test_fast_path_mid_sequence_behind_rebases_and_merges_later_prs(
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="GREEN", merge_status="BEHIND")[2],
-            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="GREEN", merge_status="BEHIND"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
         ],
     )
 
@@ -390,12 +398,12 @@ async def test_fast_path_mid_sequence_red_hands_pr_to_agent_and_continues() -> N
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="RED", merge_status="CONFLICT")[2],
-            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="RED", merge_status="CONFLICT"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
         ],
     )
 
@@ -436,12 +444,12 @@ async def test_fast_path_mid_sequence_refused_rebase_human_commit_falls_back_to_
     )
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
-            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="GREEN", merge_status="CONFLICT"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
         ],
     )
 
@@ -485,12 +493,12 @@ async def test_fast_path_mid_sequence_already_requested_rebase_skips_without_com
     )
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
-            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="GREEN", merge_status="CONFLICT"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
         ],
     )
 
@@ -529,12 +537,12 @@ async def test_fast_path_mid_sequence_rebase_error_falls_back_to_agent() -> None
     )
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
-            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="GREEN", merge_status="CONFLICT"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
         ],
     )
 
@@ -566,12 +574,12 @@ async def test_fast_path_mid_sequence_rebase_timeout_falls_back_to_agent() -> No
     client.comment_on_pr = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="GREEN", merge_status="CONFLICT")[2],
-            _status_tuple(3, ci_status="GREEN", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="GREEN", merge_status="CONFLICT"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
         ],
     )
 
@@ -602,11 +610,11 @@ async def test_fast_path_preserves_earlier_remaining_on_subsequent_timeout() -> 
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3), _status_tuple(4)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3), _pr_status(4)],
     )
     mock_wait_for_ci = AsyncMock(
         side_effect=[
-            _status_tuple(2, ci_status="RED", merge_status="CLEAN")[2],
+            _pr_status_json(2, ci_status="RED", merge_status="CLEAN"),
             "CI still pending for PR #3 after polling 10 times. {}",
         ],
     )
@@ -635,7 +643,7 @@ async def test_fast_path_mid_sequence_wait_timeout_hands_off_remaining() -> None
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
     mock_wait_for_ci = AsyncMock(
         return_value="CI still pending for PR #2 after polling 10 times. {}",
@@ -676,9 +684,9 @@ async def test_fast_path_mid_sequence_405_on_merge_hands_off_remaining() -> None
     client.merge_pr = AsyncMock(side_effect=merge_side_effect)
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
-    mock_wait_for_ci = AsyncMock(return_value=_status_tuple(2)[2])
+    mock_wait_for_ci = AsyncMock(return_value=_pr_status_json(2))
 
     with (
         patch("dependency_director.fast_path._check_ci", mock_check_ci),
@@ -718,9 +726,9 @@ async def test_fast_path_mid_sequence_409_conflict_hands_off_remaining() -> None
     client.merge_pr = AsyncMock(side_effect=merge_side_effect)
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
-    mock_wait_for_ci = AsyncMock(return_value=_status_tuple(2)[2])
+    mock_wait_for_ci = AsyncMock(return_value=_pr_status_json(2))
 
     with (
         patch("dependency_director.fast_path._check_ci", mock_check_ci),
@@ -750,9 +758,9 @@ async def test_fast_path_mid_sequence_permission_error_hands_off_remaining() -> 
     client.get_pr_author = AsyncMock(side_effect=["dependabot[bot]", "human-user"])
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
-    mock_wait_for_ci = AsyncMock(return_value=_status_tuple(2)[2])
+    mock_wait_for_ci = AsyncMock(return_value=_pr_status_json(2))
 
     with (
         patch("dependency_director.fast_path._check_ci", mock_check_ci),
@@ -786,9 +794,9 @@ async def test_fast_path_mid_sequence_not_found_error_hands_off_remaining() -> N
     client.merge_pr = AsyncMock(side_effect=merge_side_effect)
 
     mock_check_ci = AsyncMock(
-        side_effect=[_status_tuple(1), _status_tuple(2), _status_tuple(3)],
+        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
     )
-    mock_wait_for_ci = AsyncMock(return_value=_status_tuple(2)[2])
+    mock_wait_for_ci = AsyncMock(return_value=_pr_status_json(2))
 
     with (
         patch("dependency_director.fast_path._check_ci", mock_check_ci),
@@ -817,7 +825,7 @@ async def test_fast_path_auth_error_propagates() -> None:
     client = _make_mock_client()
     client.merge_pr = AsyncMock(side_effect=GitHubAuthenticationError("bad token"))
 
-    mock_check_ci = AsyncMock(return_value=_status_tuple(1))
+    mock_check_ci = AsyncMock(return_value=_pr_status(1))
 
     with (
         patch("dependency_director.fast_path._check_ci", mock_check_ci),
@@ -841,7 +849,7 @@ async def test_fast_path_merge_request_error_uses_format_error_and_hands_off() -
     client.merge_pr = AsyncMock(side_effect=httpx.ReadTimeout(""))
     buf_console = Console(width=120, record=True, no_color=True, highlight=False)
 
-    with patch("dependency_director.fast_path._check_ci", AsyncMock(return_value=_status_tuple(1))):
+    with patch("dependency_director.fast_path._check_ci", AsyncMock(return_value=_pr_status(1))):
         remaining = await try_merge_green_prs_fast_path(
             "owner",
             "repo",

@@ -18,17 +18,18 @@ from dependency_director.tools import ToolFn, _make_write_tools
 
 
 def make_settings(**overrides: Any) -> Settings:
-    """Build a real Settings instance with safe test defaults without reading .env."""
+    """Build a real validated Settings instance with safe test defaults without reading env or .env."""
     unknown = set(overrides) - set(Settings.model_fields)
     if unknown:
         msg = f"Unknown Settings field(s): {', '.join(sorted(unknown))}"
         raise TypeError(msg)
     defaults: dict[str, Any] = {
-        "gemini_api_key": "placeholder",
-        "github_token": "placeholder",
+        name: field.get_default(call_default_factory=True) for name, field in Settings.model_fields.items()
     }
+    defaults["gemini_api_key"] = "placeholder"
+    defaults["github_token"] = "placeholder"
     defaults.update(overrides)
-    return Settings.model_construct(**defaults)
+    return Settings(_env_file=None, **defaults)
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ def wait_tool(mock_client: MagicMock) -> Callable[..., ToolFn]:
     def _make(
         *,
         review_wait: int = 1,
-        bots: list[BotConfig] = DEFAULT_BOTS,
+        bots: Sequence[BotConfig] = DEFAULT_BOTS,
         dry_run: bool = False,
     ) -> ToolFn:
         return _make_write_tools(
@@ -88,6 +89,7 @@ def make_client_with_responses(
     mock_transport = MagicMock()
     mock_transport.aclose = AsyncMock()
     mock_transport.handle_async_request = AsyncMock(side_effect=handle)
+    c.client._mounts.clear()
     c.client._transport = mock_transport
     return c, mock_transport
 
