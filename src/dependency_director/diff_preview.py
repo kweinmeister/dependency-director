@@ -26,6 +26,7 @@ logger = logging.getLogger("dependency_director")
 DEFAULT_MAX_DIFF_LINES_PER_BRANCH = 120
 DEFAULT_MAX_DIFF_LINES_TOTAL = 300
 _GIT_TIMEOUT_SECONDS = 15.0
+_MAX_CONCURRENT_GIT_CALLS = 4
 _MAX_GIT_OUTPUT_BYTES = 2 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -63,6 +64,7 @@ class _RepoDiffContext(NamedTuple):
     srt_config_path: str | None
     config_overrides: Sequence[tuple[str, str]]
     stat_width: int
+    semaphore: asyncio.Semaphore
 
 
 def _sanitized_git_env(config_overrides: Sequence[tuple[str, str]] = ()) -> dict[str, str]:
@@ -143,10 +145,22 @@ async def _run_git(
     *,
     config_overrides: Sequence[tuple[str, str]] = (),
     srt_config_path: str | None = None,
+    semaphore: asyncio.Semaphore | None = None,
     timeout: float = _GIT_TIMEOUT_SECONDS,
     log_failures: bool = True,
 ) -> GitResult:
     """Run a hardened, bounded, non-interactive ``git`` command."""
+    if semaphore is not None:
+        async with semaphore:
+            return await _run_git(
+                repo_dir,
+                args,
+                config_overrides=config_overrides,
+                srt_config_path=srt_config_path,
+                timeout=timeout,
+                log_failures=log_failures,
+            )
+
     resolved_dir = repo_dir.resolve()
     git_cmd = [
         "git",
@@ -194,10 +208,15 @@ async def _run_git(
             proc.kill()
 
     async def _collect() -> tuple[bytes, bool, bytes, bool]:
-        (stdout_bytes, stdout_over), (stderr_bytes, stderr_over) = await asyncio.gather(
-            _read_stream_bounded(proc.stdout, _MAX_GIT_OUTPUT_BYTES, on_overflow=_abort_on_overflow),
-            _read_stream_bounded(proc.stderr, _MAX_GIT_OUTPUT_BYTES, on_overflow=_abort_on_overflow),
-        )
+        async with asyncio.TaskGroup() as tg:
+            out_task = tg.create_task(
+                _read_stream_bounded(proc.stdout, _MAX_GIT_OUTPUT_BYTES, on_overflow=_abort_on_overflow),
+            )
+            err_task = tg.create_task(
+                _read_stream_bounded(proc.stderr, _MAX_GIT_OUTPUT_BYTES, on_overflow=_abort_on_overflow),
+            )
+        stdout_bytes, stdout_over = out_task.result()
+        stderr_bytes, stderr_over = err_task.result()
         return stdout_bytes, stdout_over, stderr_bytes, stderr_over
 
     try:
@@ -373,33 +392,42 @@ def _extract_lockfiles(paths: Sequence[str]) -> list[str]:
     return sorted({p for p in paths if PurePosixPath(p).name in LOCKFILE_NAMES})
 
 
+async def _run_ctx_git(
+    ctx: _RepoDiffContext,
+    args: Sequence[str],
+    *,
+    with_overrides: bool = False,
+    log_failures: bool = True,
+) -> GitResult:
+    """Run a git command scoped to ``ctx`` with its shared concurrency semaphore."""
+    return await _run_git(
+        ctx.repo_dir,
+        args,
+        config_overrides=ctx.config_overrides if with_overrides else (),
+        srt_config_path=ctx.srt_config_path,
+        semaphore=ctx.semaphore,
+        log_failures=log_failures,
+    )
+
+
 async def _list_branch_tips(ctx: _RepoDiffContext) -> list[tuple[str, str]]:
     """Return ``(branch_name, tip_sha)`` for all local branches plus detached ``HEAD``."""
+    async with asyncio.TaskGroup() as tg:
+        refs_task = tg.create_task(
+            _run_ctx_git(ctx, ["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/heads"]),
+        )
+        sym_task = tg.create_task(_run_ctx_git(ctx, ["symbolic-ref", "-q", "HEAD"], log_failures=False))
+    refs = refs_task.result()
+    sym = sym_task.result()
     branch_tips: list[tuple[str, str]] = []
-    refs = await _run_git(
-        ctx.repo_dir,
-        ["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/heads"],
-        srt_config_path=ctx.srt_config_path,
-    )
     if refs.returncode == 0:
         for line in refs.stdout.splitlines():
             name, sep, sha = line.partition("\t")
             if sep and name and sha:
                 branch_tips.append((name.strip(), sha.strip()))
 
-    sym = await _run_git(
-        ctx.repo_dir,
-        ["symbolic-ref", "-q", "HEAD"],
-        srt_config_path=ctx.srt_config_path,
-        log_failures=False,
-    )
     if sym.returncode != 0:
-        head = await _run_git(
-            ctx.repo_dir,
-            ["rev-parse", "--verify", "HEAD"],
-            srt_config_path=ctx.srt_config_path,
-            log_failures=False,
-        )
+        head = await _run_ctx_git(ctx, ["rev-parse", "--verify", "HEAD"], log_failures=False)
         if head.returncode == 0 and head.stdout.strip():
             branch_tips.append(("HEAD", head.stdout.strip()))
     return branch_tips
@@ -407,10 +435,9 @@ async def _list_branch_tips(ctx: _RepoDiffContext) -> list[tuple[str, str]]:
 
 async def _find_reflog_origin(ctx: _RepoDiffContext, branch: str) -> str | None:
     """Return the most recent ``fetch `` or ``clone:`` SHA from a local branch's reflog."""
-    result = await _run_git(
-        ctx.repo_dir,
+    result = await _run_ctx_git(
+        ctx,
         ["log", "--no-show-signature", "-g", "--format=%H%x09%gs", f"refs/heads/{branch}"],
-        srt_config_path=ctx.srt_config_path,
         log_failures=False,
     )
     if result.returncode != 0 or not result.stdout.strip():
@@ -428,23 +455,20 @@ async def _collect_external_tips(
     bot_prs: Sequence[PullRequest],
 ) -> tuple[dict[str, str], set[str]]:
     """Collect branch reflog origins and known pre-agent commit SHAs."""
-    external_tips: set[str] = set()
-    for pr in bot_prs:
-        if pr.head.sha:
-            cat = await _run_git(
-                ctx.repo_dir,
-                ["cat-file", "-e", f"{pr.head.sha}^{{commit}}"],
-                srt_config_path=ctx.srt_config_path,
-                log_failures=False,
-            )
-            if cat.returncode == 0:
-                external_tips.add(pr.head.sha)
+    pr_shas = list(dict.fromkeys(pr.head.sha for pr in bot_prs if pr.head.sha))
+    branch_names = [name for name, _ in branch_tips if name != "HEAD"]
 
+    async with asyncio.TaskGroup() as tg:
+        cat_tasks = [
+            tg.create_task(_run_ctx_git(ctx, ["cat-file", "-e", f"{sha}^{{commit}}"], log_failures=False))
+            for sha in pr_shas
+        ]
+        origin_tasks = [tg.create_task(_find_reflog_origin(ctx, name)) for name in branch_names]
+
+    external_tips = {sha for sha, task in zip(pr_shas, cat_tasks, strict=True) if task.result().returncode == 0}
     reflog_origins: dict[str, str] = {}
-    for name, _ in branch_tips:
-        if name == "HEAD":
-            continue
-        origin = await _find_reflog_origin(ctx, name)
+    for name, task in zip(branch_names, origin_tasks, strict=True):
+        origin = task.result()
         if origin is not None:
             reflog_origins[name] = origin
             external_tips.add(origin)
@@ -463,11 +487,7 @@ async def _resolve_branch_range(
     if reflog_origin is not None:
         if tip_sha == reflog_origin:
             return None
-        rev = await _run_git(
-            ctx.repo_dir,
-            ["rev-list", "--reverse", "--first-parent", f"{reflog_origin}..{tip_sha}"],
-            srt_config_path=ctx.srt_config_path,
-        )
+        rev = await _run_ctx_git(ctx, ["rev-list", "--reverse", "--first-parent", f"{reflog_origin}..{tip_sha}"])
         commits = [c.strip() for c in rev.stdout.splitlines() if c.strip()] if rev.returncode == 0 else []
         return (reflog_origin, commits) if commits else None
 
@@ -480,16 +500,11 @@ async def _resolve_branch_range(
         "--remotes",
         *sorted(external_tips),
     ]
-    rev = await _run_git(ctx.repo_dir, rev_args, srt_config_path=ctx.srt_config_path)
+    rev = await _run_ctx_git(ctx, rev_args)
     commits = [c.strip() for c in rev.stdout.splitlines() if c.strip()] if rev.returncode == 0 else []
     if not commits:
         return None
-    parent = await _run_git(
-        ctx.repo_dir,
-        ["rev-parse", "--verify", f"{commits[0]}^1"],
-        srt_config_path=ctx.srt_config_path,
-        log_failures=False,
-    )
+    parent = await _run_ctx_git(ctx, ["rev-parse", "--verify", f"{commits[0]}^1"], log_failures=False)
     base_sha = parent.stdout.strip() if parent.returncode == 0 and parent.stdout.strip() else _EMPTY_TREE_SHA
     return base_sha, commits
 
@@ -500,24 +515,23 @@ async def _extract_diff_triplet(
 ) -> tuple[str, str, list[str], bool]:
     """Extract ``(stat, raw_patch, omitted_lockfiles, overflowed)`` for ``git diff <diff_refs>``."""
     lockfile_excludes = _lockfile_exclude_pathspecs()
-    stat_res = await _run_git(
-        ctx.repo_dir,
-        ["diff", *_SAFE_DIFF_FLAGS, "--stat", f"--stat-width={ctx.stat_width}", *diff_refs],
-        config_overrides=ctx.config_overrides,
-        srt_config_path=ctx.srt_config_path,
-    )
-    names_res = await _run_git(
-        ctx.repo_dir,
-        ["diff", *_SAFE_DIFF_FLAGS, "--name-only", "-z", *diff_refs],
-        config_overrides=ctx.config_overrides,
-        srt_config_path=ctx.srt_config_path,
-    )
-    patch_res = await _run_git(
-        ctx.repo_dir,
-        ["diff", *_SAFE_DIFF_FLAGS, *diff_refs, *lockfile_excludes],
-        config_overrides=ctx.config_overrides,
-        srt_config_path=ctx.srt_config_path,
-    )
+    async with asyncio.TaskGroup() as tg:
+        stat_task = tg.create_task(
+            _run_ctx_git(
+                ctx,
+                ["diff", *_SAFE_DIFF_FLAGS, "--stat", f"--stat-width={ctx.stat_width}", *diff_refs],
+                with_overrides=True,
+            ),
+        )
+        names_task = tg.create_task(
+            _run_ctx_git(ctx, ["diff", *_SAFE_DIFF_FLAGS, "--name-only", "-z", *diff_refs], with_overrides=True),
+        )
+        patch_task = tg.create_task(
+            _run_ctx_git(ctx, ["diff", *_SAFE_DIFF_FLAGS, *diff_refs, *lockfile_excludes], with_overrides=True),
+        )
+    stat_res = stat_task.result()
+    names_res = names_task.result()
+    patch_res = patch_task.result()
     stat = stat_res.stdout.rstrip("\n") if stat_res.returncode == 0 else ""
     lockfiles = _extract_lockfiles(_split_nul_paths(names_res.stdout)) if names_res.returncode == 0 else []
     if patch_res.returncode == 0:
@@ -542,38 +556,42 @@ async def _extract_merge_series_diff(
 
     for idx, sha in enumerate(commits):
         if sha in merge_shas:
-            names_res = await _run_git(
-                ctx.repo_dir,
+            names_res = await _run_ctx_git(
+                ctx,
                 ["diff-tree", "--cc", "-r", "--no-commit-id", "--name-only", "-z", *_SAFE_DIFF_FLAGS, sha],
-                config_overrides=ctx.config_overrides,
-                srt_config_path=ctx.srt_config_path,
+                with_overrides=True,
             )
             combined_paths = _split_nul_paths(names_res.stdout) if names_res.returncode == 0 else []
             if not combined_paths:
                 continue
             changed_paths.extend(combined_paths)
 
-            stat_res = await _run_git(
-                ctx.repo_dir,
-                [
-                    "diff",
-                    *_SAFE_DIFF_FLAGS,
-                    "--stat",
-                    f"--stat-width={ctx.stat_width}",
-                    f"{sha}^1",
-                    sha,
-                    "--",
-                    *combined_paths,
-                ],
-                config_overrides=ctx.config_overrides,
-                srt_config_path=ctx.srt_config_path,
-            )
-            patch_res = await _run_git(
-                ctx.repo_dir,
-                ["diff-tree", "--cc", "-p", "--no-commit-id", *_SAFE_DIFF_FLAGS, sha, *lockfile_excludes],
-                config_overrides=ctx.config_overrides,
-                srt_config_path=ctx.srt_config_path,
-            )
+            async with asyncio.TaskGroup() as tg:
+                stat_task = tg.create_task(
+                    _run_ctx_git(
+                        ctx,
+                        [
+                            "diff",
+                            *_SAFE_DIFF_FLAGS,
+                            "--stat",
+                            f"--stat-width={ctx.stat_width}",
+                            f"{sha}^1",
+                            sha,
+                            "--",
+                            *combined_paths,
+                        ],
+                        with_overrides=True,
+                    ),
+                )
+                patch_task = tg.create_task(
+                    _run_ctx_git(
+                        ctx,
+                        ["diff-tree", "--cc", "-p", "--no-commit-id", *_SAFE_DIFF_FLAGS, sha, *lockfile_excludes],
+                        with_overrides=True,
+                    ),
+                )
+            stat_res = stat_task.result()
+            patch_res = patch_task.result()
             if stat_res.returncode == 0 and stat_res.stdout.strip():
                 stat_chunks.append(stat_res.stdout.rstrip("\n"))
             if patch_res.returncode == 0 and patch_res.stdout.strip():
@@ -628,19 +646,20 @@ async def _extract_branch_diffs(
         base_sha, commits = resolved
 
         log_range = tip_sha if base_sha == _EMPTY_TREE_SHA else f"{base_sha}..{tip_sha}"
-        subjects_res = await _run_git(
-            ctx.repo_dir,
-            ["log", "--no-show-signature", "--reverse", "--first-parent", "--format=%s", log_range],
-            srt_config_path=ctx.srt_config_path,
-        )
+        async with asyncio.TaskGroup() as tg:
+            subjects_task = tg.create_task(
+                _run_ctx_git(
+                    ctx,
+                    ["log", "--no-show-signature", "--reverse", "--first-parent", "--format=%s", log_range],
+                ),
+            )
+            merges_task = tg.create_task(
+                _run_ctx_git(ctx, ["rev-list", "--first-parent", "--merges", log_range]),
+            )
+        subjects_res = subjects_task.result()
+        merges_res = merges_task.result()
         commit_subjects = (
             [s for s in subjects_res.stdout.splitlines() if s.strip()] if subjects_res.returncode == 0 else []
-        )
-
-        merges_res = await _run_git(
-            ctx.repo_dir,
-            ["rev-list", "--first-parent", "--merges", log_range],
-            srt_config_path=ctx.srt_config_path,
         )
         merge_shas = (
             {line.strip() for line in merges_res.stdout.splitlines() if line.strip()}
@@ -693,20 +712,15 @@ async def _extract_uncommitted_diff(
     remaining_budget: int,
 ) -> UncommittedDiffPreview | None:
     """Extract staged/unstaged edits and untracked filenames from the working tree."""
-    head_res = await _run_git(
-        ctx.repo_dir,
-        ["rev-parse", "--verify", "HEAD"],
-        srt_config_path=ctx.srt_config_path,
-        log_failures=False,
-    )
+    head_res = await _run_ctx_git(ctx, ["rev-parse", "--verify", "HEAD"], log_failures=False)
     diff_target = "HEAD" if head_res.returncode == 0 else _EMPTY_TREE_SHA
-    stat, raw_patch, omitted_lockfiles, overflowed = await _extract_diff_triplet(ctx, (diff_target,))
-
-    untracked_res = await _run_git(
-        ctx.repo_dir,
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-        srt_config_path=ctx.srt_config_path,
-    )
+    async with asyncio.TaskGroup() as tg:
+        triplet_task = tg.create_task(_extract_diff_triplet(ctx, (diff_target,)))
+        untracked_task = tg.create_task(
+            _run_ctx_git(ctx, ["ls-files", "--others", "--exclude-standard", "-z"]),
+        )
+    stat, raw_patch, omitted_lockfiles, overflowed = triplet_task.result()
+    untracked_res = untracked_task.result()
     untracked_files = (
         sorted(
             path
@@ -812,6 +826,7 @@ async def extract_workspace_diff_preview(
                 srt_config_path=srt_config_path,
                 config_overrides=config_overrides,
                 stat_width=stat_width,
+                semaphore=asyncio.Semaphore(_MAX_CONCURRENT_GIT_CALLS),
             )
             branches, remaining_budget = await _extract_branch_diffs(
                 ctx,

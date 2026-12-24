@@ -329,6 +329,9 @@ def test_dry_run_content() -> None:
     assert "Do not skip" in content
     assert "[DRY-RUN]" in content
     assert "do NOT re-check PR status between merges" in content
+    assert "(dry-run)" in content
+    assert "✓ #12 merged (dry-run)" in content
+    assert "✓ #12 fixed and pushed (dry-run)" in content
 
 
 def test_verify_all_content() -> None:

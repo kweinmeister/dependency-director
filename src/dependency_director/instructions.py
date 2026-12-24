@@ -415,7 +415,9 @@ def get_system_instructions(
                     "A push refused with \"Denied by policy 'dry_run_block_push...'\" is the "
                     "expected outcome of this mode, not a failure: treat it as a successful "
                     "simulated push, do not retry it, and do not report it. "
-                    "No real merges occur, so do NOT re-check PR status between merges."
+                    "No real merges occur, so do NOT re-check PR status between merges. "
+                    "Suffix simulated merge or push completion lines with '(dry-run)' "
+                    "(e.g. '✓ #12 merged (dry-run)' or '✓ #12 fixed and pushed (dry-run)')."
                 ),
             ),
         )

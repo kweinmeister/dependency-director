@@ -1,6 +1,5 @@
 """Tests for settings and repository configurations in dependency-director."""
 
-import hashlib
 import json
 import logging
 import tempfile
@@ -499,8 +498,7 @@ async def test_workspace_isolated_and_cleaned_up(
     settings.github_token = github_token
     settings.gemini_api_key = "placeholder-key"
     repo = "test-owner/test-repo"
-    repo_hash = hashlib.sha256(repo.encode()).hexdigest()[:8]
-    other_workspace = tempfile.mkdtemp(prefix=f"dependency-director-{repo_hash}-")
+    other_workspace = tempfile.mkdtemp(prefix="dd-")
     sibling_file = str(Path(other_workspace) / "in-use.txt")
     await async_fs.write_text(sibling_file, "active run")
     created_workspaces: list[str] = []
@@ -682,7 +680,8 @@ async def test_file_tools_are_denied_outside_the_workspace(
     # The boundary the harness applies to those tools: the clone and the skill,
     # and nothing that would put a host path or our own source inside it.
     workspaces = [Path(ws).resolve() for ws in config_passed.workspaces]
-    workspace = next(ws for ws in workspaces if "dependency-director-" in ws.name)
+    workspace = next(ws for ws in workspaces if ws.name.startswith("dd-"))
+    assert len(workspace.name) <= 15
     assert any((workspace / "repo" / "setup.py").is_relative_to(ws) for ws in workspaces)
     for outside in (Path("/etc/passwd"), Path(main.__file__).resolve()):
         assert not any(outside.is_relative_to(ws) for ws in workspaces)

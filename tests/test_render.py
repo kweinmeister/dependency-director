@@ -35,6 +35,7 @@ from dependency_director.render import (
     parse_pr_outcomes,
     render_diff_preview,
     render_plan_summary,
+    render_repo_header,
 )
 from dependency_director.schemas import (
     BranchDiffPreview,
@@ -908,3 +909,35 @@ def test_build_diff_preview_panel_and_render_diff_preview() -> None:
     assert "? .env" in output
     assert all(len(line) <= 80 for line in output.splitlines())
     assert build_diff_preview_panel(preview).border_style == "cyan"
+
+
+def test_render_repo_header_wraps_long_dry_run_metadata_at_80_cols() -> None:
+    """Wrap model/mode metadata below the rule when it would truncate at 80 cols."""
+    narrow = Console(width=80, record=True, no_color=True, highlight=False)
+    render_repo_header(
+        narrow,
+        "kweinmeister/markdown-table-to-image-mcp",
+        "gemini-helium",
+        "Developer API · dry-run",
+    )
+    narrow_text = narrow.export_text()
+    narrow_lines = [line for line in narrow_text.splitlines() if line.strip()]
+    assert len(narrow_lines) == 2
+    assert "kweinmeister/markdown-table-to-image-mcp" in narrow_lines[0]
+    assert "(gemini-helium · Developer API · dry-run)" in narrow_lines[1]
+    assert all(len(line) <= 80 for line in narrow_lines)
+
+    wide = Console(width=120, record=True, no_color=True, highlight=False)
+    render_repo_header(
+        wide,
+        "kweinmeister/markdown-table-to-image-mcp",
+        "gemini-helium",
+        "Developer API · dry-run",
+    )
+    wide_lines = [line for line in wide.export_text().splitlines() if line.strip()]
+    assert len(wide_lines) == 1
+    assert "dry-run" in wide_lines[0]
+
+    literal_console = Console(width=120, record=True, no_color=True, highlight=False)
+    render_repo_header(literal_console, "org/repo", "gemini-helium", "[dry-run]")
+    assert "(gemini-helium · [dry-run])" in literal_console.export_text()

@@ -2,7 +2,6 @@
 
 import asyncio
 import contextvars
-import hashlib
 import logging
 import shutil
 import sys
@@ -262,13 +261,9 @@ async def _prepare_agent_environment(
         for p in reversed(dry_run_policies):
             policies.insert(0, p)
 
-    repo_hash = hashlib.sha256(repo.encode()).hexdigest()[:8]
-    workspace_tmp = str(
-        await asyncio.to_thread(
-            tempfile.mkdtemp,
-            prefix=f"dependency-director-{repo_hash}-",
-        ),
-    )
+    # Keep the prefix short so macOS TMPDIR (<workspace>/.tmp) stays under the
+    # 104-byte Unix domain socket (sun_path) limit used by tools such as tsx.
+    workspace_tmp = str(await asyncio.to_thread(tempfile.mkdtemp, prefix="dd-"))
 
     try:
         # srt only sandboxes run_command_sandboxed. The SDK's own view/edit/create

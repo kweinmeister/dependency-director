@@ -5,10 +5,12 @@ from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, Self, get_args
 
+from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
@@ -745,7 +747,7 @@ def build_diff_preview_panel(preview: WorkspaceDiffPreview) -> Panel:
 
     return Panel(
         Group(*parts),
-        title=f"Dry-Run Diff Preview — {escape_markup(preview.repo)}",
+        title=f"Dry-Run Diff Preview — {escape_markup(_strip_ansi(preview.repo))}",
         border_style="cyan",
         expand=True,
     )
@@ -779,6 +781,9 @@ def render_banner(target_console: Console) -> None:
     target_console.rule(style="dim")
 
 
+_RULE_LEFT_PADDING: Final[int] = 2
+
+
 def render_repo_header(
     target_console: Console,
     repo: str,
@@ -789,12 +794,13 @@ def render_repo_header(
 ) -> None:
     """Render the opening rule header for an active repository run."""
     prefix = f"{progress_prefix} " if progress_prefix else ""
-    target_console.rule(
-        f"[bold cyan]{escape_markup(prefix)}{escape_markup(repo)}[/bold cyan]  "
-        f"[dim]({escape_markup(model)} · {mode_str})[/dim]",
-        align="left",
-        style="dim cyan",
-    )
+    title_text = Text(f"{prefix}{repo}", style="bold cyan")
+    meta_text = Text(f"({model} · {mode_str})", style="dim")
+    single_line_width = cell_len(title_text.plain) + 2 + cell_len(meta_text.plain) + _RULE_LEFT_PADDING
+    if single_line_width <= target_console.width:
+        target_console.print(Rule(Text.assemble(title_text, "  ", meta_text), align="left", style="dim cyan"))
+        return
+    target_console.print(Group(Rule(title_text, align="left", style="dim cyan"), Text.assemble("  ", meta_text)))
 
 
 def _prefixed_line(repo_label: str | None = None) -> Text:
