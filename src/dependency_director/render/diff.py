@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from typing import Final
 
 from rich.console import Console, Group, RenderableType
-from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.text import Text
 
@@ -110,16 +109,16 @@ def _branch_header_text(branch: BranchDiffPreview) -> Text:
     header.append(f"Branch {strip_ansi(branch.branch)}", style="bold")
     if branch.extra_branches:
         safe_extra = ", ".join(strip_ansi(name) for name in branch.extra_branches)
-        header.append(f" (also: {safe_extra})", style="dim")
+        header.append(f" (also: {safe_extra})", style="muted")
     if branch.pr_number is not None:
         title_suffix = f": {strip_ansi(branch.pr_title)}" if branch.pr_title else ""
         header.append(f" — PR #{branch.pr_number}{title_suffix}", style="bold")
     commit_count = len(branch.commit_subjects)
     if commit_count:
         noun = "commit" if commit_count == 1 else "commits"
-        header.append(f" ({commit_count} {noun})", style="dim")
+        header.append(f" ({commit_count} {noun})", style="muted")
     if branch.has_merge_commits:
-        header.append(" [includes merge]", style="yellow")
+        header.append(" [includes merge]", style="warning.detail")
     return header
 
 
@@ -136,14 +135,14 @@ def build_diff_preview_panel(preview: WorkspaceDiffPreview) -> Panel:
             branch.commit_subjects,
             max_items=_MAX_COMMIT_SUBJECTS_DISPLAYED,
             prefix="  • ",
-            style="dim",
+            style="muted",
         )
         _append_patch_section(parts, branch)
 
     if preview.uncommitted is not None:
         if parts:
             parts.append(Text(""))
-        parts.append(Text("Uncommitted working tree changes", style="bold yellow", overflow="fold"))
+        parts.append(Text("Uncommitted working tree changes", style="warning", overflow="fold"))
         _append_patch_section(parts, preview.uncommitted)
         _append_capped_lines(
             parts,
@@ -156,8 +155,8 @@ def build_diff_preview_panel(preview: WorkspaceDiffPreview) -> Panel:
 
     return Panel(
         Group(*parts),
-        title=f"Dry-Run Diff Preview — {escape_markup(strip_ansi(preview.repo))}",
-        border_style="cyan",
+        title=Text(f"Dry-Run Diff Preview — {strip_ansi(preview.repo)}"),
+        border_style="info",
         expand=True,
     )
 

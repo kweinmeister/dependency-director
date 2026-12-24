@@ -6,27 +6,34 @@ those lines verbatim folds five separate outcomes into one run-on paragraph
 and the reader has to parse the glyphs apart by eye.
 """
 
+import ast
 import importlib
 import inspect
 from collections.abc import AsyncGenerator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from google.antigravity import types
 from rich.console import Console
+from rich.highlighter import NullHighlighter
 
 from dependency_director import render as render_pkg
 from dependency_director.main import (
     SKILLS_PATH,
     _render_agent_response,
+    run_agent,
 )
 from dependency_director.metrics import (
     PrCounts,
     RepoRunResult,
     TokenUsage,
 )
+from dependency_director.plan import run_plan
 from dependency_director.render import (
+    THEME,
     build_diff_preview_panel,
     build_plan_summary_panel,
     build_run_summary_panel,
@@ -38,10 +45,13 @@ from dependency_director.render import (
     preserve_status_line_breaks,
     render_diff_preview,
     render_plan_summary,
+    render_policy_denial,
     render_repo_header,
     render_run_summary,
+    status_spinner,
     strip_ephemeral_file_links,
 )
+from dependency_director.render.tool_calls import build_tool_call_line
 from dependency_director.schemas import (
     BranchDiffPreview,
     PlannedPr,
@@ -51,6 +61,8 @@ from dependency_director.schemas import (
     UncommittedDiffPreview,
     WorkspaceDiffPreview,
 )
+
+from .conftest import make_settings
 
 STATUS_LINES = (
     "⚠ #51 not fixed: blocked on base fix PR #58\n"
@@ -74,6 +86,11 @@ def _response(*chunks: Any) -> MagicMock:
     return response
 
 
+def _recording_console(width: int = 80, *, highlight: bool = False) -> Console:
+    """Create a deterministic, uncolored recording Console configured with the package THEME."""
+    return Console(width=width, record=True, no_color=True, highlight=highlight, theme=THEME)
+
+
 async def _render(
     *chunks: Any,
     console_width: int = 80,
@@ -81,7 +98,7 @@ async def _render(
     repo_label: str | None = None,
 ) -> str:
     """Render ``chunks`` the way a real turn would, and return what the terminal got."""
-    console = Console(width=console_width, no_color=True, highlight=False)
+    console = Console(width=console_width, no_color=True, highlight=False, theme=THEME)
     with patch("dependency_director.main.console", console), console.capture() as capture:
         await _render_agent_response(
             _response(*chunks),
@@ -414,7 +431,7 @@ def test_build_token_usage_panel_fits_80_columns_without_pipes() -> None:
         thinking_tokens=654_321,
         total_tokens=13_580_245,
     )
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     console.print(build_token_usage_panel("kweinmeister/narrative-analyzer", usage))
     rendered = console.export_text()
 
@@ -437,7 +454,7 @@ def test_build_run_summary_panel_fits_80_columns_and_escapes_owner() -> None:
         thinking_tokens=125,
         total_tokens=1_625,
     )
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     console.print(
         build_run_summary_panel(
             "[bold]org",
@@ -472,7 +489,7 @@ def test_build_run_summary_panel_handles_large_token_totals_at_80_columns() -> N
         thinking_tokens=9_876_543,
         total_tokens=135_802_467,
     )
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     console.print(
         build_run_summary_panel(
             "large-org",
@@ -534,7 +551,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
     """Show the PRs row with non-zero buckets only, and omit it when all counts are zero."""
     usage = TokenUsage(input_tokens=100, output_tokens=50, total_tokens=150)
 
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     console.print(
         build_run_summary_panel(
             "org",
@@ -552,7 +569,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
     assert "12 merged, 2 fixed, 4 rebase requested, 1 skipped" in rendered
     assert all(len(line) <= 80 for line in rendered.splitlines())
 
-    partial_console = Console(width=80, record=True, no_color=True, highlight=False)
+    partial_console = _recording_console(80)
     partial_console.print(
         build_run_summary_panel(
             "org",
@@ -570,7 +587,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
     assert "fixed" not in partial_rendered
     assert "rebase requested" not in partial_rendered
 
-    empty_console = Console(width=80, record=True, no_color=True, highlight=False)
+    empty_console = _recording_console(80)
     empty_console.print(
         build_run_summary_panel(
             "org",
@@ -589,7 +606,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
 
 def test_render_run_summary_rolls_up_pr_counts() -> None:
     """render_run_summary sums PrCounts from every RepoRunResult into the PRs row."""
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     render_run_summary(
         console,
         "my-org",
@@ -629,7 +646,7 @@ def test_build_run_summary_panel_title_includes_scope(
     expected_title: str,
 ) -> None:
     """Include active visibility and dry-run scope in the Run Summary panel title."""
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     console.print(
         build_run_summary_panel(
             "org",
@@ -761,7 +778,7 @@ def test_build_plan_summary_panel_and_render_plan_summary() -> None:
             RepoPlan(repo="my-org/c", status="failed", error="boom"),
         ],
     )
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     render_plan_summary(console, report)
     rendered = console.export_text()
     assert "Plan Summary — my-org (private)" in rendered
@@ -771,17 +788,21 @@ def test_build_plan_summary_panel_and_render_plan_summary() -> None:
     assert "Failed" in rendered
     assert "my-org/c" in rendered
     assert all(len(line) <= 80 for line in rendered.splitlines())
-    assert build_plan_summary_panel(report).style == "bold yellow"
+    panel = build_plan_summary_panel(report)
+    assert panel.style == "none"
+    assert panel.border_style == "warning"
 
     empty_report = PlanReport(target="my-org", repos=[RepoPlan(repo="my-org/b", status="no_prs")])
-    empty_console = Console(width=80, record=True, no_color=True, highlight=False)
+    empty_console = _recording_console(80)
     render_plan_summary(empty_console, empty_report)
     empty_rendered = empty_console.export_text()
     assert "Plan Summary — my-org" in empty_rendered
     assert "(all)" not in empty_rendered
     assert "Planned PRs" not in empty_rendered
     assert "Failed" not in empty_rendered
-    assert build_plan_summary_panel(empty_report).style == "bold cyan"
+    empty_panel = build_plan_summary_panel(empty_report)
+    assert empty_panel.style == "none"
+    assert empty_panel.border_style == "info"
 
 
 def test_format_unified_diff_styles_and_preserves_markup_literals() -> None:
@@ -837,7 +858,7 @@ def test_build_diff_preview_panel_and_render_diff_preview() -> None:
             untracked_files=[".env"],
         ),
     )
-    console = Console(width=80, record=True, no_color=True, highlight=False)
+    console = _recording_console(80)
     render_diff_preview(console, preview)
     output = console.export_text()
 
@@ -851,12 +872,12 @@ def test_build_diff_preview_panel_and_render_diff_preview() -> None:
     assert "Uncommitted working tree changes" in output
     assert "? .env" in output
     assert all(len(line) <= 80 for line in output.splitlines())
-    assert build_diff_preview_panel(preview).border_style == "cyan"
+    assert build_diff_preview_panel(preview).border_style == "info"
 
 
 def test_render_repo_header_wraps_long_dry_run_metadata_at_80_cols() -> None:
     """Wrap model/mode metadata below the rule when it would truncate at 80 cols."""
-    narrow = Console(width=80, record=True, no_color=True, highlight=False)
+    narrow = _recording_console(80)
     render_repo_header(
         narrow,
         "kweinmeister/markdown-table-to-image-mcp",
@@ -870,7 +891,7 @@ def test_render_repo_header_wraps_long_dry_run_metadata_at_80_cols() -> None:
     assert "(gemini-helium · Developer API · dry-run)" in narrow_lines[1]
     assert all(len(line) <= 80 for line in narrow_lines)
 
-    wide = Console(width=120, record=True, no_color=True, highlight=False)
+    wide = _recording_console(120)
     render_repo_header(
         wide,
         "kweinmeister/markdown-table-to-image-mcp",
@@ -881,7 +902,7 @@ def test_render_repo_header_wraps_long_dry_run_metadata_at_80_cols() -> None:
     assert len(wide_lines) == 1
     assert "dry-run" in wide_lines[0]
 
-    literal_console = Console(width=120, record=True, no_color=True, highlight=False)
+    literal_console = _recording_console(120)
     render_repo_header(literal_console, "org/repo", "gemini-helium", "[dry-run]")
     assert "(gemini-helium · [dry-run])" in literal_console.export_text()
 
@@ -914,7 +935,7 @@ async def test_emit_line_and_tool_error_hook_escape_markup_and_strip_ansi() -> N
     from dependency_director.main import ToolErrorHook
     from dependency_director.render import emit_line
 
-    buf_console = Console(width=120, record=True, no_color=True, highlight=True)
+    buf_console = _recording_console(120, highlight=True)
     emit_line(buf_console, "\x1b[31m[red] [deps] [/tool.fail] :package: :bug: bump foo 123\x1b[0m")
     rendered = buf_console.export_text()
     assert "[red] [deps] [/tool.fail] :package: :bug: bump foo 123" in rendered
@@ -1086,3 +1107,325 @@ def test_panels_display_duration_only_when_provided_and_fit_80_columns() -> None
     plan_no_dur = Console(width=80, record=True, no_color=True, highlight=False)
     render_plan_summary(plan_no_dur, PlanReport(target="org"))
     assert "Duration" not in plan_no_dur.export_text()
+
+
+def test_configure_logging_disables_repr_highlighter_and_keywords() -> None:
+    """RichHandler disables ReprHighlighter, HTTP keyword highlighting, and uses [%X] timestamps."""
+    import logging
+
+    from dependency_director.logging_config import configure_logging
+
+    configure_logging()
+    handler = next(h for h in logging.getLogger().handlers if getattr(h, "_dd_handler", False))
+    assert isinstance(handler.highlighter, NullHighlighter)
+    assert handler.keywords == []
+    assert handler._log_render.time_format == "[%X]"
+
+
+def test_theme_exports_semantic_tokens_and_shared_consoles_disable_emoji() -> None:
+    """THEME exports all semantic tokens without unused tool.ok; shared consoles disable emoji."""
+    expected_tokens = {
+        "error",
+        "warning",
+        "warning.detail",
+        "success",
+        "info",
+        "accent",
+        "muted",
+        "status",
+        "banner",
+        "thinking",
+        "tool.name",
+        "tool.args",
+        "tool.fail",
+        "diff.header",
+        "diff.meta",
+        "diff.hunk",
+        "diff.add",
+        "diff.del",
+        "diff.note",
+    }
+    assert expected_tokens.issubset(THEME.styles)
+    assert "tool.ok" not in THEME.styles
+
+    for shared_console in (render_pkg.console, render_pkg.err_console):
+        assert shared_console._emoji is False
+        assert shared_console._highlight is False
+        with shared_console.capture() as capture:
+            shared_console.print(":package: :bug:")
+        assert ":package: :bug:" in capture.get()
+        assert "📦" not in capture.get()
+
+
+def test_panels_use_border_style_and_never_force_interior_style() -> None:
+    """Summary and token usage panels set border_style rather than style."""
+    usage = TokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+    token_panel = build_token_usage_panel("org/repo", usage)
+    assert token_panel.style == "none"
+    assert token_panel.border_style == "dim cyan"
+
+    ok_summary = build_run_summary_panel(
+        "org",
+        scanned=1,
+        completed=1,
+        incomplete=[],
+        skipped=0,
+        failed=[],
+        total_usage=usage,
+    )
+    assert ok_summary.style == "none"
+    assert ok_summary.border_style == "info"
+
+    warn_summary = build_run_summary_panel(
+        "org",
+        scanned=1,
+        completed=0,
+        incomplete=["org/a"],
+        skipped=0,
+        failed=[],
+        total_usage=usage,
+    )
+    assert warn_summary.style == "none"
+    assert warn_summary.border_style == "warning"
+
+    fail_summary = build_run_summary_panel(
+        "org",
+        scanned=1,
+        completed=0,
+        incomplete=[],
+        skipped=0,
+        failed=["org/b"],
+        total_usage=usage,
+    )
+    assert fail_summary.style == "none"
+    assert fail_summary.border_style == "warning"
+
+
+def test_all_render_panels_and_diff_neutralize_ansi_markup_and_emoji() -> None:
+    """Untrusted titles and cell strings render literally without ANSI, markup, or emoji parsing."""
+    poison = "\x1b[31m\x1b]52;c;YWJj\x07[bold]org/pkg[/bold] :bug:"
+    literal = "[bold]org/pkg[/bold] :bug:"
+
+    panels = [
+        build_token_usage_panel(poison, TokenUsage(total_tokens=1)),
+        build_run_summary_panel(
+            poison,
+            scanned=2,
+            completed=0,
+            incomplete=[poison],
+            skipped=0,
+            failed=[poison],
+            total_usage=TokenUsage(),
+        ),
+        build_plan_summary_panel(
+            PlanReport(
+                target=poison,
+                repos=[RepoPlan(repo=poison, status="failed", error="boom")],
+            ),
+        ),
+        build_diff_preview_panel(
+            WorkspaceDiffPreview(
+                repo=poison,
+                branches=[
+                    BranchDiffPreview(
+                        branch=poison,
+                        extra_branches=[poison],
+                        pr_number=1,
+                        pr_title=poison,
+                        commit_subjects=[poison],
+                        omitted_lockfiles=[poison],
+                    ),
+                ],
+                uncommitted=UncommittedDiffPreview(untracked_files=[poison]),
+            ),
+        ),
+    ]
+    for panel in panels:
+        out_console = _recording_console(120)
+        out_console.print(panel)
+        rendered = out_console.export_text()
+        assert literal in rendered
+        assert "\x1b" not in rendered
+        assert "\x9b" not in rendered
+        assert "🐛" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_thought_stream_tool_call_and_policy_denial_strip_ansi_and_osc() -> None:
+    """ANSI/OSC sequences are stripped from Thought, stream text, tool calls, policy denials, and headers."""
+    poison = "\x1b[31m\x1b]52;c;YWJj\x07payload\x1b[0m"
+
+    thought_output = await _render(types.Thought(text=f"Thinking about {poison}", step_index=0))
+    assert "Thinking about payload" in thought_output
+    assert "\x1b" not in thought_output
+
+    empty_thought = await _render(types.Thought(text="\x1b[31m\x1b[0m", step_index=0))
+    assert empty_thought == ""
+
+    stream_output = await _render(f"✓ #1 {poison}\n\nProse {poison}", repo_label=poison)
+    assert "[payload] ✓ #1 payload" in stream_output
+    assert "Prose payload" in stream_output
+    assert "\x1b" not in stream_output
+
+    cmd_text = format_tool_call(
+        "run_command_sandboxed",
+        {"command_line": f"echo {poison}"},
+        repo_label=poison,
+    )
+    assert cmd_text.plain == "  [payload] $ echo payload"
+    assert "\x1b" not in cmd_text.plain
+
+    view_text = format_tool_call("view_file", {"file_path": f"src/{poison}.py"}, repo_label=poison)
+    assert view_text.plain == "  [payload] 📄 src/payload.py"
+    assert "\x1b" not in view_text.plain
+
+    generic_text = build_tool_call_line(poison, poison, repo_label=poison)
+    assert generic_text.plain == "  [payload] 🔧 payload(payload)"
+    assert "\x1b" not in generic_text.plain
+
+    denial_console = _recording_console(120)
+    render_policy_denial(denial_console, poison, repo_label=poison)
+    denial_out = denial_console.export_text()
+    assert "[payload] ⏭ blocked by policy 'payload'" in denial_out
+    assert "\x1b" not in denial_out
+
+    header_console = _recording_console(120)
+    render_repo_header(header_console, poison, poison, poison, progress_prefix=poison)
+    header_out = header_console.export_text()
+    assert "payload" in header_out
+    assert "\x1b" not in header_out
+
+
+@pytest.mark.asyncio
+async def test_thought_markdown_uses_fixed_width_100() -> None:
+    """Thought Markdown rendering caps width at 100 directly without min(console.width, 100)."""
+    mock_console = MagicMock(spec=Console)
+    mock_console.width = 160
+    with patch("dependency_director.main.console", mock_console):
+        await _render_agent_response(_response(types.Thought(text="Short thought", step_index=0)))
+    assert mock_console.print.call_count == 1
+    assert mock_console.print.call_args.kwargs["width"] == 100
+    assert mock_console.print.call_args.kwargs["style"] == "thinking"
+
+
+def test_source_panel_calls_use_border_style_and_no_unused_theme_duplication() -> None:
+    """Structural contract: every Panel(...) call uses border_style= rather than style=."""
+    src_root = Path(__file__).resolve().parent.parent / "src" / "dependency_director"
+    for py_file in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Panel":
+                kw_names = {kw.arg for kw in node.keywords}
+                assert "style" not in kw_names, f"{py_file}:{node.lineno} passes style= to Panel()"
+
+
+def test_source_styles_resolve_in_theme_without_hardcoded_palette_strings() -> None:
+    """Structural contract: emit_line/Panel border_style/console styles use semantic THEME tokens."""
+    forbidden_literals = {"bold red", "bold yellow", "yellow", "bold green", "bold magenta", "cyan", "dim", "blue"}
+    src_root = Path(__file__).resolve().parent.parent / "src" / "dependency_director"
+    for py_file in sorted(src_root.rglob("*.py")):
+        if py_file.name == "base.py" and py_file.parent.name == "render":
+            continue
+        tree = ast.parse(py_file.read_text(), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg not in {"style", "border_style"}:
+                    continue
+                if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    val = kw.value.value
+                    assert val not in forbidden_literals, f"{py_file}:{node.lineno} uses hardcoded {kw.arg}={val!r}"
+                    if val and val not in {"bold", "dim cyan"}:
+                        assert val in THEME.styles, f"{py_file}:{node.lineno} uses unknown theme token {val!r}"
+
+
+def test_status_spinner_is_noop_when_non_tty_and_transient_live_when_tty() -> None:
+    """status_spinner skips Live on non-TTY consoles and configures a transient Live spinner on TTYs."""
+    with (
+        patch.object(Console, "is_terminal", new_callable=PropertyMock, return_value=False),
+        patch("dependency_director.render.base.Live") as mock_live,
+    ):
+        with status_spinner("Fetching repos..."):
+            pass
+        mock_live.assert_not_called()
+
+    mock_live_instance = MagicMock()
+    with (
+        patch.object(Console, "is_terminal", new_callable=PropertyMock, return_value=True),
+        patch("dependency_director.render.base.Live", return_value=mock_live_instance) as mock_live,
+    ):
+        with status_spinner("\x1b[31mFetching repos...\x1b[0m"):
+            mock_live_instance.__enter__.assert_called_once()
+        mock_live_instance.__exit__.assert_called_once()
+    kwargs = mock_live.call_args.kwargs
+    assert kwargs["console"] is render_pkg.err_console
+    assert kwargs["transient"] is True
+    assert kwargs["redirect_stdout"] is False
+    assert kwargs["redirect_stderr"] is False
+    spinner = mock_live.call_args.args[0]
+    assert "\x1b" not in spinner.text.plain
+    assert "Fetching repos..." in spinner.text.plain
+
+
+@pytest.mark.asyncio
+async def test_run_agent_and_run_plan_wrap_get_repositories_with_status_spinner() -> None:
+    """status_spinner wraps only sequential pre-concurrency get_repositories calls."""
+    active_events: list[str] = []
+
+    @contextmanager
+    def fake_spinner(message: str) -> Any:
+        active_events.append(f"enter:{message}")
+        try:
+            yield
+        finally:
+            active_events.append("exit")
+
+    settings = make_settings()
+    with (
+        patch("dependency_director.main.status_spinner", side_effect=fake_spinner),
+        patch("dependency_director.main.get_repositories", new_callable=AsyncMock, return_value=["org/a"]),
+        patch(
+            "dependency_director.main.run_agent_for_repo",
+            new_callable=AsyncMock,
+            side_effect=lambda *_a, **_kw: (
+                active_events.append("worker") or RepoRunResult(repo="org/a", status="completed")
+            ),
+        ),
+        patch("dependency_director.main.is_srt_available", return_value=True),
+    ):
+        await run_agent("org", concurrency=2, max_attempts=1, settings=settings, sandbox_validated=True)
+
+    assert len(active_events) == 3
+    assert active_events[0].startswith("enter:Fetching repositories for owner 'org'")
+    assert active_events[1] == "exit"
+    assert active_events[2] == "worker"
+
+    plan_events: list[str] = []
+
+    @contextmanager
+    def fake_plan_spinner(message: str) -> Any:
+        plan_events.append(f"enter:{message}")
+        try:
+            yield
+        finally:
+            plan_events.append("exit")
+
+    mock_client = MagicMock()
+    mock_client.get_repositories = AsyncMock(return_value=["org/a"])
+    mock_client.close = AsyncMock()
+    with (
+        patch("dependency_director.plan.status_spinner", side_effect=fake_plan_spinner),
+        patch("dependency_director.plan.GitHubClient", return_value=mock_client),
+        patch(
+            "dependency_director.plan.plan_repo",
+            new_callable=AsyncMock,
+            side_effect=lambda *_a, **_kw: plan_events.append("plan_worker") or RepoPlan(repo="org/a", status="no_prs"),
+        ),
+    ):
+        await run_plan("org", concurrency=2, settings=settings, console=_recording_console(80))
+
+    assert len(plan_events) == 3
+    assert plan_events[0].startswith("enter:Fetching repositories for owner 'org'")
+    assert plan_events[1] == "exit"
+    assert plan_events[2] == "plan_worker"

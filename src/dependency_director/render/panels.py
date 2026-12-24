@@ -5,11 +5,12 @@ from collections.abc import Sequence
 from typing import get_args
 
 from rich.console import Console
-from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from dependency_director.metrics import PrCounts, RepoRunResult, TokenUsage
+from dependency_director.render.base import strip_ansi
 from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
 
 
@@ -47,8 +48,8 @@ def build_token_usage_panel(
     )
     return Panel(
         grid,
-        title=f"Token Usage — {escape_markup(repo)}",
-        style="dim cyan",
+        title=Text(f"Token Usage — {strip_ansi(repo)}"),
+        border_style="dim cyan",
     )
 
 
@@ -100,9 +101,9 @@ def build_run_summary_panel(
     if duration_seconds is not None:
         grid.add_row("Duration", format_duration(duration_seconds))
     if incomplete:
-        grid.add_row("Incomplete", ", ".join(escape_markup(r) for r in incomplete))
+        grid.add_row("Incomplete", Text(", ".join(strip_ansi(r) for r in incomplete)))
     if failed:
-        grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
+        grid.add_row("Failed", Text(", ".join(strip_ansi(r) for r in failed)))
 
     scope_parts: list[str] = []
     if visibility != "all":
@@ -113,8 +114,8 @@ def build_run_summary_panel(
 
     return Panel(
         grid,
-        title=f"Run Summary — {escape_markup(owner)}{scope_suffix}",
-        style="bold cyan" if not (failed or incomplete) else "bold yellow",
+        title=Text(f"Run Summary — {strip_ansi(owner)}{scope_suffix}"),
+        border_style="info" if not (failed or incomplete) else "warning",
     )
 
 
@@ -185,13 +186,13 @@ def build_plan_summary_panel(
         grid.add_row("Duration", format_duration(effective_duration))
 
     if failed:
-        grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
+        grid.add_row("Failed", Text(", ".join(strip_ansi(r) for r in failed)))
 
     scope_suffix = f" ({report.visibility})" if report.visibility != "all" else ""
     return Panel(
         grid,
-        title=f"Plan Summary — {escape_markup(report.target)}{scope_suffix}",
-        style="bold cyan" if not failed else "bold yellow",
+        title=Text(f"Plan Summary — {strip_ansi(report.target)}{scope_suffix}"),
+        border_style="info" if not failed else "warning",
     )
 
 

@@ -2,6 +2,7 @@
 
 from dependency_director.render.base import (
     BANNER_MIN_WIDTH,
+    THEME,
     console,
     emit_line,
     err_console,
@@ -9,6 +10,7 @@ from dependency_director.render.base import (
     render_banner,
     render_no_open_prs,
     render_repo_header,
+    status_spinner,
     strip_ansi,
 )
 from dependency_director.render.diff import (
@@ -40,6 +42,7 @@ from dependency_director.render.tool_calls import (
 
 __all__ = [
     "BANNER_MIN_WIDTH",
+    "THEME",
     "build_diff_preview_panel",
     "build_display_path_prefixes",
     "build_plan_summary_panel",
@@ -64,6 +67,7 @@ __all__ = [
     "render_run_summary",
     "render_tool_call",
     "split_policy_denial",
+    "status_spinner",
     "strip_ansi",
     "strip_ephemeral_file_links",
 ]

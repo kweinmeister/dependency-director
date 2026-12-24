@@ -27,6 +27,7 @@ def configure_logging(level: int = logging.WARNING) -> None:
     root_logger = logging.getLogger()
     handler = next((h for h in root_logger.handlers if getattr(h, _DD_HANDLER_ATTR, False)), None)
     if handler is None:
+        from rich.highlighter import NullHighlighter
         from rich.logging import RichHandler
 
         handler = RichHandler(
@@ -34,6 +35,9 @@ def configure_logging(level: int = logging.WARNING) -> None:
             show_path=False,
             markup=False,
             rich_tracebacks=False,
+            highlighter=NullHighlighter(),
+            keywords=[],
+            log_time_format="[%X]",
         )
         handler.setFormatter(_RepoContextFormatter("%(message)s"))
         setattr(handler, _DD_HANDLER_ATTR, True)

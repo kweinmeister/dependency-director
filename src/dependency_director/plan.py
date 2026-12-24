@@ -20,6 +20,7 @@ from dependency_director.render import (
     render_no_open_prs,
     render_plan_summary,
     render_repo_header,
+    status_spinner,
 )
 from dependency_director.schemas import (
     CiStatus,
@@ -143,7 +144,7 @@ async def run_plan(
     client = GitHubClient(token=active_settings.github_token.get_secret_value())
     try:
         if repo:
-            emit_line(active_console, f"📦 Planning triage for repository: {repo}", style="bold magenta")
+            emit_line(active_console, f"📦 Planning triage for repository: {repo}", style="accent")
             repo_info = await check_repo_accessible_or_exit(client, repo)
 
             if not check_repo_visibility(repo, repo_info, effective_visibility, console=active_console):
@@ -164,7 +165,7 @@ async def run_plan(
                 emit_line(
                     active_console,
                     f"❌ Failed planning repository: {repo}: {err_msg}",
-                    style="bold red",
+                    style="error",
                 )
                 repo_plan = RepoPlan(
                     repo=repo,
@@ -184,14 +185,16 @@ async def run_plan(
             return report
 
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
-        emit_line(active_console, f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", style="cyan")
+        fetch_msg = f"Fetching {vis_label}repositories for owner '{owner}'..."
+        emit_line(active_console, f"🔍 {fetch_msg}", style="info")
         try:
-            repos = await client.get_repositories(owner, visibility=effective_visibility)
+            with status_spinner(fetch_msg):
+                repos = await client.get_repositories(owner, visibility=effective_visibility)
         except Exception as e:  # noqa: BLE001
             emit_line(
                 err_console,
                 f"❌ Failed to fetch repositories for owner '{owner}': {format_error(e)}",
-                style="bold red",
+                style="error",
             )
             sys.exit(1)
 
@@ -199,14 +202,14 @@ async def run_plan(
             emit_line(
                 active_console,
                 f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",
-                style="yellow",
+                style="warning.detail",
             )
             return PlanReport(target=owner, visibility=effective_visibility)
 
         emit_line(
             active_console,
             f"📚 Planning {len(repos)} {vis_label}repositories with concurrency={concurrency}...",
-            style="green",
+            style="success",
         )
 
         semaphore = asyncio.Semaphore(concurrency)
@@ -235,7 +238,7 @@ async def run_plan(
                     emit_line(
                         active_console,
                         f"❌ {progress} Failed planning repository: {r}: {err_msg}",
-                        style="bold red",
+                        style="error",
                     )
                     return RepoPlan(
                         repo=r,
@@ -245,7 +248,7 @@ async def run_plan(
                     )
 
                 if repo_plan.status == "no_prs":
-                    emit_line(active_console, f"⏭ {progress} {r} — no open bot PRs", style="dim")
+                    emit_line(active_console, f"⏭ {progress} {r} — no open bot PRs", style="muted")
                 return repo_plan
 
         scan_started = time.perf_counter()

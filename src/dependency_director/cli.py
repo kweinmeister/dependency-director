@@ -76,7 +76,7 @@ def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
         emit_line(
             err_console,
             "\n🛑 Execution interrupted by user. Shutting down...",
-            style="bold yellow",
+            style="warning",
         )
         sys.exit(130)
 
@@ -103,13 +103,15 @@ class _RunAgentKwargs(TypedDict, total=False):
     sandbox_validated: bool
 
 
-@click.command()
+@click.command(context_settings={"help_option_names": ["-h", "--help"], "max_content_width": 100})
+@click.version_option(package_name="dependency-director")
 @click.argument("target", required=False)
 @click.option(
     "--concurrency",
     "-c",
     type=click.IntRange(min=1),
     default=None,
+    show_default="DEPDIRECTOR_CONCURRENCY or 1",
     help="Number of repository tasks to run concurrently.",
 )
 @click.option(
@@ -117,6 +119,7 @@ class _RunAgentKwargs(TypedDict, total=False):
     "-m",
     type=click.IntRange(min=1),
     default=None,
+    show_default="DEPDIRECTOR_MAX_FIX_ATTEMPTS or 3",
     help="Maximum fix-and-test attempts per failing PR before it is skipped.",
 )
 @click.option(
@@ -162,6 +165,7 @@ class _RunAgentKwargs(TypedDict, total=False):
     "-w",
     type=click.IntRange(min=0),
     default=None,
+    show_default="DEPDIRECTOR_REVIEW_WAIT or 0",
     help="Number of minutes to wait for PR review approval checks to pass.",
 )
 @click.option(
@@ -174,19 +178,22 @@ class _RunAgentKwargs(TypedDict, total=False):
 @click.option(
     "--no-sandbox",
     is_flag=True,
+    show_default="DEPDIRECTOR_NO_SANDBOX or false",
     help="Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).",
 )
 @click.option(
     "--model",
     type=str,
     default=None,
-    help=f"Gemini model identifier (defaults to {DEFAULT_MODEL}).",
+    show_default=f"DEPDIRECTOR_MODEL or {DEFAULT_MODEL}",
+    help="Gemini model identifier.",
 )
 @click.option(
     "--visibility",
     type=click.Choice(REPO_VISIBILITY_CHOICES, case_sensitive=False),
     default=None,
-    help="Filter repositories by visibility (defaults to DEPDIRECTOR_VISIBILITY or all).",
+    show_default="DEPDIRECTOR_VISIBILITY or all",
+    help="Filter repositories by visibility.",
 )
 @click.option(
     "--log-level",
@@ -238,7 +245,7 @@ def cli(
         try:
             settings = Settings()
         except ValidationError as exc:
-            emit_line(err_console, format_validation_error(exc), style="bold red")
+            emit_line(err_console, format_validation_error(exc), style="error")
             sys.exit(1)
         if log_level is None:
             configure_logging(level=_resolve_log_level(settings.log_level))

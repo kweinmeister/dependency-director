@@ -1,23 +1,33 @@
 """Shared Rich consoles, theme, banner, headers, and low-level text primitives."""
 
 import re
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Final
 
 from rich.cells import cell_len
 from rich.console import Console, Group
+from rich.live import Live
 from rich.rule import Rule
+from rich.spinner import Spinner
 from rich.text import Text
 from rich.theme import Theme
 
-_THEME = Theme(
+THEME = Theme(
     {
         "thinking": "dim",
         "tool.name": "bold yellow",
         "tool.args": "dim",
-        "tool.ok": "green",
         "tool.fail": "bold red",
         "banner": "bold cyan",
         "status": "cyan",
+        "error": "bold red",
+        "warning": "bold yellow",
+        "warning.detail": "yellow",
+        "success": "bold green",
+        "info": "cyan",
+        "accent": "bold magenta",
+        "muted": "dim",
         "diff.header": "bold cyan",
         "diff.meta": "dim",
         "diff.hunk": "cyan",
@@ -27,8 +37,8 @@ _THEME = Theme(
     },
 )
 
-console = Console(theme=_THEME, highlight=False)
-err_console = Console(stderr=True, theme=_THEME, highlight=False)
+console = Console(theme=THEME, highlight=False, emoji=False)
+err_console = Console(stderr=True, theme=THEME, highlight=False, emoji=False)
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]"
@@ -65,11 +75,27 @@ def format_error(exc: Exception) -> str:
     return f"{name}: {detail}" if detail else name
 
 
+@contextmanager
+def status_spinner(message: str) -> Generator[None]:
+    """Show a transient TTY-only spinner on ``err_console`` for sequential setup calls."""
+    if not err_console.is_terminal:
+        yield
+        return
+    with Live(
+        Spinner("dots", text=Text(strip_ansi(message), style="status")),
+        console=err_console,
+        transient=True,
+        redirect_stdout=False,
+        redirect_stderr=False,
+    ):
+        yield
+
+
 def prefixed_line(repo_label: str | None = None) -> Text:
     """Create a single-line Rich Text with indent and optional ``[repo_label]`` prefix."""
     line = Text("  ", overflow="ellipsis", no_wrap=True)
     if repo_label:
-        line.append(f"[{repo_label}] ", style="dim")
+        line.append(f"[{strip_ansi(repo_label)}] ", style="muted")
     return line
 
 
@@ -91,12 +117,16 @@ def render_banner(target_console: Console) -> None:
         target_console.print("Autonomous Dependency Triage Agent", style="status")
     else:
         target_console.print(
-            "[banner]dependency-director[/banner] — [status]Autonomous Dependency Triage Agent[/status]",
+            Text.assemble(
+                ("dependency-director", "banner"),
+                " — ",
+                ("Autonomous Dependency Triage Agent", "status"),
+            ),
         )
-    target_console.rule(style="dim")
+    target_console.rule(style="muted")
 
 
-_RULE_LEFT_PADDING: Final[int] = 2
+_RULE_RIGHT_PADDING: Final[int] = 2
 
 
 def render_repo_header(
@@ -108,10 +138,10 @@ def render_repo_header(
     progress_prefix: str | None = None,
 ) -> None:
     """Render the opening rule header for an active repository run."""
-    prefix = f"{progress_prefix} " if progress_prefix else ""
-    title_text = Text(f"{prefix}{repo}", style="bold cyan")
-    meta_text = Text(f"({model} · {mode_str})", style="dim")
-    single_line_width = cell_len(title_text.plain) + 2 + cell_len(meta_text.plain) + _RULE_LEFT_PADDING
+    prefix = f"{strip_ansi(progress_prefix)} " if progress_prefix else ""
+    title_text = Text(f"{prefix}{strip_ansi(repo)}", style="banner")
+    meta_text = Text(f"({strip_ansi(model)} · {strip_ansi(mode_str)})", style="muted")
+    single_line_width = cell_len(title_text.plain) + 2 + cell_len(meta_text.plain) + _RULE_RIGHT_PADDING
     if single_line_width <= target_console.width:
         target_console.print(Rule(Text.assemble(title_text, "  ", meta_text), align="left", style="dim cyan"))
         return
