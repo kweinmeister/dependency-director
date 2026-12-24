@@ -119,6 +119,19 @@ class AgentTools(NamedTuple):
 MERGE_405_MARKER = "(GitHub 405"
 
 
+async def _resolve_bot_author(
+    client: GitHubClient,
+    owner: str,
+    repo: str,
+    pr_number: int,
+    verified_authors: Mapping[int, str] | None,
+) -> str:
+    """Return a pre-verified PR author when provided by the fast path, else fetch from GitHub."""
+    if verified_authors is not None and pr_number in verified_authors:
+        return verified_authors[pr_number]
+    return await client.get_pr_author(owner, repo, pr_number)
+
+
 def _make_merge_bot_pr(
     client: GitHubClient,
     bots: Sequence[BotConfig],
@@ -131,10 +144,7 @@ def _make_merge_bot_pr(
 
         Uses squash-and-merge.
         """
-        if verified_authors is not None and pr_number in verified_authors:
-            author = verified_authors[pr_number]
-        else:
-            author = await client.get_pr_author(owner, repo, pr_number)
+        author = await _resolve_bot_author(client, owner, repo, pr_number, verified_authors)
         _check_bot_author(author, bots)
 
         if dry_run:
@@ -214,10 +224,7 @@ def _make_rebase_bot_pr(
         comment if the same rebase command was already posted after the PR's
         latest commit.
         """
-        if verified_authors is not None and pr_number in verified_authors:
-            author = verified_authors[pr_number]
-        else:
-            author = await client.get_pr_author(owner, repo, pr_number)
+        author = await _resolve_bot_author(client, owner, repo, pr_number, verified_authors)
         bot = _check_bot_author(author, bots)
 
         parsed_commits = [

@@ -23,6 +23,7 @@ from dependency_director.config import (
     format_validation_error,
 )
 from dependency_director.logging_config import configure_logging
+from dependency_director.prereqs import requires_eager_agent
 from dependency_director.render import THEME, console, emit_line, err_console, format_error
 from dependency_director.schemas import LogLevel, PlanReport, RepoVisibility
 from dependency_director.target import require_github_token_for_visibility, resolve_target
@@ -342,7 +343,7 @@ def cli(
             sys.exit(1)
         return
 
-    eager_agent_checks = verify_all or bool(hint)
+    eager_agent_checks = requires_eager_agent(verify_all=verify_all, hint=hint)
     settings = main.load_and_validate_settings(
         verify_all=verify_all,
         no_sandbox=no_sandbox,

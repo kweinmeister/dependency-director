@@ -24,16 +24,12 @@ from dependency_director.config import (
     get_safety_policies,
 )
 from dependency_director.diff_preview import extract_workspace_diff_preview
-from dependency_director.fast_path import (
-    DISCOVERY_CONCURRENCY,
-    discover_open_bot_prs,
-    list_open_bot_prs,
-    try_merge_green_prs_fast_path,
-)
+from dependency_director.fast_path import list_open_bot_prs, try_merge_green_prs_fast_path
 from dependency_director.github_client import GitHubClient
 from dependency_director.instructions import get_system_instructions
-from dependency_director.logging_config import _SdkIssueCollector, current_repo
+from dependency_director.logging_config import SdkIssueCollector, current_repo
 from dependency_director.metrics import (
+    HandledPr,
     PrCounts,
     PrOutcome,
     RepoRunResult,
@@ -44,9 +40,10 @@ from dependency_director.metrics import (
 )
 from dependency_director.prereqs import (
     AgentPrerequisitesState,
-    api_key_error_message,
+    api_key_error,
     check_sandbox_requirements,
     ensure_agent_prerequisites,
+    requires_eager_agent,
 )
 from dependency_director.render import (
     build_display_path_prefixes,
@@ -73,6 +70,7 @@ from dependency_director.sandbox import (
     is_ripgrep_available,
     is_srt_available,
 )
+from dependency_director.scan import run_multi_repo_scan
 from dependency_director.schemas import BotPrList, PullRequest, RepositoryPayload, RepoVisibility, json_payload
 from dependency_director.target import GITHUB_HOSTS as GITHUB_HOSTS  # noqa: PLC0414
 from dependency_director.target import (
@@ -106,7 +104,7 @@ def _handled_prs_for(
     repo: str,
     bot_prs: Sequence[PullRequest],
     outcomes: dict[int, PrOutcome],
-) -> tuple[Any, ...]:
+) -> tuple[HandledPr, ...]:
     return build_handled_prs(
         repo,
         {pr.number: pr.html_url for pr in bot_prs},
@@ -387,7 +385,7 @@ async def run_agent_for_repo(
 
         remaining_prs = bot_prs
         pr_outcomes: dict[int, PrOutcome] = {}
-        if not verify_all and not hint:
+        if not requires_eager_agent(verify_all=verify_all, hint=hint):
             fast_path_outcomes: dict[int, PrOutcome] = {}
             remaining_prs = await try_merge_green_prs_fast_path(
                 owner,
@@ -440,11 +438,10 @@ async def run_agent_for_repo(
                 is_ripgrep_available_fn=is_ripgrep_available,
             )
             if prereq_error is not None:
-                short_error = prereq_error.splitlines()[0].lstrip("❌ ").strip()
                 return RepoRunResult(
                     repo=repo,
                     status="failed",
-                    error=short_error,
+                    error=prereq_error.summary,
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
                     duration_seconds=round(time.perf_counter() - started, 3),
                     handled_prs=_handled_prs_for(repo, bot_prs, pr_outcomes),
@@ -515,7 +512,7 @@ async def run_agent_for_repo(
         if hint:
             emit_line(console, f"💡 Hint: {hint}", style="info")
         agent: Agent | None = None
-        issues = _SdkIssueCollector(repo)
+        issues = SdkIssueCollector(repo)
         root_logger = logging.getLogger()
         try:
             async with Agent(config=config) as active_agent:
@@ -620,9 +617,9 @@ async def run_agent_for_repo(
 
 def check_api_keys(settings: Settings) -> None:
     """Verify required Gemini Developer API or Gemini platform (Vertex AI) credentials are configured."""
-    error = api_key_error_message(settings)
+    error = api_key_error(settings)
     if error is not None:
-        emit_line(err_console, error, style="error")
+        emit_line(err_console, error.format_for_terminal(), style="error")
         sys.exit(1)
 
 
@@ -681,8 +678,7 @@ async def run_agent(
         msg = f"concurrency must be >= 1, got {concurrency}"
         raise ValueError(msg)
 
-    eager_agent_checks = verify_all or bool(hint)
-    agent_prereqs_validated = sandbox_validated and eager_agent_checks
+    eager_agent_checks = requires_eager_agent(verify_all=verify_all, hint=hint)
 
     if settings is None:
         settings = load_and_validate_settings(
@@ -691,14 +687,10 @@ async def run_agent(
             check_runtime=eager_agent_checks,
         )
         sandbox_validated = True
-        if eager_agent_checks:
-            check_api_keys(settings)
-            agent_prereqs_validated = True
     else:
         if no_sandbox and not settings.no_sandbox:
             settings = settings.model_copy(update={"no_sandbox": True})
             sandbox_validated = False
-            agent_prereqs_validated = False
         if not sandbox_validated:
             _check_sandbox_requirements(
                 verify_all=verify_all,
@@ -707,9 +699,9 @@ async def run_agent(
                 check_runtime=eager_agent_checks,
             )
             sandbox_validated = True
-        if eager_agent_checks and not agent_prereqs_validated:
-            check_api_keys(settings)
-            agent_prereqs_validated = True
+
+    if eager_agent_checks:
+        check_api_keys(settings)
 
     effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
 
@@ -722,7 +714,7 @@ async def run_agent(
         style="info",
     )
 
-    prereqs_state = AgentPrerequisitesState(validated=agent_prereqs_validated)
+    prereqs_state = AgentPrerequisitesState(validated=sandbox_validated and eager_agent_checks)
 
     # Built once: the single-repo and per-owner paths must not be able to
     # disagree about what a run means, which is what two copies invite.
@@ -792,156 +784,24 @@ async def run_agent(
         )
         return []
 
-    scan_started = time.perf_counter()
     shared_client = GitHubClient(token=settings.github_token.get_secret_value())
     try:
-        discovery_concurrency = max(concurrency, DISCOVERY_CONCURRENCY)
-        scan_msg = f"Scanning {len(repos)} {vis_label}repositories for open bot PRs..."
-        with status_spinner(scan_msg, fallback_console=console):
-            discovered = await discover_open_bot_prs(
-                repos,
-                shared_client,
-                settings.bots,
-                concurrency=discovery_concurrency,
-                check_open_prs_fn=_check_open_bot_prs,
-            )
-
-        active_entries: list[tuple[int, str, list[PullRequest]]] = []
-        results_by_idx: dict[int, RepoRunResult] = {}
-        for pos, (r, bot_prs, err_msg, elapsed) in enumerate(discovered):
-            if err_msg is not None:
-                emit_line(console, f"❌ Error scanning repository {r}: {err_msg}", style="error")
-                results_by_idx[pos] = RepoRunResult(
-                    repo=r,
-                    status="failed",
-                    error=err_msg,
-                    duration_seconds=elapsed,
-                )
-            elif not bot_prs:
-                results_by_idx[pos] = RepoRunResult(
-                    repo=r,
-                    status="no_prs",
-                    duration_seconds=elapsed,
-                )
-            else:
-                active_entries.append((pos, r, bot_prs))
-
-        idle_count = sum(1 for res in results_by_idx.values() if res.status == "no_prs")
-        if not active_entries:
-            if not any(res.status == "failed" for res in results_by_idx.values()):
-                emit_line(
-                    console,
-                    f"ℹ️  No open bot PRs found across {len(repos)} {vis_label}repositories.",  # noqa: RUF001
-                    style="info",
-                )
-            ordered_results = [results_by_idx[i] for i in range(len(repos))]
-            render_run_summary(
-                console,
-                owner,
-                ordered_results,
-                visibility=effective_visibility,
-                dry_run=dry_run,
-                duration_seconds=round(time.perf_counter() - scan_started, 3),
-            )
-            return ordered_results
-
-        if idle_count:
-            emit_line(
-                console,
-                (
-                    f"📚 Found {len(active_entries)} {vis_label}repositories with open bot PRs "
-                    f"({idle_count} idle of {len(repos)}) — processing with concurrency={concurrency}."
-                ),
-                style="success",
-            )
-        else:
-            emit_line(
-                console,
-                f"📚 Found {len(active_entries)} {vis_label}repositories to process with concurrency={concurrency}.",
-                style="success",
-            )
-
-        semaphore = asyncio.Semaphore(concurrency)
-        total_active = len(active_entries)
-        idx_width = len(str(total_active))
-
-        async def worker(
-            display_idx: int,
-            orig_pos: int,
-            r: str,
-            bot_prs: list[PullRequest],
-        ) -> tuple[int, RepoRunResult]:
-            progress = f"[{display_idx:>{idx_width}}/{total_active}]"
-            repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
-            async with semaphore:
-                worker_started = time.perf_counter()
-                try:
-                    result = await run_agent_for_repo(
-                        r,
-                        settings,
-                        max_attempts,
-                        quiet_no_prs=True,
-                        progress_prefix=progress,
-                        repo_label=repo_label,
-                        client=shared_client,
-                        prefetched_bot_prs=bot_prs,
-                        **repo_kwargs,
-                    )
-                except Exception as e:
-                    logger.debug("Unhandled error processing repository %s", r, exc_info=True)
-                    err_msg = format_error(e)
-                    emit_line(
-                        console,
-                        f"❌ {progress} Error processing repository {r}: {err_msg}",
-                        style="error",
-                    )
-                    return orig_pos, RepoRunResult(
-                        repo=r,
-                        status="failed",
-                        error=err_msg,
-                        duration_seconds=round(time.perf_counter() - worker_started, 3),
-                    )
-
-                if result.status == "no_prs":
-                    emit_line(console, f"⏭ {progress} {r} — no open bot PRs", style="muted")
-                elif result.status == "failed":
-                    err_suffix = f": {result.error}" if result.error else ""
-                    emit_line(
-                        console,
-                        f"❌ {progress} Failed processing repository: {r}{err_suffix}",
-                        style="error",
-                    )
-                elif result.status == "incomplete":
-                    emit_line(
-                        console,
-                        f"⚠️  {progress} Finished with warnings (incomplete): {r}",
-                        style="warning",
-                    )
-                elif result.used_agent:
-                    emit_line(
-                        console,
-                        f"✅ {progress} Finished processing for repository: {r}",
-                        style="success",
-                    )
-                return orig_pos, result
-
-        completed_active = await asyncio.gather(
-            *(
-                worker(display_idx, orig_pos, r, bot_prs)
-                for display_idx, (orig_pos, r, bot_prs) in enumerate(active_entries, start=1)
-            ),
-        )
-        results_by_idx.update(completed_active)
-        ordered_results = [results_by_idx[i] for i in range(len(repos))]
-        render_run_summary(
-            console,
+        return await run_multi_repo_scan(
             owner,
-            ordered_results,
+            repos,
+            shared_client,
+            settings.bots,
+            concurrency=concurrency,
             visibility=effective_visibility,
             dry_run=dry_run,
-            duration_seconds=round(time.perf_counter() - scan_started, 3),
+            auto_merge=auto_merge,
+            active_console=console,
+            run_repo_fn=lambda r, **kw: run_agent_for_repo(r, settings, max_attempts, **kw),
+            check_open_prs_fn=_check_open_bot_prs,
+            status_spinner_fn=status_spinner,
+            render_summary_fn=render_run_summary,
+            repo_kwargs=repo_kwargs,
         )
-        return ordered_results
     finally:
         await shared_client.close()
 
@@ -957,14 +817,12 @@ def _check_sandbox_requirements(
     no_sandbox: bool,
     srt_settings: str = "",
     check_runtime: bool = True,
-    emit_no_sandbox_warning: bool = True,
 ) -> None:
     check_sandbox_requirements(
         verify_all=verify_all,
         no_sandbox=no_sandbox,
         srt_settings=srt_settings,
         check_runtime=check_runtime,
-        emit_no_sandbox_warning=emit_no_sandbox_warning,
         is_srt_available_fn=is_srt_available,
         is_ripgrep_available_fn=is_ripgrep_available,
     )

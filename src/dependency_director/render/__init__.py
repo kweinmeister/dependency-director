@@ -3,8 +3,10 @@
 from dependency_director.render.base import (
     BANNER_MIN_WIDTH,
     THEME,
+    append_safe_link,
     console,
     emit_line,
+    emit_pr_line,
     err_console,
     format_error,
     render_banner,
@@ -43,6 +45,7 @@ from dependency_director.render.tool_calls import (
 __all__ = [
     "BANNER_MIN_WIDTH",
     "THEME",
+    "append_safe_link",
     "build_diff_preview_panel",
     "build_display_path_prefixes",
     "build_plan_summary_panel",
@@ -50,6 +53,7 @@ __all__ = [
     "build_token_usage_panel",
     "console",
     "emit_line",
+    "emit_pr_line",
     "err_console",
     "format_duration",
     "format_error",

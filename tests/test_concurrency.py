@@ -42,7 +42,6 @@ async def test_get_repositories_filters_forks(github_token: str) -> None:
         {"name": "repo-2", "fork": True},
         {"name": "repo-3", "fork": False},
     ]
-    mock_repos_page2: list[dict[str, Any]] = []
     with patch("httpx.AsyncClient.get") as mock_get:
         mock_user = MagicMock()
         mock_user.status_code = 200
@@ -50,9 +49,6 @@ async def test_get_repositories_filters_forks(github_token: str) -> None:
         mock_response1 = MagicMock()
         mock_response1.status_code = 200
         mock_response1.json.return_value = mock_repos_page1
-        mock_response2 = MagicMock()
-        mock_response2.status_code = 200
-        mock_response2.json.return_value = mock_repos_page2
         mock_get.side_effect = [mock_user, mock_response1]
         repos = await get_repositories(owner="test-owner", token=github_token)
         assert repos == ["test-owner/repo-1", "test-owner/repo-3"]
@@ -698,9 +694,6 @@ async def test_get_repositories_token_caching(github_token: str) -> None:
     mock_repos_response = MagicMock()
     mock_repos_response.status_code = 200
     mock_repos_response.json.return_value = [{"name": "repo-1", "fork": False}]
-    mock_empty = MagicMock()
-    mock_empty.status_code = 200
-    mock_empty.json.return_value = []
     calls: list[Any] = []
 
     def side_effect(url: Any, *_args: Any, **_kwargs: Any) -> Any:
@@ -1963,7 +1956,7 @@ async def test_run_agent_all_repos_idle_prints_concise_summary(
     output = capsys.readouterr().out
     assert "No open bot PRs found across 2 public repositories." in output
     assert "2 scanned, 0 completed, 2 idle, 0 failed" in output
-    assert "0 (fast path only)" in output
+    assert "(fast path only)" not in output
 
 
 @pytest.mark.asyncio
@@ -2028,3 +2021,70 @@ async def test_run_agent_lazy_prereqs_isolate_failure_on_agent_fallback(
     captured = capsys.readouterr()
     assert "GEMINI_API_KEY is required" in captured.err
     assert "2 scanned, 1 completed, 0 idle, 1 failed" in captured.out
+
+
+@pytest.mark.asyncio
+async def test_run_agent_eager_mode_validates_api_keys_even_when_sandbox_validated(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Direct run_agent(..., verify_all=True, sandbox_validated=True) must still validate API keys before GitHub."""
+    settings = make_settings(github_token=github_token, gemini_api_key="")
+    with (
+        patch("dependency_director.main.get_repositories", new_callable=AsyncMock) as mock_get_repos,
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            verify_all=True,
+            settings=settings,
+            sandbox_validated=True,
+        )
+    assert exc_info.value.code == 1
+    assert "GEMINI_API_KEY is required" in capsys.readouterr().err
+    mock_get_repos.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_discover_open_bot_prs_returns_named_records_and_excludes_semaphore_wait() -> None:
+    """discover_open_bot_prs returns RepoDiscovery NamedTuples whose duration excludes semaphore wait."""
+    from dependency_director.scan import RepoDiscovery, discover_open_bot_prs
+
+    clock = [10.0]
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_check(owner: str, repo_name: str, _client: GitHubClient, _bots: Any) -> list[Any]:
+        _ = owner
+        if repo_name == "r1":
+            entered_first.set()
+            await release_first.wait()
+            return []
+        clock[0] += 0.25
+        return []
+
+    async def advance_clock() -> None:
+        await entered_first.wait()
+        clock[0] = 60.0
+        release_first.set()
+
+    mock_client = MagicMock(spec=GitHubClient)
+    with patch("dependency_director.scan.time.perf_counter", side_effect=lambda: clock[0]):
+        discovered, _ = await asyncio.gather(
+            discover_open_bot_prs(
+                ["org/r1", "org/r2"],
+                mock_client,
+                make_settings().bots,
+                concurrency=1,
+                check_open_prs_fn=fake_check,
+            ),
+            advance_clock(),
+        )
+
+    assert all(isinstance(item, RepoDiscovery) for item in discovered)
+    r2 = next(item for item in discovered if item.repo == "org/r2")
+    assert r2.bot_prs == []
+    assert r2.error is None
+    assert r2.duration_seconds == pytest.approx(0.25)

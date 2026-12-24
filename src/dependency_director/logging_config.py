@@ -43,7 +43,7 @@ def configure_logging(level: int = logging.WARNING) -> None:
         setattr(handler, _DD_HANDLER_ATTR, True)
         root_logger.addHandler(handler)
     # Filter stderr output on the handler rather than raising root_logger above
-    # WARNING, so SDK warning records still reach _SdkIssueCollector even under
+    # WARNING, so SDK warning records still reach SdkIssueCollector even under
     # --log-level error while third-party INFO/DEBUG noise stays suppressed.
     handler.setLevel(level)
     root_logger.setLevel(logging.WARNING)
@@ -52,7 +52,7 @@ def configure_logging(level: int = logging.WARNING) -> None:
     logging.getLogger("dependency_director").setLevel(level)
 
 
-class _SdkIssueCollector(logging.Handler):
+class SdkIssueCollector(logging.Handler):
     """Collect warning-or-worse log records emitted by anything but us.
 
     The SDK reports some terminal conditions by logging rather than raising or

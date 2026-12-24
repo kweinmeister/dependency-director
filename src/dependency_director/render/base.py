@@ -4,12 +4,14 @@ import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Final
+from urllib.parse import urlsplit
 
 from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.live import Live
 from rich.rule import Rule
 from rich.spinner import Spinner
+from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme
 
@@ -51,12 +53,47 @@ def strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
+_ASCII_URL_MIN: Final[int] = 0x21
+_ASCII_URL_MAX: Final[int] = 0x7E
+
+
 def safe_https_url(url: str) -> str:
     """Return a sanitized ``https://`` URL safe for OSC-8 terminal links, or ``''``."""
     cleaned = url.strip()
-    if not cleaned.startswith("https://") or any(ch.isspace() or not ch.isprintable() for ch in cleaned):
+    if not cleaned or any(not (_ASCII_URL_MIN <= ord(ch) <= _ASCII_URL_MAX) for ch in cleaned):
+        return ""
+    parsed = urlsplit(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc:
         return ""
     return cleaned
+
+
+def append_safe_link(text: Text, label: str, url: str) -> None:
+    """Append ``label`` to ``text``, applying ``Style(link=...)`` when ``url`` is a safe HTTPS URL."""
+    safe_label = strip_ansi(label)
+    safe_url = safe_https_url(url)
+    if safe_url:
+        text.append(safe_label, style=Style(link=safe_url))
+    else:
+        text.append(safe_label)
+
+
+def emit_pr_line(
+    target_console: Console,
+    prefix: str,
+    pr_number: int,
+    suffix: str,
+    *,
+    html_url: str = "",
+) -> None:
+    """Emit a PR status line with an optional clickable OSC-8 link on ``#<n>``."""
+    if not safe_https_url(html_url):
+        emit_line(target_console, f"{prefix}#{pr_number}{suffix}")
+        return
+    line = Text(strip_ansi(prefix))
+    append_safe_link(line, f"#{pr_number}", html_url)
+    line.append(strip_ansi(suffix))
+    target_console.print(line, markup=False, emoji=False, highlight=False, soft_wrap=True)
 
 
 def emit_line(target_console: Console, message: str, *, style: str | None = None) -> None:

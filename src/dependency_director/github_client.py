@@ -786,11 +786,11 @@ class GitHubClient:
         is_authenticated_user: bool,
     ) -> tuple[bool, str, list[dict[str, Any]]]:
         if is_authenticated_user:
-            url = f"{endpoint_prefix}?affiliation=owner&per_page=100&page={page}"
+            url = f"{endpoint_prefix}?affiliation=owner&per_page={_LIST_PAGE_SIZE}&page={page}"
         elif endpoint_prefix.startswith("https://api.github.com/orgs/"):
-            url = f"{endpoint_prefix}?type=sources&per_page=100&page={page}"
+            url = f"{endpoint_prefix}?type=sources&per_page={_LIST_PAGE_SIZE}&page={page}"
         else:
-            url = f"{endpoint_prefix}?type=owner&per_page=100&page={page}"
+            url = f"{endpoint_prefix}?type=owner&per_page={_LIST_PAGE_SIZE}&page={page}"
 
         try:
             response = await self._send_with_backoff(

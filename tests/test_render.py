@@ -1015,14 +1015,13 @@ def test_configure_logging_idempotent_stderr_and_repo_context(capsys: pytest.Cap
 
 
 def test_configure_logging_error_level_keeps_sdk_warnings_for_collector(capsys: pytest.CaptureFixture[str]) -> None:
-    """Under --log-level error, root WARNING records stay off stderr yet reach _SdkIssueCollector."""
+    """Under --log-level error, root WARNING records stay off stderr yet reach SdkIssueCollector."""
     import logging
 
-    from dependency_director.logging_config import configure_logging
-    from dependency_director.main import _SdkIssueCollector
+    from dependency_director.logging_config import SdkIssueCollector, configure_logging
 
     configure_logging(level=logging.ERROR)
-    collector = _SdkIssueCollector("org/demo")
+    collector = SdkIssueCollector("org/demo")
     root_logger = logging.getLogger()
     root_logger.addHandler(collector)
     try:
@@ -1574,6 +1573,7 @@ def test_build_run_summary_panel_collapses_zero_tokens_and_renders_pr_details() 
             total_usage=TokenUsage(),
             pr_counts=PrCounts(merged=2),
             handled_prs=single_outcome_prs,
+            fast_path_only=True,
         ),
     )
     rendered = console.export_text()
@@ -1610,11 +1610,77 @@ def test_build_run_summary_panel_collapses_zero_tokens_and_renders_pr_details() 
 
 
 def test_safe_https_url_rejects_non_https_and_control_chars() -> None:
-    """safe_https_url allows clean https URLs and rejects unsafe schemes, whitespace, and control chars."""
+    """safe_https_url allows clean HTTPS URLs and rejects unsafe schemes, hostless URLs, and non-ASCII."""
     from dependency_director.render import safe_https_url
 
     assert safe_https_url("https://github.com/org/repo/pull/42") == "https://github.com/org/repo/pull/42"
     assert safe_https_url("http://github.com/org/repo/pull/42") == ""
     assert safe_https_url("javascript:alert(1)") == ""
+    assert safe_https_url("https://") == ""
+    assert safe_https_url("https:///org/repo/pull/42") == ""
+    assert safe_https_url("https://github.com/org/répo/pull/42") == ""
     assert safe_https_url("https://github.com/org/repo\x1b]8;;evil\x07") == ""
     assert safe_https_url("https://github.com/org/repo/pull/42 extra") == ""
+
+
+def test_append_safe_link_uses_rich_style_object() -> None:
+    """append_safe_link attaches a Style(link=...) span without Rich style-DSL string interpolation."""
+    from rich.style import Style
+    from rich.text import Text
+
+    from dependency_director.render import append_safe_link
+
+    text = Text()
+    append_safe_link(text, "#42", "https://github.com/org/repo/pull/42")
+    assert text.plain == "#42"
+    assert len(text.spans) == 1
+    assert isinstance(text.spans[0].style, Style)
+    assert text.spans[0].style.link == "https://github.com/org/repo/pull/42"
+
+    unsafe = Text()
+    append_safe_link(unsafe, "#42", "https://")
+    assert unsafe.plain == "#42"
+    assert unsafe.spans == []
+
+
+def test_build_run_summary_panel_distinguishes_fast_path_only_and_shows_mode() -> None:
+    """Zero-token rows only say '(fast path only)' when fast path ran, and Mode row shows live/auto-merge."""
+    idle_console = _recording_console(80)
+    idle_console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=5,
+            completed=0,
+            incomplete=[],
+            idle=5,
+            failed=[],
+            total_usage=TokenUsage(),
+            auto_merge=False,
+        ),
+    )
+    idle_rendered = idle_console.export_text()
+    assert "Tokens" in idle_rendered
+    assert "(fast path only)" not in idle_rendered
+    assert "Mode" in idle_rendered
+    assert "live · auto-merge: off" in idle_rendered
+    assert all(len(line) <= 80 for line in idle_rendered.splitlines())
+
+    fp_console = _recording_console(80)
+    fp_console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=5,
+            completed=2,
+            incomplete=[],
+            idle=3,
+            failed=[],
+            total_usage=TokenUsage(),
+            fast_path_only=True,
+            dry_run=True,
+            auto_merge=True,
+        ),
+    )
+    fp_rendered = fp_console.export_text()
+    assert "0 (fast path only)" in fp_rendered
+    assert "dry-run · auto-merge: on" in fp_rendered
+    assert all(len(line) <= 80 for line in fp_rendered.splitlines())

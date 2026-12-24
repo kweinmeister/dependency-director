@@ -2,14 +2,12 @@
 
 import asyncio
 import logging
-import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from typing import Literal
 
 import httpx
 from pydantic import ValidationError
 from rich.console import Console
-from rich.text import Text
 
 from dependency_director.config import BotConfig
 from dependency_director.github_client import (
@@ -20,7 +18,7 @@ from dependency_director.github_client import (
 )
 from dependency_director.metrics import PrOutcome
 from dependency_director.render import console as default_console
-from dependency_director.render import emit_line, format_error, render_repo_header, safe_https_url, strip_ansi
+from dependency_director.render import emit_line, emit_pr_line, format_error, render_repo_header
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest
 from dependency_director.tools import (
     MERGE_405_MARKER,
@@ -33,26 +31,6 @@ from dependency_director.tools import (
 
 logger = logging.getLogger(__name__)
 INITIAL_STATUS_CONCURRENCY = 5
-DISCOVERY_CONCURRENCY = 8
-
-
-def _emit_pr_line(
-    active_console: Console,
-    prefix: str,
-    pr_number: int,
-    suffix: str,
-    *,
-    html_url: str = "",
-) -> None:
-    """Emit a fast-path PR status line with an optional clickable OSC-8 link on ``#<n>``."""
-    safe_url = safe_https_url(html_url)
-    if not safe_url:
-        emit_line(active_console, f"{prefix}#{pr_number}{suffix}")
-        return
-    line = Text(strip_ansi(prefix))
-    line.append(f"#{pr_number}", style=f"link {safe_url}")
-    line.append(strip_ansi(suffix))
-    active_console.print(line, markup=False, emoji=False, highlight=False, soft_wrap=True)
 
 
 def is_green_and_clean(ci_status: CiStatus, merge_status: MergeStatus) -> bool:
@@ -83,38 +61,6 @@ async def list_open_bot_prs(
     open_prs = await client.list_open_prs(owner, repo_name)
     allowed_authors = {b.author for b in bots}
     return [pr for pr in open_prs if pr.author in allowed_authors]
-
-
-async def discover_open_bot_prs(
-    repos: Sequence[str],
-    client: GitHubClient,
-    bots: Sequence[BotConfig],
-    *,
-    concurrency: int = DISCOVERY_CONCURRENCY,
-    check_open_prs_fn: Callable[
-        [str, str, GitHubClient, Sequence[BotConfig]],
-        Awaitable[list[PullRequest]],
-    ]
-    | None = None,
-) -> list[tuple[str, list[PullRequest] | None, str | None, float]]:
-    """Concurrently check open bot PRs across repositories using a shared GitHubClient."""
-    semaphore = asyncio.Semaphore(concurrency)
-    probe_fn = check_open_prs_fn or (
-        lambda owner, repo_name, gh, configured_bots: list_open_bot_prs(gh, owner, repo_name, configured_bots)
-    )
-
-    async def _probe(repo: str) -> tuple[str, list[PullRequest] | None, str | None, float]:
-        started = time.perf_counter()
-        async with semaphore:
-            try:
-                owner, repo_name = repo.split("/", 1)
-                bot_prs = await probe_fn(owner, repo_name, client, bots)
-            except Exception as exc:
-                logger.debug("Discovery failed for repository %s", repo, exc_info=True)
-                return repo, None, format_error(exc), round(time.perf_counter() - started, 3)
-            return repo, bot_prs, None, round(time.perf_counter() - started, 3)
-
-    return list(await asyncio.gather(*(_probe(r) for r in repos)))
 
 
 async def check_prs_ci(
@@ -178,11 +124,12 @@ async def _try_rebase_pr(
     active_console: Console,
     *,
     dry_run: bool = False,
+    html_url: str = "",
 ) -> bool:
     """Request a bot rebase and return True when the PR is handled and can be skipped."""
     reason = merge_status.lower()
     if not dry_run:
-        emit_line(active_console, f"  {label_prefix}→ Rebasing #{pr_number} ({reason})")
+        emit_pr_line(active_console, f"  {label_prefix}→ Rebasing ", pr_number, f" ({reason})", html_url=html_url)
     try:
         rebase_result = await rebase_bot_pr(owner, repo_name, pr_number)
     except (
@@ -192,20 +139,42 @@ async def _try_rebase_pr(
         GitHubNotFoundError,
         ValidationError,
     ) as exc:
-        emit_line(
-            active_console, f"  {label_prefix}↪ #{pr_number} rebase failed ({format_error(exc)}); handing to agent."
+        emit_pr_line(
+            active_console,
+            f"  {label_prefix}↪ ",
+            pr_number,
+            f" rebase failed ({format_error(exc)}); handing to agent.",
+            html_url=html_url,
         )
         return False
     if dry_run and rebase_result.startswith("[DRY-RUN]"):
         emit_line(active_console, f"  {label_prefix}→ {rebase_result}")
         return True
     if rebase_result.startswith("Successfully requested rebase"):
-        emit_line(active_console, f"  {label_prefix}⏭ #{pr_number} skipped (rebase requested)")
+        emit_pr_line(
+            active_console,
+            f"  {label_prefix}⏭ ",
+            pr_number,
+            " skipped (rebase requested)",
+            html_url=html_url,
+        )
         return True
     if rebase_result.startswith("Rebase already requested"):
-        emit_line(active_console, f"  {label_prefix}⏭ #{pr_number} skipped (rebase already requested)")
+        emit_pr_line(
+            active_console,
+            f"  {label_prefix}⏭ ",
+            pr_number,
+            " skipped (rebase already requested)",
+            html_url=html_url,
+        )
         return True
-    emit_line(active_console, f"  {label_prefix}↪ #{pr_number} rebase refused; handing to agent.")
+    emit_pr_line(
+        active_console,
+        f"  {label_prefix}↪ ",
+        pr_number,
+        " rebase refused; handing to agent.",
+        html_url=html_url,
+    )
     return False
 
 
@@ -255,6 +224,8 @@ async def _try_recover_405_conflict(
     pr_number: int,
     label_prefix: str,
     active_console: Console,
+    *,
+    html_url: str = "",
 ) -> _Conflict405Recovery:
     """Re-check a PR after GitHub 405 and rebase if a prior merge introduced a conflict.
 
@@ -282,6 +253,7 @@ async def _try_recover_405_conflict(
         rechecked.merge_status,
         label_prefix,
         active_console,
+        html_url=html_url,
     )
     return "rebased" if handled else "fallback_one"
 
@@ -354,9 +326,9 @@ async def try_merge_green_prs_fast_path(
     )
     label_prefix = f"[{repo_label}] " if repo_label else ""
     for pr, _status in green_entries:
-        _emit_pr_line(active_console, f"  {label_prefix}• ", pr.number, f" {pr.title} — GREEN", html_url=pr.html_url)
+        emit_pr_line(active_console, f"  {label_prefix}• ", pr.number, f" {pr.title} — GREEN", html_url=pr.html_url)
     for pr, status in rebase_entries:
-        _emit_pr_line(
+        emit_pr_line(
             active_console,
             f"  {label_prefix}• ",
             pr.number,
@@ -393,9 +365,12 @@ async def try_merge_green_prs_fast_path(
                         status_payload,
                     )
                     # Stop early on timeout/unparseable status to avoid hammering a stalled or failing API.
-                    emit_line(
+                    emit_pr_line(
                         active_console,
-                        f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.",
+                        f"  {label_prefix}↪ ",
+                        pr.number,
+                        " is no longer green/clean; handing remaining PRs to agent.",
+                        html_url=pr.html_url,
                     )
                     return _abort_remaining_from(idx)
                 ci_status, merge_status = parsed.ci_status, parsed.merge_status
@@ -409,6 +384,7 @@ async def try_merge_green_prs_fast_path(
                     merge_status,
                     label_prefix,
                     active_console,
+                    html_url=pr.html_url,
                 )
                 if handled:
                     if outcomes is not None:
@@ -418,12 +394,18 @@ async def try_merge_green_prs_fast_path(
                 continue
 
             if not is_green_and_clean(ci_status, merge_status):
-                emit_line(active_console, f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing to agent.")
+                emit_pr_line(
+                    active_console,
+                    f"  {label_prefix}↪ ",
+                    pr.number,
+                    " is no longer green/clean; handing to agent.",
+                    html_url=pr.html_url,
+                )
                 remaining_nums.add(pr.number)
                 continue
 
         if not dry_run:
-            _emit_pr_line(active_console, f"  {label_prefix}→ Merging ", pr.number, " (green)", html_url=pr.html_url)
+            emit_pr_line(active_console, f"  {label_prefix}→ Merging ", pr.number, " (green)", html_url=pr.html_url)
 
         try:
             merge_result = await merge_bot_pr(owner, repo_name, pr.number)
@@ -435,9 +417,12 @@ async def try_merge_green_prs_fast_path(
             ValidationError,
         ) as exc:
             # Stop early on merge failure to preserve merge-order safety and avoid hammering a failing API.
-            emit_line(
+            emit_pr_line(
                 active_console,
-                f"  {label_prefix}↪ #{pr.number} merge failed ({format_error(exc)}); handing remaining PRs to agent.",
+                f"  {label_prefix}↪ ",
+                pr.number,
+                f" merge failed ({format_error(exc)}); handing remaining PRs to agent.",
+                html_url=pr.html_url,
             )
             return _abort_remaining_from(idx)
         if not dry_run and not merge_result.startswith("Successfully merged"):
@@ -450,6 +435,7 @@ async def try_merge_green_prs_fast_path(
                     pr.number,
                     label_prefix,
                     active_console,
+                    html_url=pr.html_url,
                 )
                 if recovery == "rebased":
                     if outcomes is not None:
@@ -459,9 +445,12 @@ async def try_merge_green_prs_fast_path(
                     remaining_nums.add(pr.number)
                     continue
             # Stop early on unexpected non-merge result to preserve merge-order safety.
-            emit_line(
+            emit_pr_line(
                 active_console,
-                f"  {label_prefix}↪ #{pr.number} could not be merged; handing remaining PRs to agent.",
+                f"  {label_prefix}↪ ",
+                pr.number,
+                " could not be merged; handing remaining PRs to agent.",
+                html_url=pr.html_url,
             )
             return _abort_remaining_from(idx)
 
@@ -473,7 +462,7 @@ async def try_merge_green_prs_fast_path(
             merged_any = True
             if outcomes is not None:
                 outcomes[pr.number] = "merged"
-            _emit_pr_line(active_console, f"  {label_prefix}✓ ", pr.number, " merged", html_url=pr.html_url)
+            emit_pr_line(active_console, f"  {label_prefix}✓ ", pr.number, " merged", html_url=pr.html_url)
 
     for pr, status in rebase_entries:
         handled = await _try_rebase_pr(
@@ -485,6 +474,7 @@ async def try_merge_green_prs_fast_path(
             label_prefix,
             active_console,
             dry_run=dry_run,
+            html_url=pr.html_url,
         )
         if handled:
             if outcomes is not None:

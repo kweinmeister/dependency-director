@@ -10,7 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from dependency_director.metrics import HandledPr, PrCounts, RepoRunResult, TokenUsage
-from dependency_director.render.base import safe_https_url, strip_ansi
+from dependency_director.render.base import append_safe_link, strip_ansi
 from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
 
 _SECONDS_PER_MINUTE = 60
@@ -27,12 +27,7 @@ def _format_handled_prs(owner: str, handled_prs: Sequence[HandledPr]) -> Text:
         if idx:
             text.append(", ")
         repo_label = hp.repo.removeprefix(owner_prefix) if hp.repo.startswith(owner_prefix) else hp.repo
-        label = strip_ansi(f"{repo_label}#{hp.number}")
-        safe_url = safe_https_url(hp.html_url)
-        if safe_url:
-            text.append(label, style=f"link {safe_url}")
-        else:
-            text.append(label)
+        append_safe_link(text, f"{repo_label}#{hp.number}", hp.html_url)
         if multi_outcome:
             text.append(f" ({hp.outcome})", style="muted")
     overflow = len(handled_prs) - len(shown)
@@ -93,6 +88,8 @@ def build_run_summary_panel(
     handled_prs: Sequence[HandledPr] = (),
     visibility: RepoVisibility = "all",
     dry_run: bool = False,
+    auto_merge: bool | None = None,
+    fast_path_only: bool = False,
     duration_seconds: float | None = None,
 ) -> Panel:
     """Build an 80-col-safe rollup summary panel for a multi-repo scan."""
@@ -104,6 +101,10 @@ def build_run_summary_panel(
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold")
     grid.add_column()
+    if auto_merge is not None:
+        mode_label = "dry-run" if dry_run else "live"
+        auto_merge_label = "on" if auto_merge else "off"
+        grid.add_row("Mode", f"{mode_label} · auto-merge: {auto_merge_label}")
     grid.add_row("Repositories", ", ".join(counts))
     effective_pr_counts = pr_counts if pr_counts is not None else PrCounts()
     if effective_pr_counts.total:
@@ -121,7 +122,7 @@ def build_run_summary_panel(
     if handled_prs:
         grid.add_row("Details", _format_handled_prs(owner, handled_prs))
     if total_usage == TokenUsage():
-        grid.add_row("Tokens", "0 (fast path only)")
+        grid.add_row("Tokens", "0 (fast path only)" if fast_path_only else "0")
     else:
         grid.add_row(
             "Tokens",
@@ -159,6 +160,7 @@ def render_run_summary(
     *,
     visibility: RepoVisibility = "all",
     dry_run: bool = False,
+    auto_merge: bool | None = None,
     duration_seconds: float | None = None,
 ) -> None:
     """Print a rollup summary panel after a multi-repo scan completes."""
@@ -167,6 +169,7 @@ def render_run_summary(
     idle = sum(1 for r in results if r.status == "no_prs")
     failed = [r.repo for r in results if r.status == "failed"]
     handled_prs = [hp for r in results for hp in r.handled_prs]
+    fast_path_only = completed > 0 and not failed and not incomplete and not any(r.used_agent for r in results)
 
     target_console.print(
         build_run_summary_panel(
@@ -181,6 +184,8 @@ def render_run_summary(
             handled_prs=handled_prs,
             visibility=visibility,
             dry_run=dry_run,
+            auto_merge=auto_merge,
+            fast_path_only=fast_path_only,
             duration_seconds=duration_seconds,
         ),
     )

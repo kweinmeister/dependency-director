@@ -293,6 +293,27 @@ async def test_github_client_pagination_stops_early_on_partial_page(github_token
 
 
 @pytest.mark.asyncio
+async def test_fetch_repos_page_uses_list_page_size_in_url(github_token: str) -> None:
+    """_fetch_repos_page interpolates _LIST_PAGE_SIZE into per_page so request and stop threshold match."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "owner"}),
+            httpx_mod.Response(200, json=[{"name": "r1", "fork": False}]),
+        ],
+        token=github_token,
+    )
+    try:
+        with patch("dependency_director.github_client._LIST_PAGE_SIZE", 2):
+            repos = await client.get_repositories("owner")
+    finally:
+        await client.close()
+
+    assert repos == ["owner/r1"]
+    repo_req = transport.handle_async_request.call_args_list[1].args[0]
+    assert repo_req.url.params["per_page"] == "2"
+
+
+@pytest.mark.asyncio
 async def test_rebase_api_error_on_comment(mock_client: MagicMock, tools: WriteTools) -> None:
     """Verify PR rebase handles API error during commenting."""
     rebase = tools.rebase_bot_pr
@@ -1950,6 +1971,7 @@ async def test_get_pr_diff_handles_empty_diff(
         "render.stream",
         "render.tool_calls",
         "sandbox",
+        "scan",
         "schemas",
         "target",
         "tools",
