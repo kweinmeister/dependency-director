@@ -1,9 +1,9 @@
 """Deterministic fast path for merging pure-green dependency PRs without invoking the LLM."""
 
 import asyncio
+import logging
 from collections.abc import Sequence
 
-import click
 import httpx
 from pydantic import ValidationError
 from rich.console import Console
@@ -11,10 +11,11 @@ from rich.console import Console
 from dependency_director.config import BotConfig
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.render import console as default_console
-from dependency_director.render import render_repo_header
+from dependency_director.render import emit_line, format_error, render_repo_header
 from dependency_director.schemas import PrStatus, PullRequest
 from dependency_director.tools import ToolFn, _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
 
+logger = logging.getLogger(__name__)
 INITIAL_STATUS_CONCURRENCY = 5
 
 
@@ -71,10 +72,11 @@ async def _try_rebase_pr(
     pr_number: int,
     merge_status: str,
     label_prefix: str,
+    active_console: Console,
 ) -> bool:
     """Request a bot rebase and return True when the PR is handled and can be skipped."""
     reason = merge_status.lower()
-    click.echo(f"  {label_prefix}→ Rebasing #{pr_number} ({reason})")
+    emit_line(active_console, f"  {label_prefix}→ Rebasing #{pr_number} ({reason})")
     try:
         rebase_result = await rebase_bot_pr(owner, repo_name, pr_number)
     except (
@@ -84,15 +86,17 @@ async def _try_rebase_pr(
         GitHubNotFoundError,
         ValidationError,
     ) as exc:
-        click.echo(f"  {label_prefix}↪ #{pr_number} rebase failed ({exc}); handing to agent.")
+        emit_line(
+            active_console, f"  {label_prefix}↪ #{pr_number} rebase failed ({format_error(exc)}); handing to agent."
+        )
         return False
     if rebase_result.startswith("Successfully requested rebase"):
-        click.echo(f"  {label_prefix}⏭ #{pr_number} skipped (rebase requested)")
+        emit_line(active_console, f"  {label_prefix}⏭ #{pr_number} skipped (rebase requested)")
         return True
     if rebase_result.startswith("Rebase already requested"):
-        click.echo(f"  {label_prefix}⏭ #{pr_number} skipped (rebase already requested)")
+        emit_line(active_console, f"  {label_prefix}⏭ #{pr_number} skipped (rebase already requested)")
         return True
-    click.echo(f"  {label_prefix}↪ #{pr_number} rebase refused; handing to agent.")
+    emit_line(active_console, f"  {label_prefix}↪ #{pr_number} rebase refused; handing to agent.")
     return False
 
 
@@ -132,7 +136,7 @@ async def try_merge_green_prs_fast_path(
     )
     label_prefix = f"[{repo_label}] " if repo_label else ""
     for pr in bot_prs:
-        click.echo(f"  {label_prefix}• #{pr.number} {pr.title} — GREEN")
+        emit_line(active_console, f"  {label_prefix}• #{pr.number} {pr.title} — GREEN")
 
     merge_bot_pr = _make_merge_bot_pr(client, bots, dry_run=dry_run)
     rebase_bot_pr = None if dry_run else _make_rebase_bot_pr(client, bots, dry_run=False)
@@ -149,8 +153,16 @@ async def try_merge_green_prs_fast_path(
                 status_payload = await wait_for_ci(owner, repo_name, pr.number)
                 parsed = parse_pr_status(status_payload)
                 if parsed is None:
+                    logger.debug(
+                        "Unparseable PR status payload for %s/%s#%d: %r",
+                        owner,
+                        repo_name,
+                        pr.number,
+                        status_payload,
+                    )
                     # Stop early on timeout/unparseable status to avoid hammering a stalled or failing API.
-                    click.echo(
+                    emit_line(
+                        active_console,
                         f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.",
                     )
                     remaining.extend(bot_prs[idx:])
@@ -158,35 +170,55 @@ async def try_merge_green_prs_fast_path(
                 ci_status, merge_status = parsed.ci_status, parsed.merge_status
 
             if _needs_rebase(ci_status, merge_status):
-                handled = await _try_rebase_pr(rebase_bot_pr, owner, repo_name, pr.number, merge_status, label_prefix)
+                handled = await _try_rebase_pr(
+                    rebase_bot_pr,
+                    owner,
+                    repo_name,
+                    pr.number,
+                    merge_status,
+                    label_prefix,
+                    active_console,
+                )
                 if not handled:
                     remaining.append(pr)
                 continue
 
             if not is_green_and_clean(ci_status, merge_status):
-                click.echo(f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing to agent.")
+                emit_line(active_console, f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing to agent.")
                 remaining.append(pr)
                 continue
 
         if not dry_run:
-            click.echo(f"  {label_prefix}→ Merging #{pr.number} (green)")
+            emit_line(active_console, f"  {label_prefix}→ Merging #{pr.number} (green)")
 
         try:
             merge_result = await merge_bot_pr(owner, repo_name, pr.number)
-        except (httpx.HTTPStatusError, PermissionError, GitHubNotFoundError) as exc:
+        except (
+            httpx.HTTPStatusError,
+            httpx.RequestError,
+            PermissionError,
+            GitHubNotFoundError,
+            ValidationError,
+        ) as exc:
             # Stop early on merge failure to preserve merge-order safety and avoid hammering a failing API.
-            click.echo(f"  {label_prefix}↪ #{pr.number} merge failed ({exc}); handing remaining PRs to agent.")
+            emit_line(
+                active_console,
+                f"  {label_prefix}↪ #{pr.number} merge failed ({format_error(exc)}); handing remaining PRs to agent.",
+            )
             remaining.extend(bot_prs[idx:])
             return remaining
         if not dry_run and not merge_result.startswith("Successfully merged"):
             # Stop early on unexpected non-merge result to preserve merge-order safety.
-            click.echo(f"  {label_prefix}↪ #{pr.number} could not be merged; handing remaining PRs to agent.")
+            emit_line(
+                active_console,
+                f"  {label_prefix}↪ #{pr.number} could not be merged; handing remaining PRs to agent.",
+            )
             remaining.extend(bot_prs[idx:])
             return remaining
 
         if dry_run:
-            click.echo(f"  {label_prefix}→ {merge_result}")
+            emit_line(active_console, f"  {label_prefix}→ {merge_result}")
         else:
-            click.echo(f"  {label_prefix}✓ #{pr.number} merged")
+            emit_line(active_console, f"  {label_prefix}✓ #{pr.number} merged")
 
     return remaining

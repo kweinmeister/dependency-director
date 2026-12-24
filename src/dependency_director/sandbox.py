@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shlex
 import subprocess
@@ -31,6 +32,8 @@ from dependency_director.config import (
     OutputLimits,
 )
 from dependency_director.schemas import SrtSettings
+
+logger = logging.getLogger(__name__)
 
 
 class CommandResult(NamedTuple):
@@ -832,6 +835,7 @@ class SandboxedCommandRunner:
                 stdout, stderr = await asyncio.wait_for(comm_coro, timeout=self.cfg.command_timeout)
             except TimeoutError:
                 comm_coro.close()
+                logger.warning("Sandboxed command timed out after %ds", self.cfg.command_timeout)
                 with contextlib.suppress(Exception):
                     process.kill()
                 await process.wait()
@@ -891,10 +895,13 @@ def create_run_command_tool(
 
     except FileNotFoundError:
         init_error = f"Error: Sandbox settings file not found at {base_path}."
+        logger.warning("%s", init_error)
     except json.JSONDecodeError:
         init_error = f"Error: Sandbox settings file at {base_path} is not valid JSON."
+        logger.warning("%s", init_error)
     except ValidationError as e:
         init_error = f"Error: Sandbox settings file at {base_path} failed schema validation: {e}"
+        logger.warning("%s", init_error)
 
     runner = SandboxedCommandRunner(
         config=SandboxConfig(
@@ -942,7 +949,8 @@ def is_srt_available() -> bool:
             timeout=10,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError, TimeoutError):
+    except (OSError, subprocess.SubprocessError, TimeoutError) as exc:
+        logger.debug("srt availability probe failed: %s", type(exc).__name__)
         return False
     else:
         return res.returncode == 0
@@ -957,7 +965,8 @@ def is_ripgrep_available() -> bool:
             stderr=subprocess.DEVNULL,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("ripgrep availability probe failed: %s", type(exc).__name__)
         return False
     else:
         return res.returncode == 0

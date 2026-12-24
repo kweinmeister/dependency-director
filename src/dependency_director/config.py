@@ -8,7 +8,7 @@ from typing import Annotated, Any, NamedTuple, get_args
 
 from google.antigravity import types
 from google.antigravity.hooks import policy
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dependency_director.argv import is_git_push_argv
@@ -368,3 +368,13 @@ def get_dry_run_policies() -> list[Any]:
             name="dry_run_block_push_sandboxed",
         ),
     ]
+
+
+def format_validation_error(exc: ValidationError) -> str:
+    """Format a Pydantic ValidationError into concise, user-facing lines without input values."""
+    lines = ["❌ Invalid configuration:"]
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        msg = err.get("msg", "Invalid value")
+        lines.append(f"  • {loc}: {msg}" if loc else f"  • {msg}")
+    return "\n".join(lines)

@@ -859,3 +859,132 @@ def test_cli_concurrency_rejects_non_positive_values(bad_concurrency: str) -> No
     assert result.exit_code == 2
     mock_run_plan.assert_not_awaited()
     mock_run_agent.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("flag", "bad_value"),
+    [
+        ("--max-attempts", "0"),
+        ("--max-attempts", "-1"),
+        ("--review-wait", "-1"),
+    ],
+)
+def test_cli_numeric_flags_reject_out_of_range_values(flag: str, bad_value: str) -> None:
+    """Reject out-of-range --max-attempts (<1) and --review-wait (<0) before running."""
+    with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent:
+        result = CliRunner().invoke(cli, ["owner", flag, bad_value])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    mock_run_agent.assert_not_awaited()
+
+
+def test_cli_invalid_target_fails_fast_without_banner_or_srt() -> None:
+    """Invalid targets exit 2 on stderr with empty stdout (no banner) and skip srt checks."""
+    with (
+        patch("dependency_director.main.is_srt_available") as mock_srt,
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent,
+    ):
+        result = CliRunner().invoke(cli, ["owner/bad$repo"])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Invalid target" in result.stderr
+    mock_srt.assert_not_called()
+    mock_run_agent.assert_not_awaited()
+
+
+def test_cli_plan_formats_settings_validation_error_cleanly() -> None:
+    """Invalid Settings under --plan prints a concise error on stderr without leaking input values."""
+    from pydantic import ValidationError
+
+    secret_input = "super-secret-invalid-token-value"
+    err = ValidationError.from_exception_data(
+        "Settings",
+        [{"type": "greater_than_equal", "loc": ("concurrency",), "input": secret_input, "ctx": {"ge": 1}}],
+    )
+    with patch("dependency_director.cli.Settings", side_effect=err):
+        result = CliRunner().invoke(cli, ["owner", "--plan"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Invalid configuration" in result.stderr
+    assert "concurrency" in result.stderr
+    assert secret_input not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_cli_default_formats_settings_validation_error_cleanly() -> None:
+    """Invalid Settings in load_and_validate_settings prints concisely on stderr and exits 1."""
+    from pydantic import ValidationError
+
+    err = ValidationError.from_exception_data(
+        "Settings",
+        [{"type": "greater_than_equal", "loc": ("max_fix_attempts",), "input": 0, "ctx": {"ge": 1}}],
+    )
+    with patch("dependency_director.main.Settings", side_effect=err):
+        result = CliRunner().invoke(cli, ["owner"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "Invalid configuration" in result.stderr
+    assert "max_fix_attempts" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("blank_target", ["", "   "])
+@pytest.mark.parametrize("extra_args", [[], ["--plan"]])
+def test_cli_explicit_blank_target_fails_fast_without_banner(
+    blank_target: str,
+    extra_args: list[str],
+) -> None:
+    """Explicit empty or whitespace target fails fast with exit 2 and empty stdout."""
+    with (
+        patch("dependency_director.cli.Settings") as mock_plan_settings,
+        patch("dependency_director.main.load_and_validate_settings") as mock_load_settings,
+    ):
+        result = CliRunner().invoke(cli, [blank_target, *extra_args])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Invalid target" in result.stderr
+    mock_plan_settings.assert_not_called()
+    mock_load_settings.assert_not_called()
+
+
+def test_cli_plan_validates_explicit_target_before_settings() -> None:
+    """Invalid explicit target under --plan exits 2 before loading Settings."""
+    with patch("dependency_director.cli.Settings") as mock_plan_settings:
+        result = CliRunner().invoke(cli, ["owner/bad$repo", "--plan"])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Invalid target" in result.stderr
+    mock_plan_settings.assert_not_called()
+
+
+def test_run_async_keyboard_interrupt_exits_130_on_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    """_run_async writes KeyboardInterrupt message to stderr with empty stdout and exit code 130."""
+    from dependency_director.cli import _run_async
+
+    async def boom() -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(SystemExit) as exc_info:
+        _run_async(boom())
+    assert exc_info.value.code == 130
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "interrupted by user" in captured.err
+
+
+def test_resolve_target_validates_identifiers_and_strips_default_owner() -> None:
+    """resolve_target chains ValueError into UsageError and ignores whitespace DEPDIRECTOR_OWNER."""
+    import click
+
+    from dependency_director.target import resolve_target
+
+    with pytest.raises(click.UsageError, match="No target specified"):
+        resolve_target(None, "   ")
+
+    with pytest.raises(click.UsageError, match="Invalid target") as exc_info:
+        resolve_target("owner/bad$repo", None)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+
+    with pytest.raises(click.UsageError, match="Invalid target") as exc_info_owner:
+        resolve_target(None, "bad owner")
+    assert isinstance(exc_info_owner.value.__cause__, ValueError)

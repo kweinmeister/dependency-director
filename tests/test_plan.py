@@ -209,7 +209,7 @@ async def test_run_plan_missing_token_warns_and_continues_for_public_or_all(
         report = await run_plan("owner", concurrency=1, settings=settings)
 
     assert report.repos == []
-    assert "GITHUB_TOKEN is not set" in capsys.readouterr().out
+    assert "GITHUB_TOKEN is not set" in capsys.readouterr().err
     client.get_repositories.assert_awaited_once_with("owner", visibility=visibility)
     client.close.assert_awaited_once()
 
@@ -380,12 +380,17 @@ async def test_run_plan_owner_scan_no_repos_and_fetch_error(
     assert "No active repositories found for owner 'org'" in capsys.readouterr().out
 
     client.get_repositories = AsyncMock(side_effect=RuntimeError("API down"))
+    capsys.readouterr()
     with (
         patch("dependency_director.plan.GitHubClient", return_value=client),
         pytest.raises(SystemExit) as exc_info,
     ):
         await run_plan("org", concurrency=1, settings=make_settings(gemini_api_key=""))
     assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Failed to fetch repositories for owner 'org'" in captured.err
+    assert "API down" in captured.err
+    assert "Failed to fetch repositories" not in captured.out
     assert client.close.await_count == 2
 
 
@@ -399,3 +404,15 @@ async def test_run_plan_rejects_non_positive_concurrency(bad_concurrency: int) -
     ):
         await run_plan("owner", concurrency=bad_concurrency, settings=make_settings(gemini_api_key=""))
     mock_client_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_plan_repo_resets_current_repo_context() -> None:
+    """current_repo ContextVar is restored after plan_repo finishes."""
+    from dependency_director.logging_config import current_repo
+
+    client = _make_mock_client()
+    client.list_open_prs = AsyncMock(return_value=[])
+    assert current_repo.get() == ""
+    await plan_repo("owner/repo", client, DEFAULT_BOTS, quiet_no_prs=True)
+    assert current_repo.get() == ""

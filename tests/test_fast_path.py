@@ -831,3 +831,26 @@ async def test_fast_path_auth_error_propagates() -> None:
             DEFAULT_BOTS,
             dry_run=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_fast_path_merge_request_error_uses_format_error_and_hands_off() -> None:
+    """Empty-message httpx.ReadTimeout during merge hands off to agent with class name."""
+    prs = [_make_pr(1)]
+    client = _make_mock_client()
+    client.merge_pr = AsyncMock(side_effect=httpx.ReadTimeout(""))
+    buf_console = Console(width=120, record=True, no_color=True, highlight=False)
+
+    with patch("dependency_director.fast_path._check_ci", AsyncMock(return_value=_status_tuple(1))):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            console=buf_console,
+        )
+
+    assert remaining == prs
+    assert "merge failed (ReadTimeout)" in buf_console.export_text()

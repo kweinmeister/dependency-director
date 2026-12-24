@@ -1568,8 +1568,9 @@ async def test_run_agent_missing_token_fails_fast_for_non_public_visibility(
             sandbox_validated=True,
         )
     assert exc_info.value.code == 1
-    output = capsys.readouterr().out
-    assert f"GITHUB_TOKEN is required when filtering for '{visibility}' repositories" in output
+    captured = capsys.readouterr()
+    assert f"GITHUB_TOKEN is required when filtering for '{visibility}' repositories" in captured.err
+    assert captured.out == ""
 
 
 @pytest.mark.asyncio
@@ -1593,7 +1594,7 @@ async def test_run_agent_missing_token_warns_for_all_and_public(
         sandbox_validated=True,
     )
     mock_get_repos.assert_called_once_with("test-owner", "", visibility=visibility)
-    assert "GITHUB_TOKEN is not set" in capsys.readouterr().out
+    assert "GITHUB_TOKEN is not set" in capsys.readouterr().err
 
 
 @pytest.mark.asyncio
@@ -1638,3 +1639,56 @@ async def test_run_agent_single_repo_runs_on_visibility_match(
         sandbox_validated=True,
     )
     mock_run_repo.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_concurrency", [0, -1])
+async def test_run_agent_rejects_non_positive_concurrency(bad_concurrency: int) -> None:
+    """run_agent fails fast when concurrency < 1."""
+    with pytest.raises(ValueError, match="concurrency must be >= 1"):
+        await run_agent(
+            "test-owner",
+            concurrency=bad_concurrency,
+            max_attempts=3,
+            settings=make_settings(),
+            sandbox_validated=True,
+        )
+
+
+@pytest.mark.asyncio
+@patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock)
+@patch("dependency_director.main._validate_repo_accessibility", new_callable=AsyncMock)
+async def test_run_agent_single_repo_unhandled_error_exits_cleanly(
+    mock_validate_repo: MagicMock,
+    mock_run_repo: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unhandled error in single-repo run_agent prints concisely on stderr and exits 1."""
+    mock_validate_repo.return_value = RepositoryPayload.model_validate({"name": "repo", "visibility": "public"})
+    mock_run_repo.side_effect = RuntimeError("boom")
+    with pytest.raises(SystemExit) as exc_info:
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            repo="test-owner/repo",
+            settings=make_settings(),
+            sandbox_validated=True,
+        )
+    assert exc_info.value.code == 1
+    assert "RuntimeError: boom" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_resets_current_repo_context(
+    mock_agent_class: MagicMock,
+    github_token: str,
+) -> None:
+    """current_repo ContextVar is restored after run_agent_for_repo completes."""
+    from dependency_director.logging_config import current_repo
+
+    _ = mock_agent_class
+    assert current_repo.get() == ""
+    settings = make_settings(github_token=github_token, gemini_api_key="placeholder-key")
+    await run_agent_for_repo(repo="test-owner/test-repo", settings=settings, max_attempts=1, dry_run=True)
+    assert current_repo.get() == ""

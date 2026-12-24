@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import logging
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from pathlib import Path
 from typing import Any
@@ -139,8 +140,30 @@ def reset_rich_console(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep Rich console output uncolored and width-stable across terminal environments."""
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.delenv("TTY_COMPATIBLE", raising=False)
-    monkeypatch.setattr("dependency_director.main.console._color_system", None)
-    monkeypatch.setattr("dependency_director.main.console._width", 120)
+    monkeypatch.setattr("dependency_director.render.base.console._color_system", None)
+    monkeypatch.setattr("dependency_director.render.base.console._width", 120)
+    monkeypatch.setattr("dependency_director.render.base.err_console._color_system", None)
+    monkeypatch.setattr("dependency_director.render.base.err_console._width", 120)
+
+
+@pytest.fixture(autouse=True)
+def reset_logging() -> Generator[None]:
+    """Isolate root and dependency_director logger state across tests."""
+    root_logger = logging.getLogger()
+    dd_logger = logging.getLogger("dependency_director")
+    saved_root_level = root_logger.level
+    saved_dd_level = dd_logger.level
+    for handler in list(root_logger.handlers):
+        if getattr(handler, "_dd_handler", False):
+            root_logger.removeHandler(handler)
+    try:
+        yield
+    finally:
+        for handler in list(root_logger.handlers):
+            if getattr(handler, "_dd_handler", False):
+                root_logger.removeHandler(handler)
+        root_logger.setLevel(saved_root_level)
+        dd_logger.setLevel(saved_dd_level)
 
 
 @pytest.fixture(autouse=True)
