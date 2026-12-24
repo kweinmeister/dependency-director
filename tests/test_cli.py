@@ -1334,10 +1334,33 @@ def test_cli_output_validation_errors(args: list[str], expected_error: str) -> N
     mock_plan.assert_not_awaited()
 
 
-def test_cli_plan_output_to_file_writes_json_and_keeps_transcript(tmp_path: Path) -> None:
-    """--plan -o PATH prints human transcript + confirmation and writes indented UTF-8 JSON."""
+@pytest.mark.parametrize(
+    ("extra_repos", "expected_exit_code"),
+    [
+        ([], 0),
+        (
+            [
+                RepoPlan(
+                    repo="my-org/boom",
+                    status="failed",
+                    error="RuntimeError: boom",
+                    duration_seconds=0.11,
+                ),
+            ],
+            1,
+        ),
+    ],
+    ids=["success", "partial-failure"],
+)
+def test_cli_plan_output_to_file_writes_json_and_keeps_transcript(
+    tmp_path: Path,
+    extra_repos: list[RepoPlan],
+    expected_exit_code: int,
+) -> None:
+    """--plan -o PATH prints transcript + confirmation and persists indented UTF-8 JSON even on failure."""
     out_file = tmp_path / "nested" / "report.json"
-    sample_report = _make_sample_plan_report()
+    base_report = _make_sample_plan_report()
+    sample_report = base_report.model_copy(update={"repos": [*base_report.repos, *extra_repos]})
     settings = make_settings(gemini_api_key="", github_token="placeholder")
     with (
         patch("dependency_director.cli.Settings", return_value=settings),
@@ -1345,7 +1368,7 @@ def test_cli_plan_output_to_file_writes_json_and_keeps_transcript(tmp_path: Path
     ):
         result = CliRunner().invoke(cli, ["my-org", "--plan", "-o", str(out_file)])
 
-    assert result.exit_code == 0
+    assert result.exit_code == expected_exit_code
     assert "Autonomous Dependency Triage Agent" in result.stdout
     assert f"Wrote plan report to {out_file}" in result.stdout
     raw = out_file.read_text(encoding="utf-8")
