@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 import shlex
@@ -870,10 +869,7 @@ def create_run_command_tool(
 
     base_path = srt_settings_path or DEFAULT_SRT_SETTINGS_PATH
     try:
-        with Path(base_path).open() as f:
-            raw_srt_config = json.load(f)
-
-        srt_config = SrtSettings.model_validate(raw_srt_config)
+        srt_config = SrtSettings.model_validate_json(Path(base_path).read_bytes())
         srt_config.filesystem.allowGitConfig = False
 
         for path in (workspace_dir, cache_dir):
@@ -896,11 +892,11 @@ def create_run_command_tool(
     except FileNotFoundError:
         init_error = f"Error: Sandbox settings file not found at {base_path}."
         logger.warning("%s", init_error)
-    except json.JSONDecodeError:
-        init_error = f"Error: Sandbox settings file at {base_path} is not valid JSON."
-        logger.warning("%s", init_error)
     except ValidationError as e:
-        init_error = f"Error: Sandbox settings file at {base_path} failed schema validation: {e}"
+        if any(err["type"] == "json_invalid" for err in e.errors()):
+            init_error = f"Error: Sandbox settings file at {base_path} is not valid JSON."
+        else:
+            init_error = f"Error: Sandbox settings file at {base_path} failed schema validation: {e}"
         logger.warning("%s", init_error)
 
     runner = SandboxedCommandRunner(

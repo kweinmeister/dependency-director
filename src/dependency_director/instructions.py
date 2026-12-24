@@ -1,5 +1,7 @@
 """System instruction generation for the dependency-director agent."""
 
+from collections.abc import Sequence
+
 from google.antigravity import types
 
 from dependency_director.config import DEFAULT_BOTS, BotConfig
@@ -14,7 +16,7 @@ def get_system_instructions(
     standalone_fix: bool = False,
     fix_base: bool = False,
     review_wait: int = 0,
-    bots: list[BotConfig] = DEFAULT_BOTS,
+    bots: Sequence[BotConfig] = DEFAULT_BOTS,
     no_sandbox: bool = False,
 ) -> types.TemplatedSystemInstructions:
     """Generate system instructions for the dependency-director agent.

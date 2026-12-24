@@ -112,7 +112,10 @@ async def _maybe_render_dry_run_diff(
             repo,
             bot_prs,
             stat_width=stat_width,
-            redact_secrets=(settings.github_token, settings.gemini_api_key),
+            redact_secrets=(
+                settings.github_token.get_secret_value(),
+                settings.gemini_api_key.get_secret_value(),
+            ),
             use_sandbox=True,
         )
         if preview is not None:
@@ -125,7 +128,7 @@ async def _check_open_bot_prs(
     owner: str,
     repo_name: str,
     client: GitHubClient,
-    bots: list[BotConfig],
+    bots: Sequence[BotConfig],
 ) -> list[PullRequest]:
     return await list_open_bot_prs(client, owner, repo_name, bots)
 
@@ -277,7 +280,7 @@ async def _prepare_agent_environment(
             run_command = create_run_command_tool(
                 workspace_tmp,
                 srt_settings_path=settings.srt_settings,
-                github_token=settings.github_token,
+                github_token=settings.github_token.get_secret_value(),
                 command_timeout=settings.command_timeout,
                 output_limits=settings.output_limits,
                 cache_dir=settings.cache_dir,
@@ -341,7 +344,7 @@ async def run_agent_for_repo(
     bot_prs: list[PullRequest] = []
     run_command: Any | None = None
     try:
-        client = GitHubClient(token=settings.github_token)
+        client = GitHubClient(token=settings.github_token.get_secret_value())
         tools = create_agent_tools(
             client=client,
             bots=settings.bots,
@@ -551,7 +554,9 @@ async def run_agent_for_repo(
 
 def check_api_keys(settings: Settings) -> None:
     if settings.vertex:
-        if not settings.gemini_api_key and not (settings.google_cloud_project and settings.google_cloud_location):
+        if not settings.gemini_api_key.get_secret_value() and not (
+            settings.google_cloud_project and settings.google_cloud_location
+        ):
             emit_line(
                 err_console,
                 "❌ Vertex AI mode requires GOOGLE_CLOUD_PROJECT and "
@@ -559,7 +564,7 @@ def check_api_keys(settings: Settings) -> None:
                 style="bold red",
             )
             sys.exit(1)
-    elif not settings.gemini_api_key:
+    elif not settings.gemini_api_key.get_secret_value():
         emit_line(
             err_console,
             "❌ GEMINI_API_KEY is required. Get one at "
@@ -629,7 +634,7 @@ async def run_agent(
 
     effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
 
-    check_github_token(settings.github_token, effective_visibility)
+    check_github_token(settings.github_token.get_secret_value(), effective_visibility)
     emit_line(console, "⚙️  Initializing dependency-director configuration...", style="cyan")
 
     # Built once: the single-repo and per-owner paths must not be able to
@@ -653,7 +658,7 @@ async def run_agent(
             f"📦 Restricting triage run to repository: {repo}",
             style="bold magenta",
         )
-        repo_info = await _validate_repo_accessibility(repo, settings.github_token)
+        repo_info = await _validate_repo_accessibility(repo, settings.github_token.get_secret_value())
         if not check_repo_visibility(repo, repo_info, effective_visibility, console=console):
             return
 
@@ -676,7 +681,11 @@ async def run_agent(
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
         emit_line(console, f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", style="cyan")
         try:
-            repos = await get_repositories(owner, settings.github_token, visibility=effective_visibility)
+            repos = await get_repositories(
+                owner,
+                settings.github_token.get_secret_value(),
+                visibility=effective_visibility,
+            )
         except Exception as e:  # noqa: BLE001
             emit_line(
                 err_console,

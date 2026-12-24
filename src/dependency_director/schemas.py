@@ -15,12 +15,11 @@ Raw diffs, file contents, and job logs are deliberately absent. They are
 strings with no schema, and validating them would be ceremony.
 """
 
-import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SerializeAsAny, TypeAdapter, model_validator
 
 # Sorts oldest so a run with a missing or malformed timestamp loses ties
 # rather than being mistaken for the most recent attempt.
@@ -40,13 +39,13 @@ def to_aware_utc(value: object) -> datetime:
     orders them wrongly, so they are normalised here once.
     """
     if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=UTC)
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
     if isinstance(value, str) and value:
         try:
             parsed = datetime.fromisoformat(value)
         except ValueError:
             return _OLDEST
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
     return _OLDEST
 
 
@@ -55,15 +54,31 @@ def _empty_if_none(value: object) -> object:
     return "" if value is None else value
 
 
+def _default_main_if_blank(value: object) -> object:
+    """Return 'main' when GitHub sends explicit null or an empty default branch."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "main"
+    return value
+
+
 UtcTimestamp = Annotated[datetime, BeforeValidator(to_aware_utc)]
 NonNullStr = Annotated[str, BeforeValidator(_empty_if_none)]
+DefaultBranchStr = Annotated[str, BeforeValidator(_default_main_if_blank)]
 RepoVisibility = Literal["all", "public", "private", "internal"]
+CiStatus = Literal["GREEN", "RED", "PENDING", "NONE"]
+MergeStatus = Literal["CLEAN", "CONFLICT", "BEHIND", "BLOCKED", "UNKNOWN"]
 
 
 class _Inbound(BaseModel):
-    """Base for payloads GitHub owns: read our slice, ignore the rest."""
+    """Base for payloads GitHub owns: immutable, read our slice, ignore the rest."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+class _Outbound(BaseModel):
+    """Base for pure agent-facing outbound payloads: immutable and strictly shaped."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 # --- Inbound: pull requests ---
@@ -159,7 +174,7 @@ class CheckRun(_Inbound):
     """One check run reported through the modern checks API."""
 
     id: int = 0
-    name: str = ""
+    name: NonNullStr = ""
     status: str | None = None
     conclusion: str | None = None
     started_at: UtcTimestamp = _OLDEST
@@ -190,7 +205,7 @@ class WorkflowRun(_Inbound):
     """One GitHub Actions workflow run on a commit."""
 
     id: int = 0
-    name: str = ""
+    name: NonNullStr = ""
     status: str | None = None
     conclusion: str | None = None
     run_attempt: int = 1
@@ -206,7 +221,7 @@ class WorkflowRunsResponse(_Inbound):
 class WorkflowStep(_Inbound):
     """One step within a workflow job."""
 
-    name: str = ""
+    name: NonNullStr = ""
     conclusion: str | None = None
     number: int = 0
 
@@ -215,7 +230,7 @@ class WorkflowJob(_Inbound):
     """One job within a workflow run."""
 
     id: int = 0
-    name: str = ""
+    name: NonNullStr = ""
     conclusion: str | None = None
     steps: list[WorkflowStep] = Field(default_factory=list)
 
@@ -232,8 +247,8 @@ class WorkflowJobsResponse(_Inbound):
 class GitCommitAuthor(_Inbound):
     """The Git-level author metadata inside a commit payload."""
 
-    name: str = ""
-    date: str = ""
+    name: NonNullStr = ""
+    date: NonNullStr = ""
 
 
 class GitCommitPayload(_Inbound):
@@ -285,7 +300,7 @@ class RepositoryPayload(_Inbound):
     """One repository entry from ``/repos/{o}/{r}``, ``/user/repos``, ``/users/{o}/repos``, or ``/orgs/{o}/repos``."""
 
     name: str = ""
-    default_branch: NonNullStr = "main"
+    default_branch: DefaultBranchStr = "main"
     fork: bool = False
     archived: bool = False
     disabled: bool = False
@@ -296,7 +311,7 @@ class RepositoryPayload(_Inbound):
     def _resolve_visibility(self) -> Self:
         """Normalize visibility at parse time, falling back to the legacy ``private`` bool."""
         normalized = self.visibility.strip().lower()
-        self.visibility = normalized or ("private" if self.private else "public")
+        object.__setattr__(self, "visibility", normalized or ("private" if self.private else "public"))
         return self
 
     def matches_visibility(self, visibility: RepoVisibility) -> bool:
@@ -305,6 +320,16 @@ class RepositoryPayload(_Inbound):
 
 
 # --- Sandbox configuration boundary (srt-settings.json) ---
+
+
+class SrtNetworkConfig(BaseModel):
+    """Network section of an ``srt-settings.json`` configuration file."""
+
+    model_config = ConfigDict(extra="allow")
+
+    allowedDomains: list[str] = Field(default_factory=list)
+    deniedDomains: list[str] = Field(default_factory=list)
+    deniedDomainReasons: dict[str, str] = Field(default_factory=dict)
 
 
 class SrtFilesystemConfig(BaseModel):
@@ -332,14 +357,16 @@ class SrtSettings(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
+    network: SrtNetworkConfig = Field(default_factory=SrtNetworkConfig)
     filesystem: SrtFilesystemConfig = Field(default_factory=SrtFilesystemConfig)
     git: SrtGitConfig = Field(default_factory=SrtGitConfig)
+    enableWeakerNetworkIsolation: bool = False
 
 
 # --- Outbound: the JSON the agent is instructed to read ---
 
 
-class CheckSummary(BaseModel):
+class CheckSummary(_Outbound):
     """One check, reduced to the three fields the agent compares on."""
 
     name: str
@@ -347,7 +374,7 @@ class CheckSummary(BaseModel):
     conclusion: str | None = None
 
 
-class BotPrSummary(BaseModel):
+class BotPrSummary(_Outbound):
     """A dependency-bot pull request as the agent first sees it.
 
     ``base_ref`` is here so the agent can check the branch this PR actually
@@ -364,7 +391,7 @@ class BotPrSummary(BaseModel):
     head_ref: str
 
 
-class BotPrList(BaseModel):
+class BotPrList(_Outbound):
     """The reply to ``list_bot_prs``."""
 
     bot_prs: list[BotPrSummary]
@@ -390,7 +417,7 @@ class BotPrList(BaseModel):
 PlannedAction = Literal["merge", "verify", "rebase", "fix", "wait", "blocked"]
 
 
-class PlannedPr(BaseModel):
+class PlannedPr(_Outbound):
     """One open dependency-bot PR and its planned triage action in ``--plan`` mode."""
 
     number: int
@@ -398,12 +425,12 @@ class PlannedPr(BaseModel):
     author: str
     head_sha: str
     base_ref: str
-    ci_status: str
-    merge_status: str
+    ci_status: CiStatus
+    merge_status: MergeStatus
     action: PlannedAction
 
 
-class RepoPlan(BaseModel):
+class RepoPlan(_Outbound):
     """Read-only triage plan for a single repository."""
 
     repo: str
@@ -412,7 +439,7 @@ class RepoPlan(BaseModel):
     error: str = ""
 
 
-class PlanReport(BaseModel):
+class PlanReport(_Outbound):
     """Serializable report backing ``--plan`` mode terminal output."""
 
     target: str
@@ -420,7 +447,7 @@ class PlanReport(BaseModel):
     repos: list[RepoPlan] = Field(default_factory=list)
 
 
-class DiffSection(BaseModel):
+class DiffSection(_Outbound):
     """Shared stat, patch, lockfile, and truncation fields for diff preview sections."""
 
     stat: str = ""
@@ -447,7 +474,7 @@ class UncommittedDiffPreview(DiffSection):
     untracked_files: list[str] = Field(default_factory=list)
 
 
-class WorkspaceDiffPreview(BaseModel):
+class WorkspaceDiffPreview(_Outbound):
     """All local edits extracted from a temporary workspace before ``--dry-run`` cleanup."""
 
     repo: str
@@ -460,7 +487,7 @@ class WorkspaceDiffPreview(BaseModel):
         return not self.branches and self.uncommitted is None
 
 
-class OpenPrSummary(BaseModel):
+class OpenPrSummary(_Outbound):
     """The reply to ``find_open_pr_for_branch`` when a branch already has a PR.
 
     ``html_url`` is here because the agent's job on finding one is to report it
@@ -473,15 +500,15 @@ class OpenPrSummary(BaseModel):
     base_ref: str
 
 
-class BranchCiStatus(BaseModel):
+class BranchCiStatus(_Outbound):
     """The reply to ``get_branch_ci_status``."""
 
     branch: str
-    ci_status: str
+    ci_status: CiStatus
     checks: list[CheckSummary]
 
 
-class PrStatus(BaseModel):
+class PrStatus(_Outbound):
     """The reply to ``get_pr_status`` and ``wait_for_ci``."""
 
     pr_number: int
@@ -491,12 +518,12 @@ class PrStatus(BaseModel):
     base_ref: str
     mergeable: bool | None
     mergeable_state: str | None
-    ci_status: str
-    merge_status: str
+    ci_status: CiStatus
+    merge_status: MergeStatus
     checks: list[CheckSummary]
 
 
-class ChangedFile(BaseModel):
+class ChangedFile(_Outbound):
     """One entry in the reply to ``get_pr_files``."""
 
     filename: str
@@ -505,7 +532,7 @@ class ChangedFile(BaseModel):
     deletions: int
 
 
-class PatchedFile(BaseModel):
+class PatchedFile(_Outbound):
     """One file in the reply to ``get_commit_details``, with its patch."""
 
     filename: str
@@ -521,6 +548,8 @@ class FileContents(BaseModel):
     useful to the agent than failing the call.
     """
 
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
     name: str | None = None
     path: str | None = None
     size: int | None = None
@@ -528,7 +557,7 @@ class FileContents(BaseModel):
     encoding: str | None = None
 
 
-class CommitSummary(BaseModel):
+class CommitSummary(_Outbound):
     """One entry in the reply to ``list_commits``."""
 
     sha: str
@@ -537,7 +566,7 @@ class CommitSummary(BaseModel):
     date: str
 
 
-class CommitDetails(BaseModel):
+class CommitDetails(_Outbound):
     """The reply to ``get_commit_details``."""
 
     sha: str
@@ -575,7 +604,7 @@ def _dedupe_check_runs(runs: Sequence[CheckRun]) -> list[CheckRun]:
 def summarize_checks(
     check_runs: CheckRunsResponse,
     commit_status: CommitStatusResponse,
-) -> tuple[str, list[CheckSummary]]:
+) -> tuple[CiStatus, list[CheckSummary]]:
     """Reduce a ref's checks to one verdict and a flat list.
 
     ci_status is GREEN, RED, PENDING, or NONE. The modern checks API and the
@@ -602,7 +631,7 @@ def summarize_checks(
     has_failures = any(c.conclusion in FAILING_CONCLUSIONS for c in checks)
     has_pending = any(c.status not in ("completed", "success") for c in checks)
 
-    ci_status = "NONE"
+    ci_status: CiStatus = "NONE"
     if has_failures or legacy_state in ("failure", "error"):
         ci_status = "RED"
     elif has_pending or legacy_state == "pending":
@@ -613,17 +642,16 @@ def summarize_checks(
     return ci_status, checks
 
 
+_MODEL_LIST_ADAPTER: TypeAdapter[Sequence[SerializeAsAny[BaseModel]]] = TypeAdapter(
+    Sequence[SerializeAsAny[BaseModel]],
+)
+
+
 def json_payload(model: BaseModel) -> str:
     """Render an outbound model as the indented JSON the agent reads."""
     return model.model_dump_json(indent=2)
 
 
 def json_payload_list(models: Sequence[BaseModel]) -> str:
-    """Render a sequence of outbound models as one indented JSON array.
-
-    Dumps in pydantic's JSON mode rather than handing ``model_dump()`` to
-    ``json.dumps``, so a field type Python's encoder cannot represent — a
-    datetime, a UUID — serializes here exactly as it does for a single model
-    instead of raising.
-    """
-    return json.dumps([model.model_dump(mode="json") for model in models], indent=2)
+    """Render a sequence of outbound models as one indented JSON array."""
+    return _MODEL_LIST_ADAPTER.dump_json(models, indent=2).decode("utf-8")

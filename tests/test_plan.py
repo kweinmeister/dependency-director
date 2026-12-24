@@ -9,6 +9,8 @@ from dependency_director.config import DEFAULT_BOTS
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.plan import classify_planned_action, format_planned_pr_line, plan_repo, run_plan
 from dependency_director.schemas import (
+    CiStatus,
+    MergeStatus,
     PlannedAction,
     PlannedPr,
     PlanReport,
@@ -19,6 +21,28 @@ from dependency_director.schemas import (
 )
 
 from .conftest import make_settings
+
+
+def _make_status(
+    number: int,
+    *,
+    ci_status: CiStatus = "GREEN",
+    merge_status: MergeStatus = "CLEAN",
+    head_sha: str | None = None,
+    base_ref: str = "main",
+) -> PrStatus:
+    return PrStatus(
+        pr_number=number,
+        title=f"bump pkg-{number}",
+        head_sha=f"sha-{number}" if head_sha is None else head_sha,
+        head_ref=f"dependabot/pkg-{number}",
+        base_ref=base_ref,
+        mergeable=merge_status != "CONFLICT",
+        mergeable_state="clean" if merge_status == "CLEAN" else merge_status.lower(),
+        ci_status=ci_status,
+        merge_status=merge_status,
+        checks=[],
+    )
 
 
 def _make_pr(number: int, author: str = "dependabot[bot]") -> PullRequest:
@@ -129,11 +153,11 @@ async def test_plan_repo_classifies_mixed_prs(capsys: pytest.CaptureFixture[str]
 
     mock_check = AsyncMock(
         return_value=[
-            ("GREEN", "CLEAN", "{}"),
-            ("RED", "CLEAN", "{}"),
-            ("GREEN", "CONFLICT", "{}"),
-            ("PENDING", "CLEAN", "{}"),
-            ("GREEN", "BLOCKED", "{}"),
+            _make_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _make_status(2, ci_status="RED", merge_status="CLEAN"),
+            _make_status(3, ci_status="GREEN", merge_status="CONFLICT"),
+            _make_status(4, ci_status="PENDING", merge_status="CLEAN"),
+            _make_status(5, ci_status="GREEN", merge_status="BLOCKED"),
         ],
     )
     with patch("dependency_director.plan.check_prs_ci", mock_check):
@@ -161,28 +185,32 @@ async def test_plan_repo_uses_head_sha_and_base_ref_from_pr_status() -> None:
     """Prefer fresh head_sha/base_ref from PrStatus JSON over the earlier list_open_prs snapshot."""
     client = _make_mock_client()
     client.list_open_prs = AsyncMock(return_value=[_make_pr(10)])
-    fresh_status = PrStatus(
-        pr_number=10,
-        title="bump pkg-10",
-        head_sha="fresh-sha-10",
-        head_ref="dependabot/pkg-10",
-        base_ref="release/v2",
-        mergeable=True,
-        mergeable_state="clean",
-        ci_status="GREEN",
-        merge_status="CLEAN",
-        checks=[],
-    )
+    fresh_status = _make_status(10, head_sha="fresh-sha-10", base_ref="release/v2")
     recording_console = Console(width=100, record=True, no_color=True, highlight=False)
 
     with patch(
         "dependency_director.plan.check_prs_ci",
-        AsyncMock(return_value=[("GREEN", "CLEAN", fresh_status.model_dump_json())]),
+        AsyncMock(return_value=[fresh_status]),
     ):
         repo_plan = await plan_repo("owner/repo", client, DEFAULT_BOTS, console=recording_console)
 
     assert repo_plan.prs[0].head_sha == "fresh-sha-10"
     assert repo_plan.prs[0].base_ref == "release/v2"
+
+
+@pytest.mark.asyncio
+async def test_plan_repo_falls_back_to_pr_head_sha_and_base_ref_when_status_blank() -> None:
+    """Fall back to list_open_prs head_sha/base_ref when PrStatus carries empty strings."""
+    client = _make_mock_client()
+    client.list_open_prs = AsyncMock(return_value=[_make_pr(10)])
+    blank_status = _make_status(10, head_sha="", base_ref="")
+    recording_console = Console(width=100, record=True, no_color=True, highlight=False)
+
+    with patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[blank_status])):
+        repo_plan = await plan_repo("owner/repo", client, DEFAULT_BOTS, console=recording_console)
+
+    assert repo_plan.prs[0].head_sha == "sha-10"
+    assert repo_plan.prs[0].base_ref == "main"
 
 
 @pytest.mark.asyncio
@@ -248,7 +276,7 @@ async def test_run_plan_single_repo_skips_mismatch_and_runs_match(
     with (
         patch("dependency_director.plan.GitHubClient", return_value=client),
         patch("dependency_director.main.is_srt_available", return_value=False),
-        patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[("GREEN", "CLEAN", "{}")])),
+        patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[_make_status(42)])),
     ):
         mismatch_report = await run_plan(
             "owner",
@@ -344,7 +372,7 @@ async def test_run_plan_owner_scan_isolates_errors_and_honors_override(
 
     with (
         patch("dependency_director.plan.GitHubClient", return_value=client),
-        patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[("RED", "CLEAN", "{}")])),
+        patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[_make_status(7, ci_status="RED")])),
     ):
         report = await run_plan(
             "org",

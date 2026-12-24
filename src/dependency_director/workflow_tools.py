@@ -1,6 +1,6 @@
 """Workflow run log extraction and failed-job re-run tools for dependency-director."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 
@@ -28,7 +28,7 @@ from dependency_director.schemas import (
 )
 
 ToolFn = Callable[..., Awaitable[str]]
-BotAuthorChecker = Callable[[str, list[BotConfig]], BotConfig]
+BotAuthorChecker = Callable[[str, Sequence[BotConfig]], BotConfig]
 
 _MAX_RERUN_AGE_DAYS = 29
 _ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress", "requested", "waiting", "pending"})
@@ -176,7 +176,7 @@ def _rerun_skip_reason(run: WorkflowRun, now: datetime) -> str | None:
 
 def _make_rerun_failed_workflow_jobs(
     client: GitHubClient,
-    bots: list[BotConfig],
+    bots: Sequence[BotConfig],
     *,
     dry_run: bool,
     check_bot_author: BotAuthorChecker,

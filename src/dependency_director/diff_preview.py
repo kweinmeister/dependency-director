@@ -16,6 +16,9 @@ from dependency_director.schemas import (
     BranchDiffPreview,
     DiffSection,
     PullRequest,
+    SrtFilesystemConfig,
+    SrtGitConfig,
+    SrtNetworkConfig,
     SrtSettings,
     UncommittedDiffPreview,
     WorkspaceDiffPreview,
@@ -90,19 +93,17 @@ def _build_readonly_srt_settings(workspace_dir: str) -> str:
     """Serialize a read-only, zero-network ``srt`` settings config for ``workspace_dir``."""
     resolved = str(Path(workspace_dir).resolve())
     allowed_paths = list(dict.fromkeys([workspace_dir, resolved]))
-    settings = SrtSettings.model_validate(
-        {
-            "network": {"allowedDomains": [], "deniedDomains": []},
-            "filesystem": {
-                "denyRead": ["~"],
-                "allowRead": allowed_paths,
-                "allowWrite": [],
-                "denyWrite": [".env", ".git/hooks"],
-                "allowGitConfig": False,
-            },
-            "git": {"safeDirectories": allowed_paths},
-            "enableWeakerNetworkIsolation": False,
-        },
+    settings = SrtSettings(
+        network=SrtNetworkConfig(allowedDomains=[], deniedDomains=[]),
+        filesystem=SrtFilesystemConfig(
+            denyRead=["~"],
+            allowRead=allowed_paths,
+            allowWrite=[],
+            denyWrite=[".env", ".git/hooks"],
+            allowGitConfig=False,
+        ),
+        git=SrtGitConfig(safeDirectories=allowed_paths),
+        enableWeakerNetworkIsolation=False,
     )
     return settings.model_dump_json()
 

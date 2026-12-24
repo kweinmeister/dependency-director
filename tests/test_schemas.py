@@ -6,35 +6,55 @@ Outbound models must keep emitting exactly the keys the agent's instructions
 promise, because the model parses them by name.
 """
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Literal
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
+from dependency_director import schemas
 from dependency_director.schemas import (
     BotPrList,
     BotPrSummary,
     BranchCiStatus,
+    BranchDiffPreview,
     ChangedFile,
+    CheckRun,
     CheckRunsResponse,
     CheckSummary,
+    CiStatus,
     CommitDetails,
     CommitResponse,
     CommitStatusResponse,
     CommitSummary,
+    DiffSection,
     FileContents,
+    GitCommitAuthor,
+    MergeStatus,
+    OpenPrSummary,
     PatchedFile,
+    PlannedPr,
+    PlanReport,
     PrStatus,
     PullRequest,
     PullRequestBody,
     PullRequestRef,
     PullRequestReview,
+    RepoPlan,
     RepositoryPayload,
+    SrtNetworkConfig,
     SrtSettings,
+    UncommittedDiffPreview,
+    WorkflowJob,
     WorkflowJobsResponse,
+    WorkflowRun,
     WorkflowRunsResponse,
+    WorkflowStep,
+    WorkspaceDiffPreview,
+    json_payload_list,
     summarize_checks,
+    to_aware_utc,
 )
 
 # --- Inbound: unknown fields are ignored, absent fields default ---
@@ -117,14 +137,24 @@ def test_pull_request_rejects_a_number_of_the_wrong_type() -> None:
         ("2026-01-02T03:04:05Z", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
         ("2026-01-02T03:04:05+00:00", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
         ("2026-01-02T03:04:05", datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        ("2026-01-02T00:00:00-05:00", datetime(2026, 1, 2, 5, 0, 0, tzinfo=UTC)),
+        (
+            datetime(2026, 1, 2, 8, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+            datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC),
+        ),
+        (datetime(2026, 1, 2, 3, 4, 5), datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
     ],
 )
-def test_workflow_run_timestamps_are_aware_utc(raw: str, expected: datetime) -> None:
-    """Verify timestamps parse to aware UTC however GitHub spells the offset."""
-    runs = WorkflowRunsResponse.model_validate({"workflow_runs": [{"id": 1, "created_at": raw}]})
-    created = runs.workflow_runs[0].created_at
-    assert created.tzinfo is not None
-    assert created == expected
+def test_workflow_run_timestamps_are_aware_utc(raw: str | datetime, expected: datetime) -> None:
+    """Verify timestamps parse to canonical UTC tzinfo however GitHub spells the offset."""
+    converted = to_aware_utc(raw)
+    assert converted.tzinfo is UTC
+    assert converted == expected
+    if isinstance(raw, str):
+        runs = WorkflowRunsResponse.model_validate({"workflow_runs": [{"id": 1, "created_at": raw}]})
+        created = runs.workflow_runs[0].created_at
+        assert created.tzinfo is UTC
+        assert created == expected
 
 
 def test_workflow_run_offsets_are_normalised_for_comparison() -> None:
@@ -513,17 +543,28 @@ def test_repository_payload_matches_visibility(
 
 
 def test_srt_settings_preserves_extra_fields() -> None:
-    """Verify SrtSettings preserves pass-through srt fields and applies defaults."""
+    """Verify SrtSettings types network fields, preserves pass-through keys, and applies defaults."""
     cfg = SrtSettings.model_validate(
         {
-            "network": {"allowedDomains": ["pypi.org"]},
+            "network": {
+                "allowedDomains": ["pypi.org"],
+                "deniedDomains": ["*.ngrok.io"],
+                "deniedDomainReasons": {"*.ngrok.io": "blocked"},
+                "customNetworkFlag": True,
+            },
             "filesystem": {"allowWrite": []},
-            "enableWeakerNetworkIsolation": False,
+            "enableWeakerNetworkIsolation": True,
+            "extraTopLevel": "keep-me",
         },
     )
+    assert isinstance(cfg.network, SrtNetworkConfig)
+    assert cfg.network.allowedDomains == ["pypi.org"]
+    assert cfg.network.deniedDomains == ["*.ngrok.io"]
+    assert cfg.network.deniedDomainReasons == {"*.ngrok.io": "blocked"}
+    assert cfg.enableWeakerNetworkIsolation is True
     dumped = cfg.model_dump()
-    assert dumped["network"] == {"allowedDomains": ["pypi.org"]}
-    assert dumped["enableWeakerNetworkIsolation"] is False
+    assert dumped["network"]["customNetworkFlag"] is True
+    assert dumped["extraTopLevel"] == "keep-me"
     assert cfg.filesystem.allowWrite == []
     assert cfg.filesystem.allowGitConfig is False
 
@@ -531,13 +572,18 @@ def test_srt_settings_preserves_extra_fields() -> None:
 @pytest.mark.parametrize(
     "invalid_payload",
     [
+        {"network": None},
+        {"network": {"allowedDomains": "pypi.org"}},
+        {"network": {"deniedDomains": 123}},
+        {"network": {"deniedDomainReasons": ["bad"]}},
+        {"enableWeakerNetworkIsolation": "not-a-bool"},
         {"filesystem": None},
         {"filesystem": {"allowWrite": "not-a-list"}},
         {"git": {"safeDirectories": "not-a-list"}},
     ],
 )
 def test_srt_settings_rejects_malformed_fields(invalid_payload: dict[str, object]) -> None:
-    """Verify SrtSettings raises ValidationError when filesystem or git fields are malformed."""
+    """Verify SrtSettings raises ValidationError when network, filesystem, or git fields are malformed."""
     with pytest.raises(ValidationError):
         SrtSettings.model_validate(invalid_payload)
 
@@ -659,3 +705,204 @@ def test_bot_pr_list_from_pull_requests() -> None:
             head_ref="dependabot/pip/pytest-9.2.0",
         ),
     ]
+
+
+# --- Hardening contracts: nullable strings, defaults, literals, immutability, serialization ---
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "payload", "field_name"),
+    [
+        (WorkflowRun, {"id": 1, "name": None}, "name"),
+        (WorkflowJob, {"id": 1, "name": None}, "name"),
+        (WorkflowStep, {"number": 1, "name": None}, "name"),
+        (CheckRun, {"id": 1, "name": None}, "name"),
+        (GitCommitAuthor, {"name": None, "date": "2026-01-01T00:00:00Z"}, "name"),
+        (GitCommitAuthor, {"name": "bot", "date": None}, "date"),
+    ],
+)
+def test_nullable_inbound_string_fields_normalize_to_empty(
+    model_cls: type[BaseModel],
+    payload: dict[str, object],
+    field_name: str,
+) -> None:
+    """Verify nullable GitHub string fields normalize explicit JSON null to empty string."""
+    parsed = model_cls.model_validate(payload)
+    assert getattr(parsed, field_name) == ""
+
+
+@pytest.mark.parametrize(
+    ("raw_branch", "expected"),
+    [
+        (None, "main"),
+        ("", "main"),
+        ("   ", "main"),
+        ("develop", "develop"),
+    ],
+)
+def test_repository_payload_default_branch_preserves_main_on_null_or_blank(
+    raw_branch: str | None,
+    expected: str,
+) -> None:
+    """Verify RepositoryPayload.default_branch falls back to 'main' on null or blank values."""
+    repo = RepositoryPayload.model_validate({"name": "r", "default_branch": raw_branch})
+    assert repo.default_branch == expected
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "kwargs", "bad_field", "bad_value"),
+    [
+        (
+            PrStatus,
+            {
+                "pr_number": 1,
+                "title": "t",
+                "head_sha": "abc",
+                "head_ref": "h",
+                "base_ref": "main",
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "ci_status": "GREEN",
+                "merge_status": "CLEAN",
+                "checks": [],
+            },
+            "ci_status",
+            "INVALID",
+        ),
+        (
+            PrStatus,
+            {
+                "pr_number": 1,
+                "title": "t",
+                "head_sha": "abc",
+                "head_ref": "h",
+                "base_ref": "main",
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "ci_status": "GREEN",
+                "merge_status": "CLEAN",
+                "checks": [],
+            },
+            "merge_status",
+            "INVALID",
+        ),
+        (BranchCiStatus, {"branch": "main", "ci_status": "GREEN", "checks": []}, "ci_status", "UNKNOWN"),
+        (
+            PlannedPr,
+            {
+                "number": 1,
+                "title": "t",
+                "author": "bot",
+                "head_sha": "abc",
+                "base_ref": "main",
+                "ci_status": "GREEN",
+                "merge_status": "CLEAN",
+                "action": "merge",
+            },
+            "ci_status",
+            "BLUE",
+        ),
+        (
+            PlannedPr,
+            {
+                "number": 1,
+                "title": "t",
+                "author": "bot",
+                "head_sha": "abc",
+                "base_ref": "main",
+                "ci_status": "GREEN",
+                "merge_status": "CLEAN",
+                "action": "merge",
+            },
+            "merge_status",
+            "DIRTY",
+        ),
+    ],
+)
+def test_status_models_reject_invalid_ci_and_merge_literals(
+    model_cls: type[BaseModel],
+    kwargs: dict[str, object],
+    bad_field: str,
+    bad_value: str,
+) -> None:
+    """Verify CiStatus and MergeStatus Literal constraints reject unknown status strings."""
+    invalid = {**kwargs, bad_field: bad_value}
+    with pytest.raises(ValidationError):
+        model_cls.model_validate(invalid)
+
+
+def test_ci_and_merge_status_aliases_are_exported() -> None:
+    """Verify CiStatus and MergeStatus Literal aliases are defined on schemas."""
+    assert CiStatus.__args__ == ("GREEN", "RED", "PENDING", "NONE")
+    assert MergeStatus.__args__ == ("CLEAN", "CONFLICT", "BEHIND", "BLOCKED", "UNKNOWN")
+
+
+_PURE_OUTBOUND_MODELS = (
+    CheckSummary,
+    BotPrSummary,
+    BotPrList,
+    PlannedPr,
+    RepoPlan,
+    PlanReport,
+    DiffSection,
+    BranchDiffPreview,
+    UncommittedDiffPreview,
+    WorkspaceDiffPreview,
+    OpenPrSummary,
+    BranchCiStatus,
+    PrStatus,
+    ChangedFile,
+    PatchedFile,
+    CommitSummary,
+    CommitDetails,
+)
+
+
+def test_inbound_models_are_frozen_and_ignore_extras() -> None:
+    """Verify every _Inbound schema subclass enforces frozen=True and extra='ignore'."""
+    inbound_cls = schemas._Inbound
+    subclasses = inbound_cls.__subclasses__()
+    assert subclasses
+    for cls in subclasses:
+        assert cls.model_config.get("frozen") is True, f"{cls.__name__} must be frozen"
+        assert cls.model_config.get("extra") == "ignore", f"{cls.__name__} must ignore extras"
+
+    repo = RepositoryPayload.model_validate({"name": "demo", "private": True})
+    assert repo.visibility == "private"
+    with pytest.raises(ValidationError):
+        repo.visibility = "public"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("model_cls", _PURE_OUTBOUND_MODELS)
+def test_pure_outbound_models_are_frozen_and_forbid_extras(model_cls: type[BaseModel]) -> None:
+    """Verify pure outbound schemas enforce frozen=True and extra='forbid'."""
+    assert model_cls.model_config.get("frozen") is True, f"{model_cls.__name__} must be frozen"
+    assert model_cls.model_config.get("extra") == "forbid", f"{model_cls.__name__} must forbid extras"
+
+
+def test_file_contents_keeps_extra_ignore_contract() -> None:
+    """Verify FileContents ignores extra GitHub payload keys so raw API responses validate cleanly."""
+    parsed = FileContents.model_validate({"name": "a.py", "path": "a.py", "sha": "deadbeef", "type": "file"})
+    assert parsed.name == "a.py"
+    assert "sha" not in parsed.model_dump()
+
+
+def test_json_payload_list_serializes_models_and_non_json_native_fields() -> None:
+    """Verify json_payload_list uses Pydantic JSON serialization without losing subclass or datetime fields."""
+
+    class _TimestampedItem(BaseModel):
+        name: str
+        created_at: datetime
+
+    assert json.loads(json_payload_list([])) == []
+
+    models: list[BaseModel] = [
+        CheckSummary(name="lint", status="completed", conclusion="success"),
+        _TimestampedItem(name="ts", created_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+    ]
+    parsed = json.loads(json_payload_list(models))
+    assert parsed == [
+        {"name": "lint", "status": "completed", "conclusion": "success"},
+        {"name": "ts", "created_at": "2026-01-02T03:04:05Z"},
+    ]
+    assert not hasattr(schemas, "json")

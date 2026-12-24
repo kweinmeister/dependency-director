@@ -12,7 +12,7 @@ import pytest
 from google.antigravity import types
 from google.antigravity.hooks import hooks, policy
 from google.antigravity.types import BuiltinTools
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from dependency_director import main
 from dependency_director.config import (
@@ -22,6 +22,7 @@ from dependency_director.config import (
     LogLimits,
     OutputLimits,
     Settings,
+    format_validation_error,
     get_dry_run_policies,
     get_safety_policies,
 )
@@ -34,7 +35,12 @@ from dependency_director.main import (
 )
 from dependency_director.schemas import PullRequest
 
-from .conftest import AsyncFSHelper
+from .conftest import AsyncFSHelper, make_settings
+
+
+def _load_settings(**overrides: Any) -> Settings:
+    """Instantiate Settings strictly from process env/overrides without reading local .env."""
+    return Settings(_env_file=None, **overrides)
 
 
 @pytest.mark.parametrize(
@@ -86,11 +92,13 @@ def test_settings_loading(
     monkeypatch.delenv("DEPDIRECTOR_MODEL", raising=False)
     for k, v in env_vars.items():
         monkeypatch.setenv(k, v)
-    settings = Settings()
+    settings = _load_settings()
     assert settings.concurrency == expected_concurrency
     assert settings.max_fix_attempts == expected_max_attempts
-    assert settings.gemini_api_key == expected_gemini_key
-    assert settings.github_token == expected_github_token
+    assert isinstance(settings.gemini_api_key, SecretStr)
+    assert isinstance(settings.github_token, SecretStr)
+    assert settings.gemini_api_key.get_secret_value() == expected_gemini_key
+    assert settings.github_token.get_secret_value() == expected_github_token
     assert settings.srt_settings == expected_srt_settings
     assert settings.model == expected_model
 
@@ -100,7 +108,7 @@ def test_settings_invalid_types(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DEPDIRECTOR_CONCURRENCY", "not-an-int")
 
     with pytest.raises(ValidationError):
-        Settings()
+        _load_settings()
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "-100"])
@@ -108,13 +116,13 @@ def test_settings_concurrency_rejects_non_positive(monkeypatch: pytest.MonkeyPat
     """Concurrency=0 would deadlock asyncio.Semaphore; negative values are also invalid."""
     monkeypatch.setenv("DEPDIRECTOR_CONCURRENCY", value)
     with pytest.raises(ValidationError):
-        Settings()
+        _load_settings()
 
 
 def test_settings_concurrency_accepts_one(monkeypatch: pytest.MonkeyPatch) -> None:
     """Concurrency=1 (the minimum) must be accepted."""
     monkeypatch.setenv("DEPDIRECTOR_CONCURRENCY", "1")
-    assert Settings().concurrency == 1
+    assert _load_settings().concurrency == 1
 
 
 @pytest.mark.parametrize(
@@ -133,26 +141,26 @@ def test_settings_rejects_out_of_bounds_attempts_and_review_wait(
     """Verify max_fix_attempts >= 1 and review_wait >= 0 constraints are enforced."""
     monkeypatch.setenv(env_var, invalid_value)
     with pytest.raises(ValidationError):
-        Settings()
+        _load_settings()
 
 
 def test_settings_empty_bots_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty bots list silently disables all PR processing; reject it early."""
     monkeypatch.setenv("DEPDIRECTOR_BOTS", "[]")
     with pytest.raises(ValidationError):
-        Settings()
+        _load_settings()
 
 
 def test_settings_output_limits_default_to_the_documented_values() -> None:
     """Verify the output caps default to what the README and .env.template state."""
-    assert Settings().output_limits == OutputLimits(max_lines=200, max_chars=24000)
+    assert _load_settings().output_limits == OutputLimits(max_lines=200, max_chars=24000)
 
 
 def test_settings_output_limits_are_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify both caps can be overridden from the environment, including to 0."""
     monkeypatch.setenv("DEPDIRECTOR_MAX_OUTPUT_LINES", "0")
     monkeypatch.setenv("DEPDIRECTOR_MAX_OUTPUT_CHARS", "5000")
-    assert Settings().output_limits == OutputLimits(max_lines=0, max_chars=5000)
+    assert _load_settings().output_limits == OutputLimits(max_lines=0, max_chars=5000)
 
 
 @pytest.mark.parametrize("var", ["DEPDIRECTOR_MAX_OUTPUT_LINES", "DEPDIRECTOR_MAX_OUTPUT_CHARS"])
@@ -160,19 +168,19 @@ def test_settings_output_limits_reject_negative(monkeypatch: pytest.MonkeyPatch,
     """Verify a negative cap is rejected rather than silently slicing backwards."""
     monkeypatch.setenv(var, "-1")
     with pytest.raises(ValidationError):
-        Settings()
+        _load_settings()
 
 
 def test_settings_log_limits_default_to_the_documented_values() -> None:
     """Verify the CI-log caps default to what the README and .env.template state."""
-    assert Settings().log_limits == LogLimits(max_failed_jobs=3, tail_lines=50)
+    assert _load_settings().log_limits == LogLimits(max_failed_jobs=3, tail_lines=50)
 
 
 def test_settings_log_limits_are_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify a repo whose failures need more context can raise both caps."""
     monkeypatch.setenv("DEPDIRECTOR_MAX_FAILED_JOBS", "8")
     monkeypatch.setenv("DEPDIRECTOR_WORKFLOW_LOG_TAIL_LINES", "200")
-    assert Settings().log_limits == LogLimits(max_failed_jobs=8, tail_lines=200)
+    assert _load_settings().log_limits == LogLimits(max_failed_jobs=8, tail_lines=200)
 
 
 @pytest.mark.parametrize(
@@ -183,12 +191,12 @@ def test_settings_log_limits_reject_zero_and_below(monkeypatch: pytest.MonkeyPat
     """Verify a cap of 0 is rejected: it would fetch logs and then return none of them."""
     monkeypatch.setenv(var, "0")
     with pytest.raises(ValidationError):
-        Settings()
+        _load_settings()
 
 
 def test_settings_cache_dir_defaults_outside_any_workspace() -> None:
     """Verify the package cache defaults to a shared path the workspace cleanup cannot reach."""
-    cache_dir = Settings().cache_dir
+    cache_dir = _load_settings().cache_dir
     assert cache_dir == DEFAULT_CACHE_DIR
     assert not Path(cache_dir).name.startswith("dependency-director-workspace")
     assert Path(cache_dir).parent == Path(tempfile.gettempdir())
@@ -197,13 +205,129 @@ def test_settings_cache_dir_defaults_outside_any_workspace() -> None:
 def test_settings_cache_dir_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify the shared package cache location can be overridden from the environment."""
     monkeypatch.setenv("DEPDIRECTOR_CACHE_DIR", "/tmp/custom-depdirector-cache")
-    assert Settings().cache_dir == "/tmp/custom-depdirector-cache"
+    assert _load_settings().cache_dir == "/tmp/custom-depdirector-cache"
+
+
+@pytest.mark.parametrize(
+    ("env_var", "field_name"),
+    [
+        ("DEPDIRECTOR_CACHE_DIR", "cache_dir"),
+        ("DEPDIRECTOR_MODEL", "model"),
+    ],
+)
+@pytest.mark.parametrize("blank_value", ["", "   ", "\t\n"])
+def test_settings_rejects_blank_cache_dir_and_model(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    field_name: str,
+    blank_value: str,
+) -> None:
+    """Verify blank or whitespace-only cache_dir and model values fail validation."""
+    settings = _load_settings()
+    with pytest.raises(ValidationError):
+        setattr(settings, field_name, blank_value)
+
+    monkeypatch.setenv(env_var, blank_value)
+    with pytest.raises(ValidationError):
+        _load_settings()
+
+
+@pytest.mark.parametrize(
+    ("env_var", "field_name", "raw", "expected"),
+    [
+        ("DEPDIRECTOR_CACHE_DIR", "cache_dir", "  /tmp/cache-dir  ", "/tmp/cache-dir"),
+        ("DEPDIRECTOR_MODEL", "model", "  gemini-3.6-pro  ", "gemini-3.6-pro"),
+    ],
+)
+def test_settings_strips_cache_dir_and_model(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    field_name: str,
+    raw: str,
+    expected: str,
+) -> None:
+    """Verify cache_dir and model strip surrounding whitespace."""
+    monkeypatch.setenv(env_var, raw)
+    assert getattr(_load_settings(), field_name) == expected
+
+
+@pytest.mark.parametrize(
+    ("author", "rebase_command"),
+    [
+        ("", "@bot rebase"),
+        ("   ", "@bot rebase"),
+        ("bot[bot]", ""),
+        ("bot[bot]", "   "),
+    ],
+)
+def test_bot_config_rejects_blank_fields(author: str, rebase_command: str) -> None:
+    """Verify BotConfig rejects empty or whitespace-only author and rebase_command."""
+    with pytest.raises(ValidationError):
+        BotConfig(author=author, rebase_command=rebase_command)
+
+
+def test_bot_config_strips_whitespace_and_is_frozen() -> None:
+    """Verify BotConfig strips surrounding whitespace and prevents mutation."""
+    bot = BotConfig(author="  custom[bot]  ", rebase_command="  @custom rebase  ")
+    assert bot.author == "custom[bot]"
+    assert bot.rebase_command == "@custom rebase"
+    with pytest.raises(ValidationError):
+        bot.author = "other[bot]"  # type: ignore[misc]
+
+
+def test_default_bots_is_immutable_tuple_and_settings_gets_fresh_list() -> None:
+    """Verify DEFAULT_BOTS cannot be mutated and Settings.bots receives an independent copy."""
+    assert isinstance(DEFAULT_BOTS, tuple)
+    s1 = _load_settings()
+    s2 = _load_settings()
+    assert isinstance(s1.bots, list)
+    assert s1.bots is not s2.bots
+    s1.bots.append(BotConfig(author="extra[bot]", rebase_command="@extra rebase"))
+    assert len(s2.bots) == 2
+
+
+def test_settings_secrets_mask_and_truthiness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SecretStr fields mask values in repr/str and preserve bool truthiness."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    secret_gemini = "super-secret-gemini-value"
+    secret_github = "super-secret-github-value"
+    empty = _load_settings()
+    assert not empty.gemini_api_key
+    assert not empty.github_token
+
+    populated = make_settings(gemini_api_key=secret_gemini, github_token=secret_github)
+    assert populated.gemini_api_key
+    assert populated.github_token
+    assert secret_gemini not in repr(populated)
+    assert secret_github not in repr(populated)
+    assert secret_gemini not in str(populated.gemini_api_key)
+    assert secret_github not in str(populated.github_token)
+
+
+def test_settings_config_hardening_and_error_redaction() -> None:
+    """Verify SettingsConfigDict hardening flags and that validation errors hide input values."""
+    cfg = Settings.model_config
+    assert cfg.get("validate_by_name") is True
+    assert cfg.get("validate_assignment") is True
+    assert cfg.get("hide_input_in_errors") is True
+    assert cfg.get("env_prefix") == "DEPDIRECTOR_"
+
+    bad_secret_value = "secret-token-never-print-me"
+    with pytest.raises(ValidationError) as exc_info:
+        _load_settings(concurrency=bad_secret_value)
+    assert bad_secret_value not in str(exc_info.value)
+    assert bad_secret_value not in format_validation_error(exc_info.value)
+
+    settings = _load_settings()
+    with pytest.raises(ValidationError):
+        settings.concurrency = 0
 
 
 def test_settings_visibility_defaults_to_all(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify DEPDIRECTOR_VISIBILITY defaults to 'all' when unset."""
     monkeypatch.delenv("DEPDIRECTOR_VISIBILITY", raising=False)
-    assert Settings(_env_file=None).visibility == "all"
+    assert _load_settings().visibility == "all"
 
 
 @pytest.mark.parametrize(
@@ -222,7 +346,7 @@ def test_settings_visibility_normalizes_env_value(
 ) -> None:
     """Verify DEPDIRECTOR_VISIBILITY strips whitespace and lowercases values."""
     monkeypatch.setenv("DEPDIRECTOR_VISIBILITY", raw)
-    assert Settings(_env_file=None).visibility == expected
+    assert _load_settings().visibility == expected
 
 
 @pytest.mark.parametrize("invalid_value", ["", "   ", "secret"])
@@ -233,7 +357,7 @@ def test_settings_visibility_rejects_invalid_values(
     """Verify blank and unknown DEPDIRECTOR_VISIBILITY values fail loudly."""
     monkeypatch.setenv("DEPDIRECTOR_VISIBILITY", invalid_value)
     with pytest.raises(ValidationError):
-        Settings(_env_file=None)
+        _load_settings()
 
 
 @pytest.mark.asyncio
@@ -245,9 +369,10 @@ async def test_repo_without_bot_prs_skips_workspace_and_sandbox_setup(
     """Verify a repo with no bot PRs costs no workspace, no sandbox, and no agent spawn."""
     mock_list_open_prs.side_effect = None
     mock_list_open_prs.return_value = []
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     with (
         patch("dependency_director.main.create_run_command_tool") as mock_run_command_tool,
         patch("dependency_director.main.tempfile.mkdtemp") as mock_mkdtemp,
@@ -269,9 +394,10 @@ async def test_run_agent_for_repo_passes_cache_dir_to_sandbox(
 ) -> None:
     """Verify the configured shared cache directory reaches the sandboxed command tool."""
     _ = mock_agent_class
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     settings.cache_dir = "/tmp/custom-depdirector-cache"
     with patch("dependency_director.main.create_run_command_tool") as mock_run_command_tool:
         await run_agent_for_repo(
@@ -324,9 +450,10 @@ async def test_agent_config_includes_skills_path(
     github_token: str,
 ) -> None:
     """Verify that the generated agent configuration contains the correct skills path."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     mock_agent_instance = mock_agent_class.return_value
     mock_response = AsyncMock()
     mock_response.text.return_value = "Triage completed successfully."
@@ -367,9 +494,10 @@ async def test_agent_spawn_status_output(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify that agent spawning status output includes model and mode info."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     mock_agent_instance = mock_agent_class.return_value
     mock_response = AsyncMock()
     mock_response.text.return_value = "Done."
@@ -403,7 +531,7 @@ def test_settings_env_overrides(
 ) -> None:
     """Verify configuration settings can be overridden by environment variables."""
     monkeypatch.setenv(env_var, value)
-    settings = Settings()
+    settings = _load_settings()
     assert getattr(settings, expected_attr) == expected_val
 
 
@@ -494,9 +622,10 @@ async def test_workspace_isolated_and_cleaned_up(
     github_token: str,
 ) -> None:
     """Verify run_agent_for_repo uses a unique workspace, preserves siblings, and cleans up on exit."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     repo = "test-owner/test-repo"
     other_workspace = tempfile.mkdtemp(prefix="dd-")
     sibling_file = str(Path(other_workspace) / "in-use.txt")
@@ -534,7 +663,7 @@ async def test_workspace_isolated_and_cleaned_up(
 def test_bot_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify default configuration values for automated bot setups."""
     monkeypatch.delenv("DEPDIRECTOR_BOTS", raising=False)
-    settings = Settings()
+    settings = _load_settings()
     assert len(settings.bots) == 2
     authors = [b.author for b in settings.bots]
     assert "dependabot[bot]" in authors
@@ -548,7 +677,7 @@ def test_bot_config_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify bot settings can be overridden using environment variables."""
     custom = [{"author": "custom[bot]", "rebase_command": "@custom rebase"}]
     monkeypatch.setenv("DEPDIRECTOR_BOTS", json.dumps(custom))
-    settings = Settings()
+    settings = _load_settings()
     assert len(settings.bots) == 1
     assert settings.bots[0].author == "custom[bot]"
     assert settings.bots[0].rebase_command == "@custom rebase"
@@ -564,12 +693,13 @@ def test_default_bots_constant() -> None:
 @pytest.mark.asyncio
 async def test_agent_config_vertex_fields(mock_agent_class: MagicMock, github_token: str) -> None:
     """Verify that Vertex AI settings are passed through to LocalAgentConfig."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = ""
-    settings.vertex = True
-    settings.google_cloud_project = "my-project"
-    settings.google_cloud_location = "us-central1"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="",
+        vertex=True,
+        google_cloud_project="my-project",
+        google_cloud_location="us-central1",
+    )
     await run_agent_for_repo(
         repo="test-owner/test-repo",
         settings=settings,
@@ -589,9 +719,10 @@ async def test_agent_config_vertex_fields(mock_agent_class: MagicMock, github_to
 @pytest.mark.asyncio
 async def test_agent_config_no_vertex_excludes_project(mock_agent_class: MagicMock, github_token: str) -> None:
     """When vertex=False, project/location must NOT be passed even if env vars are set."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     settings.vertex = False
     settings.google_cloud_project = "stale-project-from-env"
     settings.google_cloud_location = "us-central1"
@@ -623,9 +754,10 @@ async def test_agent_workspaces_exclude_our_own_source_tree(
     loads from skills_paths, a separate mechanism, so listing the whole root
     buys nothing and exposes credentials to read and the source to rewrite.
     """
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     await run_agent_for_repo(
         repo="test-owner/test-repo",
         settings=settings,
@@ -658,9 +790,10 @@ async def test_file_tools_are_denied_outside_the_workspace(
     enforces that containment against the config's workspace list, so both
     have to be right.
     """
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     await run_agent_for_repo(
         repo="test-owner/test-repo",
         settings=settings,
@@ -718,7 +851,7 @@ def test_settings_vertex_loading(
     monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
     for k, v in env_vars.items():
         monkeypatch.setenv(k, v)
-    settings = Settings()
+    settings = _load_settings()
     assert settings.vertex is expected_vertex
     assert settings.google_cloud_project == expected_project
     assert settings.google_cloud_location == expected_location
@@ -727,9 +860,10 @@ def test_settings_vertex_loading(
 @pytest.mark.asyncio
 async def test_agent_config_disables_builtin_run_command(mock_agent_class: MagicMock, github_token: str) -> None:
     """Verify that the agent config disables non-file built-in tools and registers the custom command runner."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     settings.vertex = False
     await run_agent_for_repo(
         repo="test-owner/test-repo",
@@ -758,9 +892,10 @@ async def test_agent_config_disables_builtin_run_command(mock_agent_class: Magic
 @pytest.mark.asyncio
 async def test_run_agent_for_repo_with_hint(mock_agent_class: MagicMock, github_token: str) -> None:
     """Verify the agent runs with the provided custom user hint."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     mock_agent_instance = mock_agent_class.return_value
     await run_agent_for_repo(
         repo="test-owner/test-repo",
@@ -781,9 +916,10 @@ async def test_run_agent_for_repo_with_hint(mock_agent_class: MagicMock, github_
 @pytest.mark.asyncio
 async def test_run_agent_for_repo_processes_chunks(mock_agent_class: MagicMock, github_token: str) -> None:
     """Verify the agent correctly processes repository work chunks in order."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     async def _mock_chunks() -> AsyncGenerator[types.Text | types.Thought | types.ToolCall]:
         yield types.Text(text="Starting triage...", step_index=0)
@@ -850,9 +986,10 @@ async def test_run_agent_for_repo_reports_a_clean_turn_as_completed(
 ) -> None:
     """Verify a turn that logs nothing is still reported as a clean completion."""
     _ = mock_agent_class
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     await run_agent_for_repo(
         repo="test-owner/test-repo",
         settings=settings,
@@ -873,9 +1010,10 @@ async def test_run_agent_for_repo_surfaces_errors_the_sdk_only_logged(
     A model-output loop is the case seen in practice: the turn ends early with
     truncated output while the run still claims to have completed.
     """
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     mock_agent_class.return_value.chat = _chat_that_logs(
         logging.getLogger(),
@@ -901,9 +1039,10 @@ async def test_run_agent_for_repo_ignores_its_own_log_records(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Our own warnings are already on screen; re-reporting them would double up."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     mock_agent_class.return_value.chat = _chat_that_logs(
         logging.getLogger("dependency_director.main"),
@@ -921,9 +1060,10 @@ async def test_run_agent_for_repo_ignores_its_own_log_records(
 @pytest.mark.asyncio
 async def test_run_agent_for_repo_tool_error_hook(mock_agent_class: MagicMock, github_token: str) -> None:
     """Verify the agent triggers the error hook callback when a tool fails."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     await run_agent_for_repo(
         repo="test-owner/test-repo",
         settings=settings,
@@ -943,9 +1083,10 @@ async def test_run_agent_for_repo_tool_error_hook(mock_agent_class: MagicMock, g
 @pytest.mark.asyncio
 async def test_agent_config_no_mcp_servers(mock_agent_class: MagicMock, github_token: str) -> None:
     """Agent should not use any MCP servers — all GitHub API access is via host tools."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     await run_agent_for_repo(
         repo="test-owner/test-repo",
         settings=settings,
@@ -963,9 +1104,10 @@ async def test_agent_config_no_mcp_servers(mock_agent_class: MagicMock, github_t
 @pytest.mark.asyncio
 async def test_agent_config_registers_all_host_tools(mock_agent_class: MagicMock, github_token: str) -> None:
     """All 18 host tools (+ optional run_command) should be registered."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     await run_agent_for_repo(
         repo="test-owner/test-repo",
         settings=settings,
@@ -1009,9 +1151,10 @@ async def test_run_agent_for_repo_early_halt(
     github_token: str,
 ) -> None:
     """Verify run_agent_for_repo exits early when no matching PRs are open."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
     with patch("dependency_director.github_client.GitHubClient.list_open_prs", new_callable=AsyncMock) as mock_list:
         mock_list.return_value = []
         await run_agent_for_repo(repo="test-owner/test-repo", settings=settings, max_attempts=3)
@@ -1087,9 +1230,10 @@ async def test_run_agent_for_repo_chat_error_does_not_crash(
     It should log the error and complete gracefully so multi-repo sweeps
     continue processing the remaining repositories.
     """
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     mock_agent_instance = mock_agent_class.return_value
     mock_agent_instance.chat = AsyncMock(side_effect=RuntimeError("Model produced invalid output"))
@@ -1129,7 +1273,7 @@ def test_sdk_guardrail_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
 
-    s = Settings()
+    s = _load_settings()
     assert s.max_model_calls == 100
     assert s.max_tool_calls == 150
     assert s.compaction_tokens == 200_000
@@ -1153,7 +1297,7 @@ def test_sdk_guardrail_env_overrides(
     monkeypatch.setenv("DEPDIRECTOR_MAX_TOOL_CALLS", str(max_tool_calls))
     monkeypatch.setenv("DEPDIRECTOR_COMPACTION_TOKENS", str(compaction_tokens))
 
-    s = Settings()
+    s = _load_settings()
     assert s.max_model_calls == max_model_calls
     assert s.max_tool_calls == max_tool_calls
     assert s.compaction_tokens == compaction_tokens
@@ -1177,7 +1321,7 @@ def test_sdk_guardrail_rejects_out_of_range_values(
     """Verify Settings raises ValidationError when guardrail env vars are negative or exceed MAX_SDK_CALL_LIMIT."""
     monkeypatch.setenv(env_var, invalid_value)
     with pytest.raises(ValidationError):
-        Settings()
+        _load_settings()
 
 
 @pytest.mark.asyncio
@@ -1186,9 +1330,10 @@ async def test_agent_config_wires_default_budget_and_compaction(
     github_token: str,
 ) -> None:
     """Verify LocalAgentConfig receives BudgetConfig and CompactionConfig by default."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     await run_agent_for_repo(
         repo="test-owner/test-repo",
@@ -1237,12 +1382,13 @@ async def test_agent_config_disables_budget_and_compaction_when_zero(
     expected_compaction: types.CompactionConfig | None,
 ) -> None:
     """Verify setting guardrail caps to 0 passes None to LocalAgentConfig."""
-    settings = Settings()
-    settings.max_model_calls = max_model_calls
-    settings.max_tool_calls = max_tool_calls
-    settings.compaction_tokens = compaction_tokens
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        max_model_calls=max_model_calls,
+        max_tool_calls=max_tool_calls,
+        compaction_tokens=compaction_tokens,
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     await run_agent_for_repo(
         repo="test-owner/test-repo",
@@ -1275,9 +1421,10 @@ async def test_run_agent_for_repo_warns_on_early_stop_reason(
     stop_reason: types.StopReason,
 ) -> None:
     """Verify run_agent_for_repo prints a warning and omits completion message when stopped early."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     mock_response = MagicMock()
     mock_response.chunks = _empty_chunks()
@@ -1310,9 +1457,10 @@ async def test_run_agent_for_repo_surfaces_both_stop_reason_and_logged_sdk_issue
     github_token: str,
 ) -> None:
     """Verify both stop_reason and logged SDK warnings are printed when both occur on the same turn."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     async def chat_with_warning_and_stop(_prompt: str) -> MagicMock:
         logging.getLogger().warning("SDK budget exhausted mid-step")
@@ -1343,9 +1491,10 @@ async def test_run_agent_for_repo_prints_completion_when_stop_reason_unspecified
     github_token: str,
 ) -> None:
     """Verify run_agent_for_repo prints the normal completion message when stop_reason is UNSPECIFIED."""
-    settings = Settings()
-    settings.github_token = github_token
-    settings.gemini_api_key = "placeholder-key"
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
 
     mock_response = MagicMock()
     mock_response.chunks = _empty_chunks()

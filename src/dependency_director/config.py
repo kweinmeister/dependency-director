@@ -8,7 +8,7 @@ from typing import Annotated, Any, NamedTuple, get_args
 
 from google.antigravity import types
 from google.antigravity.hooks import policy
-from pydantic import BaseModel, BeforeValidator, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dependency_director.argv import is_git_push_argv
@@ -22,20 +22,25 @@ def _normalize_visibility(value: object) -> object:
     return value.strip().lower() if isinstance(value, str) else value
 
 
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class BotConfig(BaseModel):
     """Configuration for an allowed dependency bot.
 
     Defines its author name and rebase command.
     """
 
-    author: str
-    rebase_command: str
+    model_config = ConfigDict(frozen=True, str_strip_whitespace=True)
+
+    author: str = Field(min_length=1)
+    rebase_command: str = Field(min_length=1)
 
 
-DEFAULT_BOTS: list[BotConfig] = [
+DEFAULT_BOTS: tuple[BotConfig, ...] = (
     BotConfig(author="dependabot[bot]", rebase_command="@dependabot rebase"),
     BotConfig(author="renovate[bot]", rebase_command="@renovatebot rebase"),
-]
+)
 DEFAULT_COMMAND_TIMEOUT = 300
 
 # Caps on the command output handed back to the model. A dependency install
@@ -217,20 +222,15 @@ class Settings(BaseSettings):
     Loaded from environment variables.
     """
 
-    gemini_api_key: str = Field(default="", validation_alias="gemini_api_key")
-    github_token: str = Field(default="", validation_alias="github_token")
-    max_fix_attempts: int = Field(
-        default=3,
-        ge=1,
-        validation_alias="depdirector_max_fix_attempts",
-    )
-    owner: str = Field(default="", validation_alias="depdirector_owner")
-    concurrency: int = Field(default=1, ge=1, validation_alias="depdirector_concurrency")
-    review_wait: int = Field(default=0, ge=0, validation_alias="depdirector_review_wait")
+    gemini_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="gemini_api_key")
+    github_token: SecretStr = Field(default=SecretStr(""), validation_alias="github_token")
+    max_fix_attempts: int = Field(default=3, ge=1)
+    owner: str = ""
+    concurrency: int = Field(default=1, ge=1)
+    review_wait: int = Field(default=0, ge=0)
     bots: list[BotConfig] = Field(
-        default=DEFAULT_BOTS,
+        default_factory=lambda: list(DEFAULT_BOTS),
         min_length=1,
-        validation_alias="depdirector_bots",
     )
     vertex: bool = Field(default=False, validation_alias="google_genai_use_vertexai")
     google_cloud_project: str = Field(
@@ -241,68 +241,19 @@ class Settings(BaseSettings):
         default="",
         validation_alias="google_cloud_location",
     )
-    no_sandbox: bool = Field(
-        default=False,
-        validation_alias="depdirector_no_sandbox",
-    )
-    srt_settings: str = Field(
-        default="",
-        validation_alias="depdirector_srt_settings",
-    )
-    visibility: Annotated[RepoVisibility, BeforeValidator(_normalize_visibility)] = Field(
-        default="all",
-        validation_alias="depdirector_visibility",
-    )
-    command_timeout: int = Field(
-        default=DEFAULT_COMMAND_TIMEOUT,
-        ge=10,
-        validation_alias="depdirector_command_timeout",
-    )
-    model: str = Field(
-        default=DEFAULT_MODEL,
-        validation_alias="depdirector_model",
-    )
-    max_output_lines: int = Field(
-        default=DEFAULT_MAX_OUTPUT_LINES,
-        ge=0,
-        validation_alias="depdirector_max_output_lines",
-    )
-    max_output_chars: int = Field(
-        default=DEFAULT_MAX_OUTPUT_CHARS,
-        ge=0,
-        validation_alias="depdirector_max_output_chars",
-    )
-    max_failed_jobs: int = Field(
-        default=DEFAULT_MAX_FAILED_JOBS,
-        ge=1,
-        validation_alias="depdirector_max_failed_jobs",
-    )
-    workflow_log_tail_lines: int = Field(
-        default=DEFAULT_WORKFLOW_LOG_TAIL_LINES,
-        ge=1,
-        validation_alias="depdirector_workflow_log_tail_lines",
-    )
-    cache_dir: str = Field(
-        default=DEFAULT_CACHE_DIR,
-        validation_alias="depdirector_cache_dir",
-    )
-    max_model_calls: int = Field(
-        default=DEFAULT_MAX_MODEL_CALLS,
-        ge=0,
-        le=MAX_SDK_CALL_LIMIT,
-        validation_alias="depdirector_max_model_calls",
-    )
-    max_tool_calls: int = Field(
-        default=DEFAULT_MAX_TOOL_CALLS,
-        ge=0,
-        le=MAX_SDK_CALL_LIMIT,
-        validation_alias="depdirector_max_tool_calls",
-    )
-    compaction_tokens: int = Field(
-        default=DEFAULT_COMPACTION_TOKENS,
-        ge=0,
-        validation_alias="depdirector_compaction_tokens",
-    )
+    no_sandbox: bool = False
+    srt_settings: str = ""
+    visibility: Annotated[RepoVisibility, BeforeValidator(_normalize_visibility)] = "all"
+    command_timeout: int = Field(default=DEFAULT_COMMAND_TIMEOUT, ge=10)
+    model: NonEmptyStr = DEFAULT_MODEL
+    max_output_lines: int = Field(default=DEFAULT_MAX_OUTPUT_LINES, ge=0)
+    max_output_chars: int = Field(default=DEFAULT_MAX_OUTPUT_CHARS, ge=0)
+    max_failed_jobs: int = Field(default=DEFAULT_MAX_FAILED_JOBS, ge=1)
+    workflow_log_tail_lines: int = Field(default=DEFAULT_WORKFLOW_LOG_TAIL_LINES, ge=1)
+    cache_dir: NonEmptyStr = DEFAULT_CACHE_DIR
+    max_model_calls: int = Field(default=DEFAULT_MAX_MODEL_CALLS, ge=0, le=MAX_SDK_CALL_LIMIT)
+    max_tool_calls: int = Field(default=DEFAULT_MAX_TOOL_CALLS, ge=0, le=MAX_SDK_CALL_LIMIT)
+    compaction_tokens: int = Field(default=DEFAULT_COMPACTION_TOKENS, ge=0)
 
     @property
     def output_limits(self) -> OutputLimits:
@@ -332,9 +283,13 @@ class Settings(BaseSettings):
         return types.CompactionConfig(token_threshold=self.compaction_tokens)
 
     model_config = SettingsConfigDict(
+        env_prefix="DEPDIRECTOR_",
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        validate_by_name=True,
+        validate_assignment=True,
+        hide_input_in_errors=True,
     )
 
 

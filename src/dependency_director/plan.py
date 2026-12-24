@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from rich.console import Console
 
 from dependency_director.config import BotConfig, Settings
-from dependency_director.fast_path import check_prs_ci, is_green_and_clean, list_open_bot_prs, parse_pr_status
+from dependency_director.fast_path import check_prs_ci, is_green_and_clean, list_open_bot_prs
 from dependency_director.github_client import GitHubClient
 from dependency_director.logging_config import current_repo
 from dependency_director.render import console as default_console
@@ -20,15 +20,23 @@ from dependency_director.render import (
     render_plan_summary,
     render_repo_header,
 )
-from dependency_director.schemas import PlannedAction, PlannedPr, PlanReport, RepoPlan, RepoVisibility
+from dependency_director.schemas import (
+    CiStatus,
+    MergeStatus,
+    PlannedAction,
+    PlannedPr,
+    PlanReport,
+    RepoPlan,
+    RepoVisibility,
+)
 from dependency_director.target import check_github_token, check_repo_accessible_or_exit, check_repo_visibility
 
 logger = logging.getLogger(__name__)
 
 
 def classify_planned_action(
-    ci_status: str,
-    merge_status: str,
+    ci_status: CiStatus,
+    merge_status: MergeStatus,
     *,
     verify_all: bool = False,
 ) -> PlannedAction:
@@ -78,18 +86,17 @@ async def plan_repo(
         statuses = await check_prs_ci(client, owner, repo_name, [pr.number for pr in bot_prs])
 
         planned_prs: list[PlannedPr] = []
-        for pr, (ci_status, merge_status, status_payload) in zip(bot_prs, statuses, strict=True):
-            parsed = parse_pr_status(status_payload)
+        for pr, status in zip(bot_prs, statuses, strict=True):
             planned_prs.append(
                 PlannedPr(
                     number=pr.number,
                     title=pr.title,
                     author=pr.author,
-                    head_sha=parsed.head_sha if parsed else pr.head.sha,
-                    base_ref=parsed.base_ref if parsed else pr.base.ref,
-                    ci_status=ci_status,
-                    merge_status=merge_status,
-                    action=classify_planned_action(ci_status, merge_status, verify_all=verify_all),
+                    head_sha=status.head_sha or pr.head.sha,
+                    base_ref=status.base_ref or pr.base.ref,
+                    ci_status=status.ci_status,
+                    merge_status=status.merge_status,
+                    action=classify_planned_action(status.ci_status, status.merge_status, verify_all=verify_all),
                 ),
             )
 
@@ -119,10 +126,10 @@ async def run_plan(
         raise ValueError(msg)
     active_settings = settings if settings is not None else Settings()
     effective_visibility: RepoVisibility = visibility if visibility is not None else active_settings.visibility
-    check_github_token(active_settings.github_token, effective_visibility)
+    check_github_token(active_settings.github_token.get_secret_value(), effective_visibility)
 
     active_console = console or default_console
-    client = GitHubClient(token=active_settings.github_token)
+    client = GitHubClient(token=active_settings.github_token.get_secret_value())
     try:
         if repo:
             emit_line(active_console, f"📦 Planning triage for repository: {repo}", style="bold magenta")

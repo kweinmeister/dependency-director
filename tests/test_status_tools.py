@@ -251,6 +251,7 @@ async def test_github_client_get_job_logs_redirect_handling(github_token: str) -
     mock_transport = MagicMock()
     mock_transport.aclose = AsyncMock()
     mock_transport.handle_async_request = AsyncMock(side_effect=mock_handle_request)
+    c.client._mounts.clear()
     c.client._transport = mock_transport
     result = await c.get_job_logs("owner", "repo", 111)
     assert result == "actual log contents"
@@ -917,11 +918,9 @@ async def test_check_ci_legacy_error_state_is_red() -> None:
         },
     )
 
-    ci_status, merge_status, result_json = await _check_ci(mock_client, "owner", "repo", 42)
-    result = json.loads(result_json)
-    assert ci_status == "RED", f"Expected RED but got {ci_status}"
-    assert result["ci_status"] == "RED"
-    assert merge_status == "CLEAN"
+    status = await _check_ci(mock_client, "owner", "repo", 42)
+    assert status.ci_status == "RED", f"Expected RED but got {status.ci_status}"
+    assert status.merge_status == "CLEAN"
 
 
 # --- Issue #1: CONFLICT must not overwrite ci_status ---
@@ -952,12 +951,9 @@ async def test_check_ci_conflict_preserves_green_ci() -> None:
     )
     mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
 
-    ci_status, merge_status, result_json = await _check_ci(mock_client, "owner", "repo", 42)
-    result = json.loads(result_json)
-    assert ci_status == "GREEN", f"Expected GREEN but got {ci_status}"
-    assert merge_status == "CONFLICT"
-    assert result["ci_status"] == "GREEN"
-    assert result["merge_status"] == "CONFLICT"
+    status = await _check_ci(mock_client, "owner", "repo", 42)
+    assert status.ci_status == "GREEN", f"Expected GREEN but got {status.ci_status}"
+    assert status.merge_status == "CONFLICT"
 
 
 @pytest.mark.asyncio
@@ -980,12 +976,9 @@ async def test_check_ci_conflict_preserves_red_ci() -> None:
     )
     mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
 
-    ci_status, merge_status, result_json = await _check_ci(mock_client, "owner", "repo", 42)
-    result = json.loads(result_json)
-    assert ci_status == "RED"
-    assert merge_status == "CONFLICT"
-    assert result["ci_status"] == "RED"
-    assert result["merge_status"] == "CONFLICT"
+    status = await _check_ci(mock_client, "owner", "repo", 42)
+    assert status.ci_status == "RED"
+    assert status.merge_status == "CONFLICT"
 
 
 # --- Issue #2: completed + null conclusion must NOT be PENDING ---
@@ -1019,11 +1012,11 @@ async def test_check_ci_completed_null_conclusion_not_pending() -> None:
     )
     mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
 
-    ci_status, merge_status, result_json = await _check_ci(mock_client, "owner", "repo", 42)
-    result = json.loads(result_json)
-    assert ci_status == "GREEN", f"Expected GREEN but got {ci_status} (null conclusion treated as pending)"
-    assert merge_status == "CLEAN"
-    assert result["ci_status"] == "GREEN"
+    status = await _check_ci(mock_client, "owner", "repo", 42)
+    assert status.ci_status == "GREEN", (
+        f"Expected GREEN but got {status.ci_status} (null conclusion treated as pending)"
+    )
+    assert status.merge_status == "CLEAN"
 
 
 # --- Issue #6: head_sha must be included in _check_ci response ---
@@ -1049,10 +1042,8 @@ async def test_check_ci_includes_head_sha() -> None:
     )
     mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
 
-    _ci_status, _merge_status, result_json = await _check_ci(mock_client, "owner", "repo", 42)
-    result = json.loads(result_json)
-    assert "head_sha" in result, "head_sha must be present in _check_ci response"
-    assert result["head_sha"] == "deadbeef123"
+    status = await _check_ci(mock_client, "owner", "repo", 42)
+    assert status.head_sha == "deadbeef123"
 
 
 @pytest.fixture

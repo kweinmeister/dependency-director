@@ -490,7 +490,7 @@ async def test_run_agent_no_github_token_warns(mock_get_repos: MagicMock, mock_r
     """Missing GITHUB_TOKEN should warn but not exit."""
     mock_get_repos.return_value = ["test-owner/repo-1"]
     mock_run_agent_for_repo.return_value = RepoRunResult(repo="test-owner/repo-1", status="completed")
-    settings = make_settings(github_token="", bots=[])
+    settings = make_settings(github_token="")
     with patch("dependency_director.main.Settings", return_value=settings):
         await run_agent(
             "test-owner",
