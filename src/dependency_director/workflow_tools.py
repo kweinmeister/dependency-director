@@ -13,10 +13,12 @@ from dependency_director.config import (
     LogLimits,
 )
 from dependency_director.github_client import (
+    GitHubAuthenticationError,
     GitHubClient,
     GitHubClientError,
     GitHubForbiddenError,
     GitHubNotFoundError,
+    GitHubRateLimitError,
 )
 from dependency_director.render import format_error
 from dependency_director.schemas import (
@@ -120,6 +122,8 @@ async def _fetch_failed_logs(
             jobs_data = WorkflowJobsResponse.model_validate(
                 await client.get_workflow_run_jobs(owner, repo, run.id),
             )
+        except (GitHubAuthenticationError, GitHubRateLimitError):
+            raise
         except (httpx.HTTPError, GitHubClientError, ValidationError) as e:
             run_errors.append(
                 f"--- WORKFLOW RUN: {workflow} (ID: {run.id}) ---\nFailed to retrieve jobs: {format_error(e)}\n",

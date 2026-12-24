@@ -657,7 +657,7 @@ def _is_git_command_argv(argv: list[str]) -> bool:
 async def _terminate_process(process: asyncio.subprocess.Process, comm_coro: Any) -> None:
     """Close an active communicate coroutine, kill the child process, and reap it."""
     comm_coro.close()
-    with contextlib.suppress(OSError, ProcessLookupError):
+    with contextlib.suppress(OSError):
         process.kill()
     await process.wait()
 

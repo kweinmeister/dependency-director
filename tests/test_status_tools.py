@@ -9,7 +9,12 @@ import httpx as httpx_mod
 import pytest
 
 from dependency_director.config import DEFAULT_BOTS, DEFAULT_MAX_FAILED_JOBS, LogLimits
-from dependency_director.github_client import GitHubClient, GitHubNotFoundError
+from dependency_director.github_client import (
+    GitHubAuthenticationError,
+    GitHubClient,
+    GitHubNotFoundError,
+    GitHubRateLimitError,
+)
 from dependency_director.schemas import FAILING_CONCLUSIONS, PullRequest
 from dependency_director.tools import (
     AgentTools,
@@ -1407,6 +1412,31 @@ async def test_workflow_run_logs_all_runs_failed_returns_run_errors(
     result = await get_pr_workflow_run_logs("owner", "repo", 22)
     assert "Failed to retrieve jobs: GitHubNotFoundError: 404 expired" in result
     assert "No failed jobs found" not in result
+
+
+@pytest.mark.parametrize(
+    "fatal_error",
+    [
+        GitHubAuthenticationError("401 bad credentials"),
+        GitHubRateLimitError("429 rate limited"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_workflow_run_logs_propagates_fatal_github_errors(
+    mock_client: MagicMock,
+    get_pr_workflow_run_logs: ToolFn,
+    fatal_error: Exception,
+) -> None:
+    """Fatal auth and rate-limit errors propagate immediately without querying later workflow runs."""
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={"total_count": 2, "workflow_runs": [_run(101, "First"), _run(102, "Second")]},
+    )
+    mock_client.get_workflow_run_jobs = AsyncMock(side_effect=fatal_error)
+
+    with pytest.raises(type(fatal_error)):
+        await get_pr_workflow_run_logs("owner", "repo", 22)
+    assert mock_client.get_workflow_run_jobs.await_count == 1
 
 
 @pytest.mark.parametrize("cancel_waiter", ["creator", "joiner"])
