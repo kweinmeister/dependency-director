@@ -9,11 +9,31 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from dependency_director.metrics import PrCounts, RepoRunResult, TokenUsage
-from dependency_director.render.base import strip_ansi
+from dependency_director.metrics import HandledPr, PrCounts, RepoRunResult, TokenUsage
+from dependency_director.render.base import append_safe_link, strip_ansi
 from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
 
 _SECONDS_PER_MINUTE = 60
+_MAX_SUMMARY_PR_DETAILS = 10
+
+
+def _format_handled_prs(owner: str, handled_prs: Sequence[HandledPr]) -> Text:
+    """Format handled PR references compactly, stripping redundant ``owner/`` prefixes."""
+    multi_outcome = len({hp.outcome for hp in handled_prs}) > 1
+    owner_prefix = f"{owner}/"
+    text = Text()
+    shown = handled_prs[:_MAX_SUMMARY_PR_DETAILS]
+    for idx, hp in enumerate(shown):
+        if idx:
+            text.append(", ")
+        repo_label = hp.repo.removeprefix(owner_prefix) if hp.repo.startswith(owner_prefix) else hp.repo
+        append_safe_link(text, f"{repo_label}#{hp.number}", hp.html_url)
+        if multi_outcome:
+            text.append(f" ({hp.outcome})", style="muted")
+    overflow = len(handled_prs) - len(shown)
+    if overflow > 0:
+        text.append(f", +{overflow} more", style="muted")
+    return text
 
 
 def format_duration(seconds: float) -> str:
@@ -61,23 +81,30 @@ def build_run_summary_panel(
     scanned: int,
     completed: int,
     incomplete: Sequence[str],
-    skipped: int,
+    idle: int = 0,
     failed: Sequence[str],
     total_usage: TokenUsage,
     pr_counts: PrCounts | None = None,
+    handled_prs: Sequence[HandledPr] = (),
     visibility: RepoVisibility = "all",
     dry_run: bool = False,
+    auto_merge: bool | None = None,
+    fast_path_only: bool = False,
     duration_seconds: float | None = None,
 ) -> Panel:
     """Build an 80-col-safe rollup summary panel for a multi-repo scan."""
     counts = [f"{scanned} scanned", f"{completed} completed"]
     if incomplete:
         counts.append(f"{len(incomplete)} incomplete")
-    counts.extend([f"{skipped} skipped", f"{len(failed)} failed"])
+    counts.extend([f"{idle} idle", f"{len(failed)} failed"])
 
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold")
     grid.add_column()
+    if auto_merge is not None:
+        mode_label = "dry-run" if dry_run else "live"
+        auto_merge_label = "on" if auto_merge else "off"
+        grid.add_row("Mode", f"{mode_label} · auto-merge: {auto_merge_label}")
     grid.add_row("Repositories", ", ".join(counts))
     effective_pr_counts = pr_counts if pr_counts is not None else PrCounts()
     if effective_pr_counts.total:
@@ -92,14 +119,19 @@ def build_run_summary_panel(
             if count
         ]
         grid.add_row("PRs", ", ".join(pr_parts))
-    grid.add_row(
-        "Tokens",
-        (
-            f"Input: {total_usage.input_tokens:,} (Cached: {total_usage.cached_tokens:,})\n"
-            f"Output: {total_usage.output_tokens:,} (Thinking: {total_usage.thinking_tokens:,})\n"
-            f"Total: {total_usage.total_tokens:,}"
-        ),
-    )
+    if handled_prs:
+        grid.add_row("Details", _format_handled_prs(owner, handled_prs))
+    if total_usage == TokenUsage():
+        grid.add_row("Tokens", "0 (fast path only)" if fast_path_only else "0")
+    else:
+        grid.add_row(
+            "Tokens",
+            (
+                f"Input: {total_usage.input_tokens:,} (Cached: {total_usage.cached_tokens:,})\n"
+                f"Output: {total_usage.output_tokens:,} (Thinking: {total_usage.thinking_tokens:,})\n"
+                f"Total: {total_usage.total_tokens:,}"
+            ),
+        )
     if duration_seconds is not None:
         grid.add_row("Duration", format_duration(duration_seconds))
     if incomplete:
@@ -128,13 +160,16 @@ def render_run_summary(
     *,
     visibility: RepoVisibility = "all",
     dry_run: bool = False,
+    auto_merge: bool | None = None,
     duration_seconds: float | None = None,
 ) -> None:
     """Print a rollup summary panel after a multi-repo scan completes."""
     completed = sum(1 for r in results if r.status == "completed")
     incomplete = [r.repo for r in results if r.status == "incomplete"]
-    skipped = sum(1 for r in results if r.status == "no_prs")
+    idle = sum(1 for r in results if r.status == "no_prs")
     failed = [r.repo for r in results if r.status == "failed"]
+    handled_prs = [hp for r in results for hp in r.handled_prs]
+    fast_path_only = completed > 0 and not failed and not incomplete and not any(r.used_agent for r in results)
 
     target_console.print(
         build_run_summary_panel(
@@ -142,12 +177,15 @@ def render_run_summary(
             scanned=len(results),
             completed=completed,
             incomplete=incomplete,
-            skipped=skipped,
+            idle=idle,
             failed=failed,
             total_usage=TokenUsage.sum(r.usage for r in results),
             pr_counts=PrCounts.sum(r.pr_counts for r in results),
+            handled_prs=handled_prs,
             visibility=visibility,
             dry_run=dry_run,
+            auto_merge=auto_merge,
+            fast_path_only=fast_path_only,
             duration_seconds=duration_seconds,
         ),
     )

@@ -1,7 +1,7 @@
 """Run-accounting models and outcome parsing with zero terminal/UI dependencies."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, NamedTuple, Self
 
 PrOutcome = Literal["merged", "fixed", "rebased", "skipped"]
@@ -112,6 +112,32 @@ def parse_pr_outcomes(text: str) -> dict[int, PrOutcome]:
     return outcomes
 
 
+class HandledPr(NamedTuple):
+    """A single pull request outcome recorded during a repository run."""
+
+    repo: str
+    number: int
+    outcome: PrOutcome
+    html_url: str = ""
+
+
+def build_handled_prs(
+    repo: str,
+    pr_urls: Mapping[int, str],
+    outcomes: Mapping[int, PrOutcome],
+    ordered_numbers: Sequence[int] = (),
+) -> tuple[HandledPr, ...]:
+    """Build ordered HandledPr records from per-PR outcomes and PR URLs."""
+    if not outcomes:
+        return ()
+    ordered: list[int] = [num for num in ordered_numbers if num in outcomes]
+    seen = set(ordered)
+    ordered.extend(num for num in outcomes if num not in seen)
+    return tuple(
+        HandledPr(repo=repo, number=num, outcome=outcomes[num], html_url=pr_urls.get(num, "")) for num in ordered
+    )
+
+
 class RepoRunResult(NamedTuple):
     """Outcome and token accounting for a single repository run."""
 
@@ -121,6 +147,8 @@ class RepoRunResult(NamedTuple):
     error: str = ""
     pr_counts: PrCounts = PrCounts()
     duration_seconds: float | None = None
+    handled_prs: tuple[HandledPr, ...] = ()
+    used_agent: bool = False
 
 
 def extract_token_usage(agent: Any) -> TokenUsage:

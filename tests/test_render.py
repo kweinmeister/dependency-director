@@ -457,7 +457,7 @@ def test_build_run_summary_panel_fits_80_columns_and_escapes_owner() -> None:
             scanned=48,
             completed=5,
             incomplete=[],
-            skipped=41,
+            idle=41,
             failed=["org/repo-a", "org/repo-b"],
             total_usage=usage,
         ),
@@ -466,7 +466,7 @@ def test_build_run_summary_panel_fits_80_columns_and_escapes_owner() -> None:
 
     assert "|" not in rendered
     assert "Run Summary — [bold]org" in rendered
-    assert "48 scanned, 5 completed, 41 skipped, 2 failed" in rendered
+    assert "48 scanned, 5 completed, 41 idle, 2 failed" in rendered
     assert "Input: 1,300 (Cached: 500)" in rendered
     assert "Output: 325 (Thinking: 125)" in rendered
     assert "Total: 1,625" in rendered
@@ -492,7 +492,7 @@ def test_build_run_summary_panel_handles_large_token_totals_at_80_columns() -> N
             scanned=100,
             completed=42,
             incomplete=[],
-            skipped=58,
+            idle=58,
             failed=[],
             total_usage=usage,
         ),
@@ -554,7 +554,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
             scanned=5,
             completed=3,
             incomplete=[],
-            skipped=2,
+            idle=2,
             failed=[],
             total_usage=usage,
             pr_counts=PrCounts(merged=12, fixed=2, rebased=4, skipped=1),
@@ -572,7 +572,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
             scanned=2,
             completed=1,
             incomplete=[],
-            skipped=1,
+            idle=1,
             failed=[],
             total_usage=usage,
             pr_counts=PrCounts(merged=3),
@@ -590,7 +590,7 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
             scanned=2,
             completed=1,
             incomplete=[],
-            skipped=1,
+            idle=1,
             failed=[],
             total_usage=usage,
             pr_counts=PrCounts(),
@@ -649,7 +649,7 @@ def test_build_run_summary_panel_title_includes_scope(
             scanned=2,
             completed=1,
             incomplete=[],
-            skipped=1,
+            idle=1,
             failed=[],
             total_usage=TokenUsage(),
             visibility=visibility,
@@ -1015,14 +1015,13 @@ def test_configure_logging_idempotent_stderr_and_repo_context(capsys: pytest.Cap
 
 
 def test_configure_logging_error_level_keeps_sdk_warnings_for_collector(capsys: pytest.CaptureFixture[str]) -> None:
-    """Under --log-level error, root WARNING records stay off stderr yet reach _SdkIssueCollector."""
+    """Under --log-level error, root WARNING records stay off stderr yet reach SdkIssueCollector."""
     import logging
 
-    from dependency_director.logging_config import configure_logging
-    from dependency_director.main import _SdkIssueCollector
+    from dependency_director.logging_config import SdkIssueCollector, configure_logging
 
     configure_logging(level=logging.ERROR)
-    collector = _SdkIssueCollector("org/demo")
+    collector = SdkIssueCollector("org/demo")
     root_logger = logging.getLogger()
     root_logger.addHandler(collector)
     try:
@@ -1167,7 +1166,7 @@ def test_panels_use_border_style_and_never_force_interior_style() -> None:
         scanned=1,
         completed=1,
         incomplete=[],
-        skipped=0,
+        idle=0,
         failed=[],
         total_usage=usage,
     )
@@ -1179,7 +1178,7 @@ def test_panels_use_border_style_and_never_force_interior_style() -> None:
         scanned=1,
         completed=0,
         incomplete=["org/a"],
-        skipped=0,
+        idle=0,
         failed=[],
         total_usage=usage,
     )
@@ -1191,7 +1190,7 @@ def test_panels_use_border_style_and_never_force_interior_style() -> None:
         scanned=1,
         completed=0,
         incomplete=[],
-        skipped=0,
+        idle=0,
         failed=["org/b"],
         total_usage=usage,
     )
@@ -1211,7 +1210,7 @@ def test_all_render_panels_and_diff_neutralize_ansi_markup_and_emoji() -> None:
             scanned=2,
             completed=0,
             incomplete=[poison],
-            skipped=0,
+            idle=0,
             failed=[poison],
             total_usage=TokenUsage(),
         ),
@@ -1448,10 +1447,12 @@ async def test_run_agent_and_run_plan_wrap_get_repositories_with_status_spinner(
     ):
         await run_agent("org", concurrency=2, max_attempts=1, settings=settings, sandbox_validated=True)
 
-    assert len(active_events) == 3
+    assert len(active_events) == 5
     assert active_events[0].startswith("enter:Fetching repositories for owner 'org'")
     assert active_events[1] == "exit"
-    assert active_events[2] == "worker"
+    assert active_events[2].startswith("enter:Scanning 1 repositories for open bot PRs")
+    assert active_events[3] == "exit"
+    assert active_events[4] == "worker"
 
     plan_events: list[str] = []
 
@@ -1550,3 +1551,136 @@ async def test_render_tool_call_splits_compound_shell_commands_onto_indented_lin
         '  $ git commit -m "fix \\"a\\" && b"',
         "    && git push origin main",
     ]
+
+
+def test_build_run_summary_panel_collapses_zero_tokens_and_renders_pr_details() -> None:
+    """Zero-token runs collapse Tokens to one line and render compact PR details with overflow."""
+    from dependency_director.metrics import HandledPr
+
+    single_outcome_prs = [
+        HandledPr(repo="org/alpha", number=10, outcome="merged", html_url="https://github.com/org/alpha/pull/10"),
+        HandledPr(repo="org/beta", number=20, outcome="merged", html_url="https://github.com/org/beta/pull/20"),
+    ]
+    console = _recording_console(80)
+    console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=5,
+            completed=2,
+            incomplete=[],
+            idle=3,
+            failed=[],
+            total_usage=TokenUsage(),
+            pr_counts=PrCounts(merged=2),
+            handled_prs=single_outcome_prs,
+            fast_path_only=True,
+        ),
+    )
+    rendered = console.export_text()
+    assert "5 scanned, 2 completed, 3 idle, 0 failed" in rendered
+    assert "0 (fast path only)" in rendered
+    assert "Input:" not in rendered
+    assert "Details" in rendered
+    assert "alpha#10, beta#20" in rendered
+    assert "(merged)" not in rendered
+    assert all(len(line) <= 80 for line in rendered.splitlines())
+
+    mixed_prs = [
+        HandledPr(repo=f"org/r{i}", number=i, outcome="merged" if i % 2 == 0 else "rebased") for i in range(1, 13)
+    ]
+    overflow_console = _recording_console(80)
+    overflow_console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=12,
+            completed=12,
+            incomplete=[],
+            idle=0,
+            failed=[],
+            total_usage=TokenUsage(),
+            pr_counts=PrCounts(merged=6, rebased=6),
+            handled_prs=mixed_prs,
+        ),
+    )
+    overflow_rendered = overflow_console.export_text()
+    assert "r1#1 (rebased)" in overflow_rendered
+    assert "r2#2 (merged)" in overflow_rendered
+    assert "+2 more" in overflow_rendered
+    assert all(len(line) <= 80 for line in overflow_rendered.splitlines())
+
+
+def test_safe_https_url_rejects_non_https_and_control_chars() -> None:
+    """safe_https_url allows clean HTTPS URLs and rejects unsafe schemes, hostless URLs, and non-ASCII."""
+    from dependency_director.render import safe_https_url
+
+    assert safe_https_url("https://github.com/org/repo/pull/42") == "https://github.com/org/repo/pull/42"
+    assert safe_https_url("http://github.com/org/repo/pull/42") == ""
+    assert safe_https_url("javascript:alert(1)") == ""
+    assert safe_https_url("https://") == ""
+    assert safe_https_url("https:///org/repo/pull/42") == ""
+    assert safe_https_url("https://github.com/org/répo/pull/42") == ""
+    assert safe_https_url("https://github.com/org/repo\x1b]8;;evil\x07") == ""
+    assert safe_https_url("https://github.com/org/repo/pull/42 extra") == ""
+
+
+def test_append_safe_link_uses_rich_style_object() -> None:
+    """append_safe_link attaches a Style(link=...) span without Rich style-DSL string interpolation."""
+    from rich.style import Style
+    from rich.text import Text
+
+    from dependency_director.render import append_safe_link
+
+    text = Text()
+    append_safe_link(text, "#42", "https://github.com/org/repo/pull/42")
+    assert text.plain == "#42"
+    assert len(text.spans) == 1
+    assert isinstance(text.spans[0].style, Style)
+    assert text.spans[0].style.link == "https://github.com/org/repo/pull/42"
+
+    unsafe = Text()
+    append_safe_link(unsafe, "#42", "https://")
+    assert unsafe.plain == "#42"
+    assert unsafe.spans == []
+
+
+def test_build_run_summary_panel_distinguishes_fast_path_only_and_shows_mode() -> None:
+    """Zero-token rows only say '(fast path only)' when fast path ran, and Mode row shows live/auto-merge."""
+    idle_console = _recording_console(80)
+    idle_console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=5,
+            completed=0,
+            incomplete=[],
+            idle=5,
+            failed=[],
+            total_usage=TokenUsage(),
+            auto_merge=False,
+        ),
+    )
+    idle_rendered = idle_console.export_text()
+    assert "Tokens" in idle_rendered
+    assert "(fast path only)" not in idle_rendered
+    assert "Mode" in idle_rendered
+    assert "live · auto-merge: off" in idle_rendered
+    assert all(len(line) <= 80 for line in idle_rendered.splitlines())
+
+    fp_console = _recording_console(80)
+    fp_console.print(
+        build_run_summary_panel(
+            "org",
+            scanned=5,
+            completed=2,
+            incomplete=[],
+            idle=3,
+            failed=[],
+            total_usage=TokenUsage(),
+            fast_path_only=True,
+            dry_run=True,
+            auto_merge=True,
+        ),
+    )
+    fp_rendered = fp_console.export_text()
+    assert "0 (fast path only)" in fp_rendered
+    assert "dry-run · auto-merge: on" in fp_rendered
+    assert all(len(line) <= 80 for line in fp_rendered.splitlines())

@@ -21,7 +21,7 @@ from dependency_director.main import (
     run_agent,
     run_agent_for_repo,
 )
-from dependency_director.metrics import PrCounts, RepoRunResult, TokenUsage
+from dependency_director.metrics import HandledPr, PrCounts, RepoRunResult, TokenUsage
 from dependency_director.schemas import RepositoryPayload, RepoVisibility
 
 from .conftest import make_settings
@@ -42,7 +42,6 @@ async def test_get_repositories_filters_forks(github_token: str) -> None:
         {"name": "repo-2", "fork": True},
         {"name": "repo-3", "fork": False},
     ]
-    mock_repos_page2: list[dict[str, Any]] = []
     with patch("httpx.AsyncClient.get") as mock_get:
         mock_user = MagicMock()
         mock_user.status_code = 200
@@ -50,13 +49,10 @@ async def test_get_repositories_filters_forks(github_token: str) -> None:
         mock_response1 = MagicMock()
         mock_response1.status_code = 200
         mock_response1.json.return_value = mock_repos_page1
-        mock_response2 = MagicMock()
-        mock_response2.status_code = 200
-        mock_response2.json.return_value = mock_repos_page2
-        mock_get.side_effect = [mock_user, mock_response1, mock_response2]
+        mock_get.side_effect = [mock_user, mock_response1]
         repos = await get_repositories(owner="test-owner", token=github_token)
         assert repos == ["test-owner/repo-1", "test-owner/repo-3"]
-        assert mock_get.call_count == 3
+        assert mock_get.call_count == 2
         _, kwargs = mock_get.call_args_list[1]
         assert "Authorization" in kwargs["headers"]
         assert kwargs["headers"]["Authorization"] == f"Bearer {github_token}"
@@ -107,7 +103,8 @@ async def test_get_repositories_pagination(github_token: str) -> None:
         response_3.status_code = 200
         response_3.json.return_value = page_3_data
         mock_get.side_effect = [mock_user, response_1, response_2, response_3]
-        repos = await get_repositories(owner="test-owner", token=github_token)
+        with patch("dependency_director.github_client._LIST_PAGE_SIZE", 1):
+            repos = await get_repositories(owner="test-owner", token=github_token)
         assert repos == ["test-owner/repo-1", "test-owner/repo-2"]
         assert mock_get.call_count == 4
 
@@ -141,51 +138,24 @@ async def test_run_agent_concurrency(
         )
         mock_get_repos.assert_called_once_with("test-owner", "placeholder", visibility="all")
         assert mock_run_agent_for_repo.call_count == 3
-        mock_run_agent_for_repo.assert_any_call(
-            "test-owner/repo-1",
-            settings,
-            3,
-            quiet_no_prs=True,
-            progress_prefix="[1/3]",
-            repo_label="repo-1",
-            dry_run=True,
-            auto_merge=True,
-            verify_all=True,
-            standalone_fix=False,
-            fix_base=False,
-            review_wait=5,
-            hint=None,
-        )
-        mock_run_agent_for_repo.assert_any_call(
-            "test-owner/repo-2",
-            settings,
-            3,
-            quiet_no_prs=True,
-            progress_prefix="[2/3]",
-            repo_label="repo-2",
-            dry_run=True,
-            auto_merge=True,
-            verify_all=True,
-            standalone_fix=False,
-            fix_base=False,
-            review_wait=5,
-            hint=None,
-        )
-        mock_run_agent_for_repo.assert_any_call(
-            "test-owner/repo-3",
-            settings,
-            3,
-            quiet_no_prs=True,
-            progress_prefix="[3/3]",
-            repo_label="repo-3",
-            dry_run=True,
-            auto_merge=True,
-            verify_all=True,
-            standalone_fix=False,
-            fix_base=False,
-            review_wait=5,
-            hint=None,
-        )
+        shared_clients = {call.kwargs["client"] for call in mock_run_agent_for_repo.call_args_list}
+        assert len(shared_clients) == 1
+        shared_client = next(iter(shared_clients))
+        assert isinstance(shared_client, GitHubClient)
+        for idx, repo_name in enumerate(("test-owner/repo-1", "test-owner/repo-2", "test-owner/repo-3"), start=1):
+            call = mock_run_agent_for_repo.call_args_list[idx - 1]
+            assert call.args == (repo_name, settings, 3)
+            assert call.kwargs["quiet_no_prs"] is True
+            assert call.kwargs["progress_prefix"] == f"[{idx}/3]"
+            assert call.kwargs["repo_label"] == f"repo-{idx}"
+            assert call.kwargs["dry_run"] is True
+            assert call.kwargs["auto_merge"] is True
+            assert call.kwargs["verify_all"] is True
+            assert call.kwargs["standalone_fix"] is False
+            assert call.kwargs["fix_base"] is False
+            assert call.kwargs["review_wait"] == 5
+            assert call.kwargs["hint"] is None
+            assert call.kwargs["prefetched_bot_prs"] is not None
 
 
 @pytest.mark.asyncio
@@ -442,7 +412,7 @@ async def test_run_agent_vertex_no_api_key_succeeds(
 
 @pytest.mark.asyncio
 async def test_run_agent_no_api_key_no_vertex_exits(github_token: str) -> None:
-    """Without Vertex and without API key, should exit."""
+    """Without Vertex and without API key, eager agent mode (--verify-all) should exit."""
     settings = make_settings(gemini_api_key="", github_token=github_token, vertex=False)
     with patch("dependency_director.main.Settings", return_value=settings), pytest.raises(SystemExit):
         await run_agent(
@@ -452,7 +422,7 @@ async def test_run_agent_no_api_key_no_vertex_exits(github_token: str) -> None:
             repo=None,
             dry_run=False,
             auto_merge=False,
-            verify_all=False,
+            verify_all=True,
             standalone_fix=False,
             fix_base=False,
             review_wait=0,
@@ -461,7 +431,7 @@ async def test_run_agent_no_api_key_no_vertex_exits(github_token: str) -> None:
 
 @pytest.mark.asyncio
 async def test_run_agent_vertex_missing_project_exits(github_token: str) -> None:
-    """Vertex AI without project+location should exit."""
+    """Vertex AI without project+location should exit in eager agent mode."""
     settings = make_settings(
         gemini_api_key="",
         github_token=github_token,
@@ -477,7 +447,7 @@ async def test_run_agent_vertex_missing_project_exits(github_token: str) -> None
             repo=None,
             dry_run=False,
             auto_merge=False,
-            verify_all=False,
+            verify_all=True,
             standalone_fix=False,
             fix_base=False,
             review_wait=0,
@@ -581,7 +551,7 @@ async def test_get_repositories_authenticated_owner(github_token: str) -> None:
     with patch("httpx.AsyncClient.get", side_effect=side_effect):
         repos = await get_repositories(owner=owner, token=token)
         assert repos == ["test-owner/repo-priv"]
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert "user/repos?affiliation=owner" in str(calls[1])
 
 
@@ -615,7 +585,7 @@ async def test_get_repositories_other_owner(github_token: str) -> None:
     with patch("httpx.AsyncClient.get", side_effect=side_effect):
         repos = await get_repositories(owner=owner, token=token)
         assert repos == [f"{owner}/repo-pub"]
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert f"orgs/{owner}/repos?type=sources" in str(calls[1])
 
 
@@ -648,7 +618,7 @@ async def test_get_repositories_user_endpoint_fails(github_token: str) -> None:
     with patch("httpx.AsyncClient.get", side_effect=side_effect):
         repos = await get_repositories(owner=owner, token=token)
         assert repos == [f"{owner}/repo-pub"]
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert f"orgs/{owner}/repos?type=sources" in str(calls[1])
 
 
@@ -708,7 +678,7 @@ async def test_get_repositories_user_repos_404_fallback(github_token: str) -> No
     with patch("httpx.AsyncClient.get", side_effect=side_effect):
         repos = await get_repositories(owner=owner, token=token)
         assert repos == ["test-owner/public-repo"]
-        assert len(calls) == 4
+        assert len(calls) == 3
         assert "user/repos" in calls[1]
         assert "users/test-owner/repos" in calls[2]
 
@@ -724,9 +694,6 @@ async def test_get_repositories_token_caching(github_token: str) -> None:
     mock_repos_response = MagicMock()
     mock_repos_response.status_code = 200
     mock_repos_response.json.return_value = [{"name": "repo-1", "fork": False}]
-    mock_empty = MagicMock()
-    mock_empty.status_code = 200
-    mock_empty.json.return_value = []
     calls: list[Any] = []
 
     def side_effect(url: Any, *_args: Any, **_kwargs: Any) -> Any:
@@ -734,9 +701,7 @@ async def test_get_repositories_token_caching(github_token: str) -> None:
         if "api.github.com/user" in str(url) and "repos" not in str(url):
             return mock_user_response
         if "api.github.com/user/repos" in str(url):
-            if len(calls) == 2 or len(calls) == 4:
-                return mock_repos_response
-            return mock_empty
+            return mock_repos_response
         msg = f"Unexpected URL: {url}"
         raise ValueError(msg)
 
@@ -745,20 +710,20 @@ async def test_get_repositories_token_caching(github_token: str) -> None:
         try:
             repos_1 = await client.get_repositories(owner=owner)
             assert repos_1 == ["test-owner/repo-1"]
-            assert len(calls) == 3
+            assert len(calls) == 2
             assert "user" in calls[0]
             assert "user/repos" in calls[1]
             repos_2 = await client.get_repositories(owner=owner)
             assert repos_2 == ["test-owner/repo-1"]
-            assert len(calls) == 5
-            assert "user/repos" in calls[3]
+            assert len(calls) == 3
+            assert "user/repos" in calls[2]
         finally:
             await client.close()
 
 
 @pytest.mark.asyncio
 async def test_run_agent_without_settings_validates_sandbox_requirements(github_token: str) -> None:
-    """Direct run_agent() calls without pre-built settings must still validate sandbox requirements."""
+    """Direct run_agent() calls without pre-built settings must validate sandbox requirements in eager mode."""
     settings = make_settings(github_token=github_token)
     with (
         patch("dependency_director.main.Settings", return_value=settings),
@@ -772,6 +737,7 @@ async def test_run_agent_without_settings_validates_sandbox_requirements(github_
                 max_attempts=3,
                 repo="test-owner/repo",
                 dry_run=True,
+                verify_all=True,
             )
         assert exc_info.value.code == 1
         mock_srt.assert_called_once()
@@ -1013,6 +979,7 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
                 thinking_tokens=100,
                 total_tokens=1_250,
             ),
+            used_agent=True,
         ),
         RepoRunResult(repo="test-owner/repo-idle", status="no_prs"),
         RepoRunResult(
@@ -1026,6 +993,7 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
                 total_tokens=375,
             ),
             error="RuntimeError: mid-run failure",
+            used_agent=True,
         ),
         httpx_mod.ReadTimeout(""),
     ]
@@ -1051,7 +1019,7 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
 
     # Final rollup summary panel (sums both completed and partial-fail token spend)
     assert "Run Summary — test-owner" in output
-    assert "4 scanned, 1 completed, 1 skipped, 2 failed" in output
+    assert "4 scanned, 1 completed, 1 idle, 2 failed" in output
     assert "Input: 1,300 (Cached: 500)" in output
     assert "Output: 325 (Thinking: 125)" in output
     assert "Total: 1,625" in output
@@ -1163,6 +1131,7 @@ async def test_run_agent_for_repo_returns_structured_results(
                 total_tokens=150,
             ),
             error="ReadTimeout",
+            used_agent=True,
         ),
     )
 
@@ -1194,6 +1163,7 @@ async def test_run_agent_for_repo_returns_structured_results(
                 thinking_tokens=50,
                 total_tokens=650,
             ),
+            used_agent=True,
         ),
     )
 
@@ -1309,6 +1279,11 @@ async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
             status="completed",
             usage=TokenUsage(),
             pr_counts=PrCounts(merged=len(settings.bots)),
+            handled_prs=tuple(
+                HandledPr(repo="test-owner/green-repo", number=12 + i, outcome="merged")
+                for i in range(len(settings.bots))
+            ),
+            used_agent=False,
         ),
     )
     mock_agent_class.assert_not_called()
@@ -1887,3 +1862,345 @@ async def test_run_agent_for_repo_resets_current_repo_context(
     settings = make_settings(github_token=github_token, gemini_api_key="placeholder-key")
     await run_agent_for_repo(repo="test-owner/test-repo", settings=settings, max_attempts=1, dry_run=True)
     assert current_repo.get() == ""
+
+
+@pytest.mark.asyncio
+async def test_run_agent_collapses_idle_repos_and_shares_single_github_client(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Multi-repo discovery shares one GitHubClient, collapses idle repos, and omits redundant fast-path footers."""
+    from dependency_director.schemas import PullRequest
+
+    pr_active = PullRequest.model_validate(
+        {
+            "number": 206,
+            "title": "bump deps",
+            "html_url": "https://github.com/test-owner/active/pull/206",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client = MagicMock(spec=GitHubClient)
+
+    async def fake_list_open_prs(_owner: str, repo_name: str) -> list[PullRequest]:
+        return [pr_active] if repo_name == "active" else []
+
+    mock_client.list_open_prs = AsyncMock(side_effect=fake_list_open_prs)
+    mock_client.close = AsyncMock()
+
+    settings = make_settings(github_token=github_token, gemini_api_key="")
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client) as mock_cls,
+        patch(
+            "dependency_director.main.get_repositories",
+            new_callable=AsyncMock,
+            return_value=["test-owner/idle-1", "test-owner/active", "test-owner/idle-2"],
+        ),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]),
+        patch("dependency_director.main.is_srt_available", return_value=False) as mock_srt,
+    ):
+        results = await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            dry_run=False,
+            settings=settings,
+            sandbox_validated=True,
+        )
+
+    assert [r.status for r in results] == ["no_prs", "completed", "no_prs"]
+    assert mock_cls.call_count == 1
+    mock_client.close.assert_awaited_once()
+    mock_srt.assert_not_called()
+
+    output = capsys.readouterr().out
+    assert "Initializing dependency-director (live · auto-merge: off)" in output
+    assert "Found 1 repositories with open bot PRs (2 idle of 3) — processing with concurrency=1." in output
+    assert "— no open bot PRs" not in output
+    assert "Finished processing for repository: test-owner/active" not in output
+    assert "3 scanned, 1 completed, 2 idle, 0 failed" in output
+    assert "active#206" in output
+    assert "0 (fast path only)" in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_all_repos_idle_prints_concise_summary(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When discovery finds zero open bot PRs across all repos, print one concise message and summary."""
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.list_open_prs = AsyncMock(return_value=[])
+    mock_client.close = AsyncMock()
+    settings = make_settings(github_token=github_token, gemini_api_key="")
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        patch(
+            "dependency_director.main.get_repositories",
+            new_callable=AsyncMock,
+            return_value=["test-owner/a", "test-owner/b"],
+        ),
+    ):
+        results = await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            visibility="public",
+            settings=settings,
+            sandbox_validated=True,
+        )
+
+    assert [r.status for r in results] == ["no_prs", "no_prs"]
+    mock_client.close.assert_awaited_once()
+    output = capsys.readouterr().out
+    assert "No open bot PRs found across 2 public repositories." in output
+    assert "2 scanned, 0 completed, 2 idle, 0 failed" in output
+    assert "(fast path only)" not in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_lazy_prereqs_isolate_failure_on_agent_fallback(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fast-path repos still succeed while an agent-fallback repo fails cleanly when GEMINI_API_KEY is missing."""
+    from dependency_director.schemas import PullRequest
+
+    pr_green = PullRequest.model_validate(
+        {
+            "number": 10,
+            "title": "green bump",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    pr_red = PullRequest.model_validate(
+        {
+            "number": 20,
+            "title": "red bump",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.list_open_prs = AsyncMock(
+        side_effect=lambda _o, r: [pr_green] if r == "green-repo" else [pr_red],
+    )
+    mock_client.close = AsyncMock()
+
+    async def fast_path_side_effect(
+        _owner: str,
+        repo_name: str,
+        bot_prs: list[PullRequest],
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> list[PullRequest]:
+        return [] if repo_name == "green-repo" else list(bot_prs)
+
+    settings = make_settings(github_token=github_token, gemini_api_key="")
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        patch(
+            "dependency_director.main.get_repositories",
+            new_callable=AsyncMock,
+            return_value=["test-owner/green-repo", "test-owner/red-repo"],
+        ),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=fast_path_side_effect),
+    ):
+        results = await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            settings=settings,
+            sandbox_validated=True,
+        )
+
+    assert [r.status for r in results] == ["completed", "failed"]
+    assert "GEMINI_API_KEY is required" in results[1].error
+    captured = capsys.readouterr()
+    assert "GEMINI_API_KEY is required" in captured.err
+    assert "2 scanned, 1 completed, 0 idle, 1 failed" in captured.out
+
+
+@pytest.mark.asyncio
+async def test_run_agent_eager_mode_validates_api_keys_even_when_sandbox_validated(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Direct run_agent(..., verify_all=True, sandbox_validated=True) must still validate API keys before GitHub."""
+    settings = make_settings(github_token=github_token, gemini_api_key="")
+    with (
+        patch("dependency_director.main.get_repositories", new_callable=AsyncMock) as mock_get_repos,
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            verify_all=True,
+            settings=settings,
+            sandbox_validated=True,
+        )
+    assert exc_info.value.code == 1
+    assert "GEMINI_API_KEY is required" in capsys.readouterr().err
+    mock_get_repos.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_discover_open_bot_prs_returns_named_records_and_excludes_semaphore_wait() -> None:
+    """discover_open_bot_prs returns RepoDiscovery NamedTuples whose duration excludes semaphore wait."""
+    from dependency_director.scan import RepoDiscovery, discover_open_bot_prs
+
+    clock = [10.0]
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_check(owner: str, repo_name: str, _client: GitHubClient, _bots: Any) -> list[Any]:
+        _ = owner
+        if repo_name == "r1":
+            entered_first.set()
+            await release_first.wait()
+            return []
+        clock[0] += 0.25
+        return []
+
+    async def advance_clock() -> None:
+        await entered_first.wait()
+        clock[0] = 60.0
+        release_first.set()
+
+    mock_client = MagicMock(spec=GitHubClient)
+    with patch("dependency_director.scan.time.perf_counter", side_effect=lambda: clock[0]):
+        discovered, _ = await asyncio.gather(
+            discover_open_bot_prs(
+                ["org/r1", "org/r2"],
+                mock_client,
+                make_settings().bots,
+                concurrency=1,
+                check_open_prs_fn=fake_check,
+            ),
+            advance_clock(),
+        )
+
+    assert all(isinstance(item, RepoDiscovery) for item in discovered)
+    r2 = next(item for item in discovered if item.repo == "org/r2")
+    assert r2.bot_prs == []
+    assert r2.error is None
+    assert r2.duration_seconds == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_run_agent_isolates_discovery_error_and_reports_in_summary(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A discovery exception on one repo is isolated while sibling repos succeed and summary records it as failed."""
+    from dependency_director.schemas import PullRequest
+
+    pr_ok = PullRequest.model_validate(
+        {
+            "number": 5,
+            "title": "bump deps",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client = MagicMock(spec=GitHubClient)
+
+    async def list_prs_side_effect(_owner: str, repo_name: str) -> list[PullRequest]:
+        if repo_name == "ok-repo":
+            return [pr_ok]
+        if repo_name == "broken-repo":
+            msg = "403 forbidden"
+            raise RuntimeError(msg)
+        return []
+
+    mock_client.list_open_prs = AsyncMock(side_effect=list_prs_side_effect)
+    mock_client.close = AsyncMock()
+    settings = make_settings(github_token=github_token, gemini_api_key="")
+
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        patch(
+            "dependency_director.main.get_repositories",
+            new_callable=AsyncMock,
+            return_value=["test-owner/ok-repo", "test-owner/broken-repo", "test-owner/idle-repo"],
+        ),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]),
+    ):
+        results = await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            settings=settings,
+            sandbox_validated=True,
+        )
+
+    assert [r.status for r in results] == ["completed", "failed", "no_prs"]
+    assert results[1].error == "RuntimeError: 403 forbidden"
+    output = capsys.readouterr().out
+    assert "❌ Error scanning repository test-owner/broken-repo: RuntimeError: 403 forbidden" in output
+    assert "3 scanned, 1 completed, 1 idle, 1 failed" in output
+    assert "test-owner/broken-repo" in output
+    assert "(fast path only)" not in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_concurrent_lazy_srt_failure_probes_and_reports_once(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Under concurrency > 1, lazy srt validation probes and prints its diagnostic error only once."""
+    from dependency_director.schemas import PullRequest
+
+    both_ready = asyncio.Barrier(2)
+
+    async def synchronized_fast_path(
+        _owner: str,
+        _repo: str,
+        bot_prs: list[PullRequest],
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> list[PullRequest]:
+        await both_ready.wait()
+        return list(bot_prs)
+
+    pr_red = PullRequest.model_validate(
+        {
+            "number": 9,
+            "title": "red bump",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.list_open_prs = AsyncMock(return_value=[pr_red])
+    mock_client.close = AsyncMock()
+    settings = make_settings(github_token=github_token, gemini_api_key="placeholder-key")
+
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        patch(
+            "dependency_director.main.get_repositories",
+            new_callable=AsyncMock,
+            return_value=["test-owner/red-a", "test-owner/red-b"],
+        ),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=synchronized_fast_path),
+        patch("dependency_director.main.is_srt_available", return_value=False) as mock_srt,
+        patch("shutil.which", return_value=None),
+    ):
+        results = await run_agent(
+            "test-owner",
+            concurrency=2,
+            max_attempts=3,
+            settings=settings,
+            sandbox_validated=True,
+        )
+
+    assert [r.status for r in results] == ["failed", "failed"]
+    assert all("sandbox-runtime (srt) is not available" in r.error for r in results)
+    mock_srt.assert_called_once()
+    captured = capsys.readouterr()
+    assert captured.err.count("sandbox-runtime (srt) is not available") == 1
+    assert "2 scanned, 0 completed, 0 idle, 2 failed" in captured.out

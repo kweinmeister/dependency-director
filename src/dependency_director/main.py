@@ -27,14 +27,23 @@ from dependency_director.diff_preview import extract_workspace_diff_preview
 from dependency_director.fast_path import list_open_bot_prs, try_merge_green_prs_fast_path
 from dependency_director.github_client import GitHubClient
 from dependency_director.instructions import get_system_instructions
-from dependency_director.logging_config import current_repo
+from dependency_director.logging_config import SdkIssueCollector, current_repo
 from dependency_director.metrics import (
+    HandledPr,
     PrCounts,
     PrOutcome,
     RepoRunResult,
     TokenUsage,
+    build_handled_prs,
     extract_token_usage,
     parse_pr_outcomes,
+)
+from dependency_director.prereqs import (
+    AgentPrerequisitesState,
+    api_key_error,
+    check_sandbox_requirements,
+    ensure_agent_prerequisites,
+    requires_eager_agent,
 )
 from dependency_director.render import (
     build_display_path_prefixes,
@@ -60,8 +69,8 @@ from dependency_director.sandbox import (
     create_run_command_tool,
     is_ripgrep_available,
     is_srt_available,
-    load_srt_settings,
 )
+from dependency_director.scan import run_multi_repo_scan
 from dependency_director.schemas import BotPrList, PullRequest, RepositoryPayload, RepoVisibility, json_payload
 from dependency_director.target import GITHUB_HOSTS as GITHUB_HOSTS  # noqa: PLC0414
 from dependency_director.target import (
@@ -89,6 +98,19 @@ SKILLS_PATH = _resolve_skills_path()
 
 
 logger = logging.getLogger(__name__)
+
+
+def _handled_prs_for(
+    repo: str,
+    bot_prs: Sequence[PullRequest],
+    outcomes: dict[int, PrOutcome],
+) -> tuple[HandledPr, ...]:
+    return build_handled_prs(
+        repo,
+        {pr.number: pr.html_url for pr in bot_prs},
+        outcomes,
+        [pr.number for pr in bot_prs],
+    )
 
 
 async def get_repositories(
@@ -148,39 +170,6 @@ async def _check_open_bot_prs(
     bots: Sequence[BotConfig],
 ) -> list[PullRequest]:
     return await list_open_bot_prs(client, owner, repo_name, bots)
-
-
-class _SdkIssueCollector(logging.Handler):
-    """Collect warning-or-worse log records emitted by anything but us.
-
-    The SDK reports some terminal conditions by logging rather than raising or
-    yielding a chunk — a loop detected in the model's output arrives as
-    'System step error (HTTP 0): ...' on the root logger. The turn then ends
-    quietly with truncated output, and the caller has no way to tell it apart
-    from a clean run.
-
-    The root logger is process-wide, so with concurrency > 1 several collectors
-    are attached at once. Each keeps only the records raised while its own
-    repository was the one in context.
-    """
-
-    def __init__(self, repo: str) -> None:
-        """Collect at WARNING and above, for one repository's run."""
-        super().__init__(level=logging.WARNING)
-        self.repo = repo
-        self.messages: list[str] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        """Record the message unless we logged it or another repo caused it."""
-        if record.name.startswith("dependency_director"):
-            return
-        emitting_repo = current_repo.get()
-        # A record from a thread or callback that never inherited the context
-        # reaches every collector. Duplicating a warning is better than
-        # dropping one, which is the failure this handler exists to prevent.
-        if emitting_repo and emitting_repo != self.repo:
-            return
-        self.messages.append(record.getMessage())
 
 
 class ToolErrorHook(hooks.OnToolErrorHook):  # type: ignore[misc]
@@ -353,19 +342,24 @@ async def run_agent_for_repo(
     quiet_no_prs: bool = False,
     progress_prefix: str | None = None,
     repo_label: str | None = None,
+    client: GitHubClient | None = None,
+    prefetched_bot_prs: Sequence[PullRequest] | None = None,
+    agent_prereqs: AgentPrerequisitesState | None = None,
 ) -> RepoRunResult:
     """Run the triage agent for a single GitHub repository."""
     started = time.perf_counter()
     # Claims the root-logger records raised by this run; see _SdkIssueCollector.
     repo_ctx_token = current_repo.set(repo)
-    client: GitHubClient | None = None
+    owned_client = client is None
+    active_client: GitHubClient | None = client
     workspace_tmp: str | None = None
     bot_prs: list[PullRequest] = []
     run_command: Any | None = None
     try:
-        client = GitHubClient(token=settings.github_token.get_secret_value())
+        if active_client is None:
+            active_client = GitHubClient(token=settings.github_token.get_secret_value())
         tools = create_agent_tools(
-            client=client,
+            client=active_client,
             bots=settings.bots,
             dry_run=dry_run,
             review_wait=review_wait,
@@ -375,7 +369,10 @@ async def run_agent_for_repo(
         # Check for work before building anything: a repo with no bot PRs should
         # cost one API call, not a workspace and a sandbox configuration.
         owner, repo_name = repo.split("/", 1)
-        bot_prs = await _check_open_bot_prs(owner, repo_name, client, settings.bots)
+        if prefetched_bot_prs is not None:
+            bot_prs = list(prefetched_bot_prs)
+        else:
+            bot_prs = await _check_open_bot_prs(owner, repo_name, active_client, settings.bots)
 
         if not bot_prs:
             if not quiet_no_prs:
@@ -388,13 +385,13 @@ async def run_agent_for_repo(
 
         remaining_prs = bot_prs
         pr_outcomes: dict[int, PrOutcome] = {}
-        if not verify_all and not hint:
+        if not requires_eager_agent(verify_all=verify_all, hint=hint):
             fast_path_outcomes: dict[int, PrOutcome] = {}
             remaining_prs = await try_merge_green_prs_fast_path(
                 owner,
                 repo_name,
                 bot_prs,
-                client,
+                active_client,
                 settings.bots,
                 dry_run=dry_run,
                 progress_prefix=progress_prefix or "",
@@ -429,6 +426,26 @@ async def run_agent_for_repo(
                     status="completed",
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
                     duration_seconds=round(time.perf_counter() - started, 3),
+                    handled_prs=_handled_prs_for(repo, bot_prs, pr_outcomes),
+                    used_agent=False,
+                )
+
+        if agent_prereqs is not None:
+            prereq_error = await ensure_agent_prerequisites(
+                settings,
+                agent_prereqs,
+                is_srt_available_fn=is_srt_available,
+                is_ripgrep_available_fn=is_ripgrep_available,
+            )
+            if prereq_error is not None:
+                return RepoRunResult(
+                    repo=repo,
+                    status="failed",
+                    error=prereq_error.summary,
+                    pr_counts=PrCounts.from_outcomes(pr_outcomes),
+                    duration_seconds=round(time.perf_counter() - started, 3),
+                    handled_prs=_handled_prs_for(repo, bot_prs, pr_outcomes),
+                    used_agent=False,
                 )
 
         workspace_tmp, policies, run_command = await _prepare_agent_environment(
@@ -495,7 +512,7 @@ async def run_agent_for_repo(
         if hint:
             emit_line(console, f"💡 Hint: {hint}", style="info")
         agent: Agent | None = None
-        issues = _SdkIssueCollector(repo)
+        issues = SdkIssueCollector(repo)
         root_logger = logging.getLogger()
         try:
             async with Agent(config=config) as active_agent:
@@ -560,6 +577,8 @@ async def run_agent_for_repo(
                     usage=token_usage,
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
                     duration_seconds=elapsed,
+                    handled_prs=_handled_prs_for(repo, bot_prs, pr_outcomes),
+                    used_agent=True,
                 )
         except Exception as e:
             logger.exception("Agent execution failed for %s", repo)
@@ -576,11 +595,13 @@ async def run_agent_for_repo(
                 error=err_text,
                 pr_counts=PrCounts.from_outcomes(pr_outcomes),
                 duration_seconds=round(time.perf_counter() - started, 3),
+                handled_prs=_handled_prs_for(repo, bot_prs, pr_outcomes),
+                used_agent=True,
             )
     finally:
         try:
-            if client is not None:
-                await client.close()
+            if owned_client and active_client is not None:
+                await active_client.close()
             cleanup_sandbox = getattr(run_command, "cleanup", None)
             if cleanup_sandbox:
                 cleanup_sandbox()
@@ -596,37 +617,9 @@ async def run_agent_for_repo(
 
 def check_api_keys(settings: Settings) -> None:
     """Verify required Gemini Developer API or Gemini platform (Vertex AI) credentials are configured."""
-    auth = settings.resolve_model_auth()
-    if auth.vertex:
-        if bool(auth.project) != bool(auth.location):
-            missing = "GOOGLE_CLOUD_LOCATION" if auth.project else "GOOGLE_CLOUD_PROJECT"
-            present = "GOOGLE_CLOUD_PROJECT" if auth.project else "GOOGLE_CLOUD_LOCATION"
-            emit_line(
-                err_console,
-                f"❌ Partial Vertex AI ADC configuration: {present} is set without {missing}.\n"
-                "   Set both GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION "
-                "(e.g. GOOGLE_CLOUD_LOCATION=global) for ADC, or unset both to use an API key.",
-                style="error",
-            )
-            sys.exit(1)
-        if not auth.api_key and not (auth.project and auth.location):
-            emit_line(
-                err_console,
-                "❌ Vertex AI / Gemini platform mode requires GOOGLE_CLOUD_PROJECT and "
-                "GOOGLE_CLOUD_LOCATION (e.g. GOOGLE_CLOUD_LOCATION=global with ADC), "
-                "or a GOOGLE_API_KEY / GEMINI_API_KEY.",
-                style="error",
-            )
-            sys.exit(1)
-    elif not auth.api_key:
-        emit_line(
-            err_console,
-            "❌ GEMINI_API_KEY is required (or GOOGLE_API_KEY). Get one at "
-            "https://aistudio.google.com/app/api-keys\n"
-            "   Or set GOOGLE_GENAI_USE_ENTERPRISE=TRUE (or GOOGLE_GENAI_USE_VERTEXAI=TRUE) "
-            "with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION to use ADC.",
-            style="error",
-        )
+    error = api_key_error(settings)
+    if error is not None:
+        emit_line(err_console, error.format_for_terminal(), style="error")
         sys.exit(1)
 
 
@@ -638,7 +631,12 @@ async def _validate_repo_accessibility(repo: str, token: str | None) -> Reposito
         await client.close()
 
 
-def load_and_validate_settings(*, verify_all: bool, no_sandbox: bool) -> Settings:
+def load_and_validate_settings(
+    *,
+    verify_all: bool,
+    no_sandbox: bool,
+    check_runtime: bool = True,
+) -> Settings:
     """Load settings, apply the --no-sandbox override, and validate sandbox requirements."""
     try:
         settings = Settings()
@@ -651,6 +649,7 @@ def load_and_validate_settings(*, verify_all: bool, no_sandbox: bool) -> Setting
         verify_all=verify_all,
         no_sandbox=settings.no_sandbox,
         srt_settings=settings.srt_settings,
+        check_runtime=check_runtime,
     )
     return settings
 
@@ -679,8 +678,15 @@ async def run_agent(
         msg = f"concurrency must be >= 1, got {concurrency}"
         raise ValueError(msg)
 
+    eager_agent_checks = requires_eager_agent(verify_all=verify_all, hint=hint)
+
     if settings is None:
-        settings = load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
+        settings = load_and_validate_settings(
+            verify_all=verify_all,
+            no_sandbox=no_sandbox,
+            check_runtime=eager_agent_checks,
+        )
+        sandbox_validated = True
     else:
         if no_sandbox and not settings.no_sandbox:
             settings = settings.model_copy(update={"no_sandbox": True})
@@ -690,14 +696,25 @@ async def run_agent(
                 verify_all=verify_all,
                 no_sandbox=settings.no_sandbox,
                 srt_settings=settings.srt_settings,
+                check_runtime=eager_agent_checks,
             )
+            sandbox_validated = True
 
-    check_api_keys(settings)
+    if eager_agent_checks:
+        check_api_keys(settings)
 
     effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
 
     check_github_token(settings.github_token.get_secret_value(), effective_visibility)
-    emit_line(console, "⚙️  Initializing dependency-director configuration...", style="info")
+    mode_label = "dry-run" if dry_run else "live"
+    auto_merge_label = "on" if auto_merge else "off"
+    emit_line(
+        console,
+        f"⚙️  Initializing dependency-director ({mode_label} · auto-merge: {auto_merge_label})...",
+        style="info",
+    )
+
+    prereqs_state = AgentPrerequisitesState(validated=sandbox_validated and eager_agent_checks)
 
     # Built once: the single-repo and per-owner paths must not be able to
     # disagree about what a run means, which is what two copies invite.
@@ -709,6 +726,7 @@ async def run_agent(
         "fix_base": fix_base,
         "review_wait": review_wait,
         "hint": hint,
+        "agent_prereqs": prereqs_state,
     }
     # Absent rather than None, so run_agent_for_repo's own default applies.
     if model is not None:
@@ -766,80 +784,26 @@ async def run_agent(
         )
         return []
 
-    emit_line(
-        console,
-        f"📚 Found {len(repos)} {vis_label}repositories to process with concurrency={concurrency}.",
-        style="success",
-    )
-
-    semaphore = asyncio.Semaphore(concurrency)
-    total_repos = len(repos)
-    idx_width = len(str(total_repos))
-
-    async def worker(idx: int, r: str) -> RepoRunResult:
-        progress = f"[{idx:>{idx_width}}/{total_repos}]"
-        repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
-        async with semaphore:
-            worker_started = time.perf_counter()
-            try:
-                result = await run_agent_for_repo(
-                    r,
-                    settings,
-                    max_attempts,
-                    quiet_no_prs=True,
-                    progress_prefix=progress,
-                    repo_label=repo_label,
-                    **repo_kwargs,
-                )
-            except Exception as e:
-                logger.debug("Unhandled error processing repository %s", r, exc_info=True)
-                err_msg = format_error(e)
-                emit_line(
-                    console,
-                    f"❌ {progress} Error processing repository {r}: {err_msg}",
-                    style="error",
-                )
-                return RepoRunResult(
-                    repo=r,
-                    status="failed",
-                    error=err_msg,
-                    duration_seconds=round(time.perf_counter() - worker_started, 3),
-                )
-
-            if result.status == "no_prs":
-                emit_line(console, f"⏭ {progress} {r} — no open bot PRs", style="muted")
-            elif result.status == "failed":
-                err_suffix = f": {result.error}" if result.error else ""
-                emit_line(
-                    console,
-                    f"❌ {progress} Failed processing repository: {r}{err_suffix}",
-                    style="error",
-                )
-            elif result.status == "incomplete":
-                emit_line(
-                    console,
-                    f"⚠️  {progress} Finished with warnings (incomplete): {r}",
-                    style="warning",
-                )
-            else:
-                emit_line(
-                    console,
-                    f"✅ {progress} Finished processing for repository: {r}",
-                    style="success",
-                )
-            return result
-
-    scan_started = time.perf_counter()
-    results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
-    render_run_summary(
-        console,
-        owner,
-        list(results),
-        visibility=effective_visibility,
-        dry_run=dry_run,
-        duration_seconds=round(time.perf_counter() - scan_started, 3),
-    )
-    return list(results)
+    shared_client = GitHubClient(token=settings.github_token.get_secret_value())
+    try:
+        return await run_multi_repo_scan(
+            owner,
+            repos,
+            shared_client,
+            settings.bots,
+            concurrency=concurrency,
+            visibility=effective_visibility,
+            dry_run=dry_run,
+            auto_merge=auto_merge,
+            active_console=console,
+            run_repo_fn=lambda r, **kw: run_agent_for_repo(r, settings, max_attempts, **kw),
+            check_open_prs_fn=_check_open_bot_prs,
+            status_spinner_fn=status_spinner,
+            render_summary_fn=render_run_summary,
+            repo_kwargs=repo_kwargs,
+        )
+    finally:
+        await shared_client.close()
 
 
 def print_banner() -> None:
@@ -852,55 +816,13 @@ def _check_sandbox_requirements(
     verify_all: bool,
     no_sandbox: bool,
     srt_settings: str = "",
+    check_runtime: bool = True,
 ) -> None:
-    if verify_all and no_sandbox:
-        emit_line(
-            err_console,
-            "❌ Error: --verify-all is not allowed in --no-sandbox mode.\n"
-            "   Local test verification requires OS-level sandboxing (sandbox-runtime) "
-            "to safely execute untrusted package dependencies.",
-            style="error",
-        )
-        sys.exit(1)
-
-    if not no_sandbox and srt_settings:
-        _, srt_err = load_srt_settings(srt_settings)
-        if srt_err is not None:
-            emit_line(err_console, f"❌ {srt_err}", style="error")
-            sys.exit(1)
-
-    if not no_sandbox and not is_srt_available():
-        srt_installed = shutil.which("srt") is not None
-        if srt_installed:
-            if sys.platform == "linux" and not is_ripgrep_available():
-                emit_line(
-                    err_console,
-                    "❌ Error: sandbox-runtime (srt) is installed, but ripgrep (rg) is missing.\n"
-                    "   srt requires ripgrep on Linux to enforce write restrictions.\n"
-                    "   Please install ripgrep (e.g. sudo apt-get install ripgrep).",
-                    style="error",
-                )
-            else:
-                emit_line(
-                    err_console,
-                    "❌ Error: sandbox-runtime (srt) is installed but not functioning properly.\n"
-                    "   Ensure bubblewrap and socat are installed on Linux.",
-                    style="error",
-                )
-        else:
-            emit_line(
-                err_console,
-                "❌ Error: sandbox-runtime (srt) is not available.\n"
-                "   Install it with: npm install -g @anthropic-ai/sandbox-runtime\n"
-                "   Or pass --no-sandbox to run without sandboxing (run cautiously).",
-                style="error",
-            )
-        sys.exit(1)
-
-    if no_sandbox:
-        emit_line(
-            err_console,
-            "⚠️ Warning: Running in --no-sandbox mode. "
-            "Restricted to GitHub-only API operations (no shell command execution).",
-            style="warning",
-        )
+    check_sandbox_requirements(
+        verify_all=verify_all,
+        no_sandbox=no_sandbox,
+        srt_settings=srt_settings,
+        check_runtime=check_runtime,
+        is_srt_available_fn=is_srt_available,
+        is_ripgrep_available_fn=is_ripgrep_available,
+    )

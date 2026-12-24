@@ -465,7 +465,7 @@ def test_cli_no_hint_passes_none(mock_run_agent: MagicMock) -> None:
 
 @patch("dependency_director.main.run_agent", new_callable=AsyncMock)
 def test_cli_srt_not_available_exits(mock_run_agent: MagicMock) -> None:
-    """Verify CLI exits with an error when srt is missing and sandboxing is active."""
+    """Verify CLI exits with an error when srt is missing and eager agent mode (--verify-all) is active."""
     runner = CliRunner()
     settings = make_settings(owner="test-owner")
     with (
@@ -473,7 +473,7 @@ def test_cli_srt_not_available_exits(mock_run_agent: MagicMock) -> None:
         patch("dependency_director.main.is_srt_available", return_value=False),
         patch("shutil.which", return_value=None),
     ):
-        result = runner.invoke(cli, [])
+        result = runner.invoke(cli, ["--verify-all"])
 
         assert result.exit_code != 0
         assert result.stdout == ""
@@ -503,7 +503,7 @@ def test_cli_srt_not_available_but_no_sandbox_allowed(
 def test_cli_srt_installed_but_missing_ripgrep_on_linux(
     mock_run_agent: MagicMock,
 ) -> None:
-    """Verify CLI exits when running on Linux with srt but missing ripgrep."""
+    """Verify CLI exits when running on Linux with srt but missing ripgrep in eager agent mode."""
     runner = CliRunner()
     settings = make_settings(owner="test-owner")
     with (
@@ -513,7 +513,7 @@ def test_cli_srt_installed_but_missing_ripgrep_on_linux(
         patch("sys.platform", "linux"),
         patch("dependency_director.main.is_ripgrep_available", return_value=False),
     ):
-        result = runner.invoke(cli, [])
+        result = runner.invoke(cli, ["--verify-all"])
 
         assert result.exit_code != 0
         assert result.stdout == ""
@@ -525,7 +525,7 @@ def test_cli_srt_installed_but_missing_ripgrep_on_linux(
 def test_cli_srt_installed_but_not_functioning(
     mock_run_agent: MagicMock,
 ) -> None:
-    """Verify CLI exits when srt is installed but fails to execute commands."""
+    """Verify CLI exits when srt is installed but fails to execute commands in eager agent mode."""
     runner = CliRunner()
     settings = make_settings(owner="test-owner")
     with (
@@ -534,7 +534,7 @@ def test_cli_srt_installed_but_not_functioning(
         patch("shutil.which", return_value="/path/to/srt"),
         patch("sys.platform", "darwin"),
     ):
-        result = runner.invoke(cli, [])
+        result = runner.invoke(cli, ["--verify-all"])
 
         assert result.exit_code != 0
         assert result.stdout == ""
@@ -632,10 +632,11 @@ async def test_validate_repo_accessibility_exits_on_errors(
 @pytest.mark.parametrize(
     ("extra_args", "expected_srt_calls", "expected_no_sandbox_warnings"),
     [
-        ([], 1, 0),
+        ([], 0, 0),
+        (["--verify-all"], 1, 0),
         (["--no-sandbox"], 0, 1),
     ],
-    ids=["sandboxed", "no-sandbox"],
+    ids=["fast-path-lazy", "verify-all-eager", "no-sandbox"],
 )
 def test_cli_runs_startup_checks_once(
     github_token: str,
@@ -994,17 +995,31 @@ def test_run_async_keyboard_interrupt_exits_130_on_stderr(capsys: pytest.Capture
 
 
 def test_cli_missing_api_key_exits_without_printing_banner() -> None:
-    """Missing GEMINI_API_KEY fails on stderr with empty stdout (no startup banner)."""
+    """Missing GEMINI_API_KEY fails on stderr with empty stdout when agent mode is required eagerly."""
     settings = make_settings(gemini_api_key="")
     with (
         patch("dependency_director.main.Settings", return_value=settings),
         patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent,
     ):
-        result = CliRunner().invoke(cli, ["owner"])
+        result = CliRunner().invoke(cli, ["owner", "--verify-all"])
     assert result.exit_code == 1
     assert result.stdout == ""
     assert "GEMINI_API_KEY is required" in result.stderr
     mock_run_agent.assert_not_awaited()
+
+
+def test_cli_fast_path_run_defers_srt_and_api_key_checks() -> None:
+    """Default CLI invocation without --verify-all/--hint skips eager srt and GEMINI_API_KEY checks."""
+    settings = make_settings(gemini_api_key="")
+    with (
+        patch("dependency_director.main.Settings", return_value=settings),
+        patch("dependency_director.main.is_srt_available", return_value=False) as mock_srt,
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock, return_value=[]) as mock_run_agent,
+    ):
+        result = CliRunner().invoke(cli, ["owner"])
+    assert result.exit_code == 0
+    mock_srt.assert_not_called()
+    mock_run_agent.assert_awaited_once()
 
 
 @pytest.mark.parametrize("extra_args", [[], ["--plan"]])

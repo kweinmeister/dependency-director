@@ -261,12 +261,51 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
     assert remaining == []
     client.merge_pr.assert_not_awaited()
     mock_wait_for_ci.assert_not_awaited()
-    assert client.get_pr_author.await_count == 2
+    # Fast path verifies authors from already-fetched PR payloads without extra GET /pulls calls.
+    assert client.get_pr_author.await_count == 0
     assert "0 LLM tokens · dry-run" in recording_console.export_text()
     stdout = capsys.readouterr().out
     assert "→ [DRY-RUN] Would have merged PR #1 in owner/repo." in stdout
     assert "→ [DRY-RUN] Would have merged PR #2 in owner/repo." in stdout
     assert "→ [DRY-RUN] Merging" not in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_emits_clickable_links_on_rebase_and_fallback_lines() -> None:
+    """Fast-path rebase and fallback lines attach OSC-8 link spans when PR html_url is valid https."""
+    pr_rebase = PullRequest.model_validate(
+        {
+            "number": 7,
+            "title": "bump pkg",
+            "html_url": "https://github.com/owner/repo/pull/7",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    client = _make_mock_client()
+    client.list_pr_commits = AsyncMock(return_value=[])
+    client.list_issue_comments = AsyncMock(return_value=[])
+    client.comment_on_pr = AsyncMock(return_value={})
+    recording_console = Console(width=120, record=True, force_terminal=True, highlight=False, theme=THEME)
+
+    with patch(
+        "dependency_director.fast_path._check_ci",
+        AsyncMock(return_value=_pr_status(7, ci_status="GREEN", merge_status="CONFLICT")),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            [pr_rebase],
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            console=recording_console,
+        )
+
+    assert remaining == []
+    ansi_output = recording_console.export_text(styles=True)
+    # Link should appear on bullet line, "Rebasing #7", and "skipped (rebase requested)" line.
+    assert ansi_output.count("https://github.com/owner/repo/pull/7") >= 3
 
 
 @pytest.mark.asyncio
@@ -1230,9 +1269,8 @@ async def test_fast_path_mid_sequence_409_conflict_hands_off_remaining() -> None
 @pytest.mark.asyncio
 async def test_fast_path_mid_sequence_permission_error_hands_off_remaining() -> None:
     """When merge_bot_pr raises PermissionError (e.g. author mismatch), hand remaining PRs to the agent."""
-    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    prs = [_make_pr(1), _make_pr(2, author="human-user"), _make_pr(3)]
     client = _make_mock_client()
-    client.get_pr_author = AsyncMock(side_effect=["dependabot[bot]", "human-user"])
 
     mock_check_ci = AsyncMock(
         side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
