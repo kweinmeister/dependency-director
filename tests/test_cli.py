@@ -1530,6 +1530,7 @@ def test_cli_version_option() -> None:
         ("--model", f"DEPDIRECTOR_MODEL or {DEFAULT_MODEL}"),
         ("--visibility", "DEPDIRECTOR_VISIBILITY or all"),
         ("--no-sandbox", "DEPDIRECTOR_NO_SANDBOX or false"),
+        ("--log-level", "DEPDIRECTOR_LOG_LEVEL or warning"),
     ],
 )
 def test_cli_settings_backed_options_document_defaults_without_envvar(
