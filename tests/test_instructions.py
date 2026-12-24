@@ -1488,3 +1488,28 @@ def test_output_format_summary_requires_heading_and_status_glyphs(
     assert "'Summary' heading" in content
     for glyph in ("✓", "⏭", "⚠", "✗"):
         assert glyph in content
+
+
+def test_post_action_checks_skips_wait_for_ci_on_already_red_pr(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """post_action_checks must scope post-merge wait_for_ci to GREEN PRs and not already-RED PRs."""
+    content = _section_content(instructions, "post_action_checks")
+    assert "next GREEN PR before merging it" in content
+    assert "do NOT call it before diagnosing an already-RED PR" in content
+
+
+@pytest.mark.parametrize("no_sandbox", [False, True], ids=["sandboxed", "no-sandbox"])
+def test_rebase_recheck_step_skips_when_nothing_else_ran_in_between(no_sandbox: bool) -> None:
+    """Rebase re-check step must skip immediate re-check when no other PRs ran after the rebase request."""
+    workflow = _section_content(_get_instructions(no_sandbox=no_sandbox), "workflow")
+    assert "skip this re-check when nothing else ran in between" in workflow
+
+
+def test_red_pr_workflow_avoids_redundant_preclone_diff_and_files(
+    instructions: types.TemplatedSystemInstructions,
+) -> None:
+    """RED PR workflow only calls get_pr_diff/get_pr_files before cloning when logs lack that context."""
+    workflow = _section_content(instructions, "workflow")
+    assert "only call 'get_pr_diff' or 'get_pr_files' before cloning if the logs did not already identify" in workflow
+    assert "otherwise inspect them locally after cloning" in workflow

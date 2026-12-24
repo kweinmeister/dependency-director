@@ -913,6 +913,11 @@ def create_run_command_tool(
         if workspace_dir not in srt_config.git.safeDirectories:
             srt_config.git.safeDirectories.append(workspace_dir)
 
+        # Allow local IPC Unix domain sockets inside the ephemeral workspace
+        # (e.g., tsx's IPC pipe in <workspace>/.tmp) without exposing host sockets.
+        if workspace_dir not in srt_config.network.allowUnixSockets:
+            srt_config.network.allowUnixSockets.append(workspace_dir)
+
         with tempfile.NamedTemporaryFile(
             suffix=".json",
             mode="w",

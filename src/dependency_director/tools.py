@@ -118,6 +118,9 @@ class AgentTools(NamedTuple):
     wait_for_reviews: ToolFn
 
 
+MERGE_405_MARKER = "(GitHub 405"
+
+
 def _make_merge_bot_pr(client: GitHubClient, bots: Sequence[BotConfig], *, dry_run: bool) -> ToolFn:
     async def merge_bot_pr(owner: str, repo: str, pr_number: int) -> str:
         """Merge a pull request authored by a configured bot.
@@ -135,7 +138,7 @@ def _make_merge_bot_pr(client: GitHubClient, bots: Sequence[BotConfig], *, dry_r
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == HTTPStatus.METHOD_NOT_ALLOWED:
                 return (
-                    f"PR #{pr_number} cannot be merged right now (GitHub 405 — not mergeable). "
+                    f"PR #{pr_number} cannot be merged right now {MERGE_405_MARKER} — not mergeable). "
                     "A prior merge likely introduced a conflict. "
                     "Call get_pr_status to confirm, then rebase_bot_pr if CONFLICT."
                 )

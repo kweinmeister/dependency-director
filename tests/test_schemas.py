@@ -550,6 +550,7 @@ def test_srt_settings_preserves_extra_fields() -> None:
                 "allowedDomains": ["pypi.org"],
                 "deniedDomains": ["*.ngrok.io"],
                 "deniedDomainReasons": {"*.ngrok.io": "blocked"},
+                "allowUnixSockets": ["/tmp/dd-workspace"],
                 "customNetworkFlag": True,
             },
             "filesystem": {"allowWrite": []},
@@ -561,6 +562,7 @@ def test_srt_settings_preserves_extra_fields() -> None:
     assert cfg.network.allowedDomains == ["pypi.org"]
     assert cfg.network.deniedDomains == ["*.ngrok.io"]
     assert cfg.network.deniedDomainReasons == {"*.ngrok.io": "blocked"}
+    assert cfg.network.allowUnixSockets == ["/tmp/dd-workspace"]
     assert cfg.enableWeakerNetworkIsolation is True
     dumped = cfg.model_dump()
     assert dumped["network"]["customNetworkFlag"] is True

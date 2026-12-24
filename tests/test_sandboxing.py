@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 import shlex
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -113,13 +114,32 @@ async def test_sandbox_workspace_write_allowed(tmp_path: Path, async_fs: type[As
 @requires_srt
 @pytest.mark.asyncio
 async def test_sandbox_tmpfile_write_allowed(async_fs: type[AsyncFSHelper]) -> None:
-    """Verify that Python's tempfile module can create temporary files inside the isolated TMPDIR."""
-    with tempfile.TemporaryDirectory() as td:
-        workspace = str(Path(td) / "workspace")
+    """Verify temp files (and on macOS, AF_UNIX IPC sockets) work inside the isolated workspace TMPDIR."""
+    with tempfile.TemporaryDirectory(prefix="dd-") as td:
+        workspace = str(Path(td) / "ws")
         await async_fs.mkdir(workspace)
         run_command = create_run_command_tool(workspace)
-        cmd = "python3 -c \"import tempfile; f = tempfile.NamedTemporaryFile(delete=False); f.write(b'tmp-ok'); f.close(); print(f.name)\""
-        output = await run_command(cmd)
+        if sys.platform == "darwin":
+            py_script = (
+                "import os, socket, tempfile; "
+                "f = tempfile.NamedTemporaryFile(delete=False); "
+                "f.write(b'tmp-ok'); f.close(); "
+                "sp = os.path.join(tempfile.gettempdir(), 'ipc.sock'); "
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+                "s.bind(sp); s.listen(1); "
+                "c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+                "c.connect(sp); conn, _ = s.accept(); conn.sendall(b'sock-ok'); "
+                "assert c.recv(16) == b'sock-ok'; "
+                "conn.close(); c.close(); s.close(); "
+                "print(f.name)"
+            )
+        else:
+            py_script = (
+                "import tempfile; "
+                "f = tempfile.NamedTemporaryFile(delete=False); "
+                "f.write(b'tmp-ok'); f.close(); print(f.name)"
+            )
+        output = await run_command(f'python3 -c "{py_script}"')
         assert "Permission denied" not in output
         assert "Operation not permitted" not in output
         created_file = get_stdout(output)
@@ -1933,3 +1953,21 @@ def test_load_srt_settings_rejects_non_utf8(tmp_path: Path) -> None:
     assert loaded is None
     assert err is not None
     assert "not valid UTF-8" in err
+
+
+@pytest.mark.asyncio
+async def test_sandbox_allows_unix_sockets_scoped_to_workspace(
+    tmp_path: Path,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """create_run_command_tool grants workspace-scoped allowUnixSockets without exposing host /tmp."""
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text('{"network": {}, "filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+    args = (await _capture_sandbox_exec(run_command)).args
+    config_path = args[args.index("--settings") + 1]
+    network = json.loads(await async_fs.read_text(config_path))["network"]
+    assert network["allowUnixSockets"] == [workspace]
+    assert "/tmp" not in network["allowUnixSockets"]

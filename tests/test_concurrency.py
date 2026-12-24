@@ -1318,6 +1318,121 @@ async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
 
 
 @pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_counts_rebased_prs_separately_from_merged(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real fast-path execution through run_agent_for_repo tallies rebased PRs separately from merged."""
+    from dependency_director.fast_path import try_merge_green_prs_fast_path as real_fast_path
+    from dependency_director.schemas import PrStatus, PullRequest
+
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
+    pr1 = PullRequest.model_validate(
+        {"number": 1, "title": "bump a", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+    pr2 = PullRequest.model_validate(
+        {"number": 2, "title": "bump b", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+    status1 = PrStatus(
+        pr_number=1,
+        title="bump a",
+        head_sha="sha-1",
+        head_ref="dependabot/a",
+        base_ref="main",
+        mergeable=True,
+        mergeable_state="clean",
+        ci_status="GREEN",
+        merge_status="CLEAN",
+        checks=[],
+    )
+    status2 = PrStatus(
+        pr_number=2,
+        title="bump b",
+        head_sha="sha-2",
+        head_ref="dependabot/b",
+        base_ref="main",
+        mergeable=False,
+        mergeable_state="dirty",
+        ci_status="GREEN",
+        merge_status="CONFLICT",
+        checks=[],
+    )
+    bot_commits = [
+        {
+            "sha": "bot-sha",
+            "author": {"login": "dependabot[bot]"},
+            "commit": {"author": {"date": "2026-06-02T00:00:00Z"}, "committer": {"date": "2026-06-02T00:00:00Z"}},
+        },
+    ]
+
+    with (
+        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=real_fast_path),
+        patch("dependency_director.github_client.GitHubClient.list_open_prs", AsyncMock(return_value=[pr1, pr2])),
+        patch("dependency_director.fast_path._check_ci", AsyncMock(side_effect=[status1, status2])),
+        patch(
+            "dependency_director.github_client.GitHubClient.get_pr_author", AsyncMock(return_value="dependabot[bot]")
+        ),
+        patch("dependency_director.github_client.GitHubClient.merge_pr", AsyncMock(return_value={"message": "ok"})),
+        patch("dependency_director.github_client.GitHubClient.list_pr_commits", AsyncMock(return_value=bot_commits)),
+        patch("dependency_director.github_client.GitHubClient.list_issue_comments", AsyncMock(return_value=[])),
+        patch("dependency_director.github_client.GitHubClient.comment_on_pr", AsyncMock(return_value={"id": 1})),
+    ):
+        result = await run_agent_for_repo(
+            repo="test-owner/rebased-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=False,
+        )
+
+    assert result.status == "completed"
+    assert result.pr_counts == PrCounts(merged=1, rebased=1)
+    mock_agent_class.assert_not_called()
+    output = capsys.readouterr().out
+    assert "Fast-path handled all PRs for test-owner/rebased-repo (0 LLM tokens)." in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_dry_run_rebase_completion_message(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Dry-run fast path that simulates a rebase reports handling all PRs without counting outcomes."""
+    from dependency_director.schemas import PullRequest
+
+    settings = make_settings(github_token=github_token, gemini_api_key="placeholder-key")
+    pr1 = PullRequest.model_validate(
+        {"number": 1, "title": "bump a", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+
+    async def fake_fast_path(*_args: Any, outcomes: dict[int, Any] | None = None, **_kwargs: Any) -> list[Any]:
+        if outcomes is not None:
+            outcomes[1] = "rebased"
+        return []
+
+    with (
+        patch("dependency_director.github_client.GitHubClient.list_open_prs", AsyncMock(return_value=[pr1])),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=fake_fast_path),
+    ):
+        result = await run_agent_for_repo(
+            repo="test-owner/conflict-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=True,
+        )
+
+    assert result.status == "completed"
+    assert result.pr_counts == PrCounts()
+    mock_agent_class.assert_not_called()
+    output = capsys.readouterr().out
+    assert "[DRY-RUN] Fast-path simulated handling all PRs for test-owner/conflict-repo (0 LLM tokens)." in output
+
+
+@pytest.mark.asyncio
 async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
     mock_agent_class: MagicMock,
     github_token: str,

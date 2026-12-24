@@ -43,7 +43,6 @@ from dependency_director.render import (
     format_tool_args,
     format_tool_call,
     format_unified_diff,
-    preserve_status_line_breaks,
     render_diff_preview,
     render_plan_summary,
     render_policy_denial,
@@ -201,16 +200,12 @@ async def test_denial_preserves_trailing_text(denial_text: str, expected_policy:
     assert trailing in output
 
 
-def test_code_fences_are_left_alone() -> None:
-    """Preserve code fence contents without modifying trailing whitespace."""
-    fenced = "```\n✓ example output\n```\n"
-    assert preserve_status_line_breaks(fenced) == fenced
-
-
-def test_a_status_line_that_already_hard_breaks_is_untouched() -> None:
-    """Leave status lines ending with existing hard breaks untouched."""
-    already = "✓ #51 merged  \n✓ #52 merged"
-    assert preserve_status_line_breaks(already) == "✓ #51 merged  \n✓ #52 merged"
+@pytest.mark.asyncio
+async def test_code_fences_are_left_alone() -> None:
+    """Fenced lines starting with status glyphs stay inside the markdown code block."""
+    output = await _render("```\n✓ example output\n```\n", repo_label="demo")
+    assert "✓ example output" in output
+    assert "[demo] ✓ example output" not in output
 
 
 @pytest.mark.parametrize(
@@ -1487,3 +1482,71 @@ async def test_run_agent_and_run_plan_wrap_get_repositories_with_status_spinner(
     assert plan_events[0].startswith("enter:Fetching repositories for owner 'org'")
     assert plan_events[1] == "exit"
     assert plan_events[2] == "plan_worker"
+
+
+@pytest.mark.asyncio
+async def test_agent_status_lines_align_with_two_space_indent_without_repo_label() -> None:
+    """Agent-path status lines without repo_label align on the same 2-space indent as fast path."""
+    output = await _render("• #8 bump go-deps — RED\n\n→ Fixing #8 (failing CI)\n✓ #8 fixed and pushed\n")
+    lines = output.splitlines()
+    assert lines == [
+        "  • #8 bump go-deps — RED",
+        "  → Fixing #8 (failing CI)",
+        "  ✓ #8 fixed and pushed",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo_label", [None, "demo"], ids=["plain", "labeled"])
+async def test_agent_status_lines_wrap_instead_of_truncating_on_narrow_console(
+    repo_label: str | None,
+) -> None:
+    """Long status explanations wrap across lines rather than silently truncating with an ellipsis."""
+    reason = "upstream package foo>=2.0 constrains bar<1.5 and cannot be co-upgraded cleanly"
+    output = await _render(f"⚠ #51 not fixed: {reason}\n", console_width=40, repo_label=repo_label)
+    assert "…" not in output
+    assert "co-upgraded cleanly" in " ".join(output.split())
+
+
+@pytest.mark.asyncio
+async def test_render_tool_call_splits_compound_shell_commands_onto_indented_lines() -> None:
+    """Compound run_command_sandboxed calls render one segment per line so git push stays visible."""
+    call = types.ToolCall(
+        name="run_command_sandboxed",
+        args={
+            "command_line": (
+                "git add database/factories/ticket.go tests/feature/tickets_test.go "
+                '&& git commit -m "fix: update For && preserve API" '
+                "&& git push origin pr-8:dependabot/go"
+            ),
+        },
+    )
+    output = await _render(call, console_width=80)
+    lines = output.splitlines()
+    assert len(lines) == 3
+    assert lines[0] == "  $ git add database/factories/ticket.go tests/feature/tickets_test.go"
+    assert lines[1] == '    && git commit -m "fix: update For && preserve API"'
+    assert lines[2] == "    && git push origin pr-8:dependabot/go"
+
+    labeled = await _render(call, console_width=90, repo_label="demo")
+    labeled_lines = labeled.splitlines()
+    assert labeled_lines[0].startswith("  [demo] $ git add ")
+    assert labeled_lines[1].startswith("  [demo]   && git commit ")
+    assert labeled_lines[2] == "  [demo]   && git push origin pr-8:dependabot/go"
+
+    or_call = types.ToolCall(
+        name="run_command_sandboxed",
+        args={"command_line": "npm test || echo fallback"},
+    )
+    or_lines = (await _render(or_call, console_width=80)).splitlines()
+    assert or_lines == ["  $ npm test", "    || echo fallback"]
+
+    escaped_quote_call = types.ToolCall(
+        name="run_command_sandboxed",
+        args={"command_line": 'git commit -m "fix \\"a\\" && b" && git push origin main'},
+    )
+    escaped_lines = (await _render(escaped_quote_call, console_width=80)).splitlines()
+    assert escaped_lines == [
+        '  $ git commit -m "fix \\"a\\" && b"',
+        "    && git push origin main",
+    ]

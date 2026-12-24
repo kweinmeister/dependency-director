@@ -1,8 +1,9 @@
-"""Deterministic fast path for merging pure-green dependency PRs without invoking the LLM."""
+"""Deterministic fast path for merging green and rebasing bot-only PRs without invoking the LLM."""
 
 import asyncio
 import logging
 from collections.abc import Sequence
+from typing import Literal
 
 import httpx
 from pydantic import ValidationError
@@ -15,10 +16,18 @@ from dependency_director.github_client import (
     GitHubNotFoundError,
     GitHubRateLimitError,
 )
+from dependency_director.metrics import PrOutcome
 from dependency_director.render import console as default_console
 from dependency_director.render import emit_line, format_error, render_repo_header
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest
-from dependency_director.tools import ToolFn, _check_ci, _make_merge_bot_pr, _make_rebase_bot_pr, _make_wait_for_ci
+from dependency_director.tools import (
+    MERGE_405_MARKER,
+    ToolFn,
+    _check_ci,
+    _make_merge_bot_pr,
+    _make_rebase_bot_pr,
+    _make_wait_for_ci,
+)
 
 logger = logging.getLogger(__name__)
 INITIAL_STATUS_CONCURRENCY = 5
@@ -113,10 +122,13 @@ async def _try_rebase_pr(
     merge_status: MergeStatus,
     label_prefix: str,
     active_console: Console,
+    *,
+    dry_run: bool = False,
 ) -> bool:
     """Request a bot rebase and return True when the PR is handled and can be skipped."""
     reason = merge_status.lower()
-    emit_line(active_console, f"  {label_prefix}→ Rebasing #{pr_number} ({reason})")
+    if not dry_run:
+        emit_line(active_console, f"  {label_prefix}→ Rebasing #{pr_number} ({reason})")
     try:
         rebase_result = await rebase_bot_pr(owner, repo_name, pr_number)
     except (
@@ -130,6 +142,9 @@ async def _try_rebase_pr(
             active_console, f"  {label_prefix}↪ #{pr_number} rebase failed ({format_error(exc)}); handing to agent."
         )
         return False
+    if dry_run and rebase_result.startswith("[DRY-RUN]"):
+        emit_line(active_console, f"  {label_prefix}→ {rebase_result}")
+        return True
     if rebase_result.startswith("Successfully requested rebase"):
         emit_line(active_console, f"  {label_prefix}⏭ #{pr_number} skipped (rebase requested)")
         return True
@@ -138,6 +153,91 @@ async def _try_rebase_pr(
         return True
     emit_line(active_console, f"  {label_prefix}↪ #{pr_number} rebase refused; handing to agent.")
     return False
+
+
+async def _precheck_shared_red_bases(
+    owner: str,
+    repo_name: str,
+    green_entries: Sequence[tuple[PullRequest, PrStatus]],
+    other_entries: Sequence[tuple[PullRequest, PrStatus]],
+    get_branch_ci_status: ToolFn | None,
+) -> bool:
+    """Warm the base-branch CI cache before merging GREEN PRs that share a base with a RED PR.
+
+    Merging a GREEN PR puts base_ref CI into PENDING, so pre-checking once preserves
+    the pre-merge base verdict for the agent. Returns False on transient check error.
+    """
+    if not green_entries or get_branch_ci_status is None:
+        return True
+    red_bases = {
+        s.base_ref or pr.base.ref for pr, s in other_entries if s.ci_status == "RED" and (s.base_ref or pr.base.ref)
+    }
+    if not red_bases:
+        return True
+    green_bases = {s.base_ref or pr.base.ref for pr, s in green_entries if (s.base_ref or pr.base.ref)}
+    for base_ref in sorted(red_bases & green_bases):
+        try:
+            await get_branch_ci_status(owner, repo_name, base_ref)
+        except (httpx.HTTPStatusError, httpx.RequestError, GitHubNotFoundError, ValidationError) as exc:
+            logger.warning(
+                "Failed to pre-check base branch %s/%s@%s before fast-path merge: %s",
+                owner,
+                repo_name,
+                base_ref,
+                format_error(exc),
+            )
+            return False
+    return True
+
+
+_Conflict405Recovery = Literal["rebased", "fallback_one", "fallback_all"]
+
+
+async def _try_recover_405_conflict(
+    client: GitHubClient,
+    rebase_bot_pr: ToolFn,
+    owner: str,
+    repo_name: str,
+    pr_number: int,
+    label_prefix: str,
+    active_console: Console,
+) -> _Conflict405Recovery:
+    """Re-check a PR after GitHub 405 and rebase if a prior merge introduced a conflict.
+
+    Returns ``'rebased'`` when handled, ``'fallback_one'`` when rebase was refused/failed
+    for this PR only, or ``'fallback_all'`` when the 405 was not a conflict/behind state.
+    """
+    try:
+        rechecked = await _check_ci(client, owner, repo_name, pr_number)
+    except (httpx.HTTPStatusError, httpx.RequestError, GitHubNotFoundError, ValidationError) as exc:
+        logger.warning(
+            "Failed to re-check %s/%s#%d after HTTP 405 merge refusal: %s",
+            owner,
+            repo_name,
+            pr_number,
+            format_error(exc),
+        )
+        return "fallback_all"
+    if not _needs_rebase(rechecked.ci_status, rechecked.merge_status):
+        return "fallback_all"
+    handled = await _try_rebase_pr(
+        rebase_bot_pr,
+        owner,
+        repo_name,
+        pr_number,
+        rechecked.merge_status,
+        label_prefix,
+        active_console,
+    )
+    return "rebased" if handled else "fallback_one"
+
+
+def _collect_remaining_in_order(
+    bot_prs: Sequence[PullRequest],
+    remaining_nums: set[int],
+) -> list[PullRequest]:
+    """Return PRs from ``bot_prs`` whose numbers are in ``remaining_nums``, preserving order."""
+    return [pr for pr in bot_prs if pr.number in remaining_nums]
 
 
 async def try_merge_green_prs_fast_path(
@@ -151,18 +251,42 @@ async def try_merge_green_prs_fast_path(
     progress_prefix: str = "",
     repo_label: str | None = None,
     console: Console | None = None,
+    outcomes: dict[int, PrOutcome] | None = None,
+    get_branch_ci_status: ToolFn | None = None,
 ) -> list[PullRequest]:
-    """Deterministically merge open bot PRs when every PR is immediately green and clean.
+    """Deterministically merge green PRs and rebase bot-only conflicts without the LLM.
 
-    Returns the remaining PRs that still require the LLM agent. An empty list means
-    every PR was handled deterministically with zero LLM tokens.
+    Processes GREEN+CLEAN PRs first (advancing base_ref) and bot-only CONFLICT/BEHIND
+    PRs second, handing any remaining PRs (RED, PENDING, BLOCKED, human-edited conflicts,
+    or PRs that fail mid-sequence) to the LLM agent. An empty return list means every PR
+    was handled deterministically with zero LLM tokens.
     """
     if not bot_prs:
         return []
 
     initial_statuses = await check_prs_ci(client, owner, repo_name, [pr.number for pr in bot_prs])
 
-    if not all(is_green_and_clean(s.ci_status, s.merge_status) for s in initial_statuses):
+    green_entries: list[tuple[PullRequest, PrStatus]] = []
+    rebase_entries: list[tuple[PullRequest, PrStatus]] = []
+    other_entries: list[tuple[PullRequest, PrStatus]] = []
+    for pr, status in zip(bot_prs, initial_statuses, strict=True):
+        if is_green_and_clean(status.ci_status, status.merge_status):
+            green_entries.append((pr, status))
+        elif _needs_rebase(status.ci_status, status.merge_status):
+            rebase_entries.append((pr, status))
+        else:
+            other_entries.append((pr, status))
+
+    if not green_entries and not rebase_entries:
+        return list(bot_prs)
+
+    if not dry_run and not await _precheck_shared_red_bases(
+        owner,
+        repo_name,
+        green_entries,
+        other_entries,
+        get_branch_ci_status,
+    ):
         return list(bot_prs)
 
     active_console = console or default_console
@@ -175,19 +299,25 @@ async def try_merge_green_prs_fast_path(
         progress_prefix=progress_prefix,
     )
     label_prefix = f"[{repo_label}] " if repo_label else ""
-    for pr in bot_prs:
+    for pr, _status in green_entries:
         emit_line(active_console, f"  {label_prefix}• #{pr.number} {pr.title} — GREEN")
+    for pr, status in rebase_entries:
+        emit_line(active_console, f"  {label_prefix}• #{pr.number} {pr.title} — {status.merge_status}")
 
     merge_bot_pr = _make_merge_bot_pr(client, bots, dry_run=dry_run)
-    rebase_bot_pr = None if dry_run else _make_rebase_bot_pr(client, bots, dry_run=False)
+    rebase_bot_pr = _make_rebase_bot_pr(client, bots, dry_run=dry_run)
     wait_for_ci = _make_wait_for_ci(client)
-    remaining: list[PullRequest] = []
+    remaining_nums: set[int] = {pr.number for pr, _ in other_entries}
+    merged_any = False
 
-    for idx, pr in enumerate(bot_prs):
-        if idx > 0 and not dry_run:
-            assert rebase_bot_pr is not None
-            initial_ci = initial_statuses[idx].ci_status
-            if initial_ci == "NONE":
+    def _abort_remaining_from(green_idx: int) -> list[PullRequest]:
+        remaining_nums.update(p.number for p, _ in green_entries[green_idx:])
+        remaining_nums.update(p.number for p, _ in rebase_entries)
+        return _collect_remaining_in_order(bot_prs, remaining_nums)
+
+    for idx, (pr, init_status) in enumerate(green_entries):
+        if merged_any and not dry_run:
+            if init_status.ci_status == "NONE":
                 status = await _check_ci(client, owner, repo_name, pr.number)
                 ci_status, merge_status = status.ci_status, status.merge_status
             else:
@@ -206,8 +336,7 @@ async def try_merge_green_prs_fast_path(
                         active_console,
                         f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing remaining PRs to agent.",
                     )
-                    remaining.extend(bot_prs[idx:])
-                    return remaining
+                    return _abort_remaining_from(idx)
                 ci_status, merge_status = parsed.ci_status, parsed.merge_status
 
             if _needs_rebase(ci_status, merge_status):
@@ -220,13 +349,16 @@ async def try_merge_green_prs_fast_path(
                     label_prefix,
                     active_console,
                 )
-                if not handled:
-                    remaining.append(pr)
+                if handled:
+                    if outcomes is not None:
+                        outcomes[pr.number] = "rebased"
+                else:
+                    remaining_nums.add(pr.number)
                 continue
 
             if not is_green_and_clean(ci_status, merge_status):
                 emit_line(active_console, f"  {label_prefix}↪ #{pr.number} is no longer green/clean; handing to agent.")
-                remaining.append(pr)
+                remaining_nums.add(pr.number)
                 continue
 
         if not dry_run:
@@ -246,20 +378,63 @@ async def try_merge_green_prs_fast_path(
                 active_console,
                 f"  {label_prefix}↪ #{pr.number} merge failed ({format_error(exc)}); handing remaining PRs to agent.",
             )
-            remaining.extend(bot_prs[idx:])
-            return remaining
+            return _abort_remaining_from(idx)
         if not dry_run and not merge_result.startswith("Successfully merged"):
+            if MERGE_405_MARKER in merge_result:
+                recovery = await _try_recover_405_conflict(
+                    client,
+                    rebase_bot_pr,
+                    owner,
+                    repo_name,
+                    pr.number,
+                    label_prefix,
+                    active_console,
+                )
+                if recovery == "rebased":
+                    if outcomes is not None:
+                        outcomes[pr.number] = "rebased"
+                    continue
+                if recovery == "fallback_one":
+                    remaining_nums.add(pr.number)
+                    continue
             # Stop early on unexpected non-merge result to preserve merge-order safety.
             emit_line(
                 active_console,
                 f"  {label_prefix}↪ #{pr.number} could not be merged; handing remaining PRs to agent.",
             )
-            remaining.extend(bot_prs[idx:])
-            return remaining
+            return _abort_remaining_from(idx)
 
         if dry_run:
+            if outcomes is not None:
+                outcomes[pr.number] = "merged"
             emit_line(active_console, f"  {label_prefix}→ {merge_result}")
         else:
+            merged_any = True
+            if outcomes is not None:
+                outcomes[pr.number] = "merged"
             emit_line(active_console, f"  {label_prefix}✓ #{pr.number} merged")
 
+    for pr, status in rebase_entries:
+        handled = await _try_rebase_pr(
+            rebase_bot_pr,
+            owner,
+            repo_name,
+            pr.number,
+            status.merge_status,
+            label_prefix,
+            active_console,
+            dry_run=dry_run,
+        )
+        if handled:
+            if outcomes is not None:
+                outcomes[pr.number] = "rebased"
+        else:
+            remaining_nums.add(pr.number)
+
+    remaining = _collect_remaining_in_order(bot_prs, remaining_nums)
+    if remaining and other_entries:
+        emit_line(
+            active_console,
+            f"  {label_prefix}↪ Handing {len(remaining)} remaining PR(s) to agent.",
+        )
     return remaining
