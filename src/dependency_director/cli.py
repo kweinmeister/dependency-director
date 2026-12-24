@@ -103,24 +103,80 @@ class _RunAgentKwargs(TypedDict, total=False):
     sandbox_validated: bool
 
 
-@click.command(context_settings={"help_option_names": ["-h", "--help"], "max_content_width": 100})
-@click.version_option(package_name="dependency-director")
+_OPTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Run",
+        ("--plan", "--output", "--dry-run", "--visibility", "--concurrency"),
+    ),
+    (
+        "Pull requests",
+        ("--auto-merge", "--verify-all", "--standalone-fix", "--fix-base", "--review-wait"),
+    ),
+    (
+        "Agent",
+        ("--model", "--hint", "--max-attempts", "--no-sandbox"),
+    ),
+    (
+        "General",
+        ("--log-level", "--version", "--help"),
+    ),
+)
+
+
+class _GroupedCommand(click.Command):
+    """Click Command that renders options in named sections."""
+
+    option_groups: tuple[tuple[str, tuple[str, ...]], ...] = _OPTION_GROUPS
+
+    def format_options(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        """Write help options grouped into named sections, with fallback for ungrouped flags."""
+        entries_by_flag: dict[str, tuple[int, tuple[str, str]]] = {}
+        all_entries: list[tuple[int, tuple[str, str]]] = []
+        for param in self.get_params(ctx):
+            if isinstance(param, click.Argument):
+                continue
+            record = param.get_help_record(ctx)
+            if record is None:
+                continue
+            entry = (id(param), record)
+            all_entries.append(entry)
+            for opt in param.opts:
+                entries_by_flag[opt] = entry
+
+        placed: set[int] = set()
+        for section_name, flags in self.option_groups:
+            rows: list[tuple[str, str]] = []
+            for flag in flags:
+                found = entries_by_flag.get(flag)
+                if found is not None and found[0] not in placed:
+                    rows.append(found[1])
+                    placed.add(found[0])
+            if rows:
+                with formatter.section(section_name):
+                    formatter.write_dl(rows)
+
+        ungrouped = [record for param_id, record in all_entries if param_id not in placed]
+        if ungrouped:
+            with formatter.section("Options"):
+                formatter.write_dl(ungrouped)
+
+
+@click.command(
+    cls=_GroupedCommand,
+    context_settings={"help_option_names": ["-h", "--help"], "max_content_width": 100},
+)
 @click.argument("target", required=False)
 @click.option(
-    "--concurrency",
-    "-c",
-    type=click.IntRange(min=1),
-    default=None,
-    show_default="DEPDIRECTOR_CONCURRENCY or 1",
-    help="Number of repository tasks to run concurrently.",
+    "--plan",
+    is_flag=True,
+    help="Preview matched repositories, open bot PRs, and planned actions without cloning, writing, or calling the LLM.",
 )
 @click.option(
-    "--max-attempts",
-    "-m",
-    type=click.IntRange(min=1),
+    "--output",
+    "-o",
+    type=str,
     default=None,
-    show_default="DEPDIRECTOR_MAX_FIX_ATTEMPTS or 3",
-    help="Maximum fix-and-test attempts per failing PR before it is skipped.",
+    help="Write --plan JSON report to PATH (or '-' for stdout).",
 )
 @click.option(
     "--dry-run",
@@ -129,9 +185,19 @@ class _RunAgentKwargs(TypedDict, total=False):
     help="Enable dry-run mode (skip writing pull requests or merging).",
 )
 @click.option(
-    "--plan",
-    is_flag=True,
-    help="Preview matched repositories, open bot PRs, and planned actions without cloning, writing, or calling the LLM.",
+    "--visibility",
+    type=click.Choice(REPO_VISIBILITY_CHOICES, case_sensitive=False),
+    default=None,
+    show_default="DEPDIRECTOR_VISIBILITY or all",
+    help="Filter repositories by visibility (private and org-internal require GITHUB_TOKEN).",
+)
+@click.option(
+    "--concurrency",
+    "-c",
+    type=click.IntRange(min=1),
+    default=None,
+    show_default="DEPDIRECTOR_CONCURRENCY or 1",
+    help="Number of repository tasks to run concurrently.",
 )
 @click.option(
     "--auto-merge",
@@ -169,11 +235,26 @@ class _RunAgentKwargs(TypedDict, total=False):
     help="Number of minutes to wait for PR review approval checks to pass.",
 )
 @click.option(
+    "--model",
+    type=str,
+    default=None,
+    show_default=f"DEPDIRECTOR_MODEL or {DEFAULT_MODEL}",
+    help="Gemini model identifier.",
+)
+@click.option(
     "--hint",
     "-H",
     type=str,
     default=None,
     help=("Extra context appended to the agent prompt (e.g., 'skip PR #5, known upstream issue')."),
+)
+@click.option(
+    "--max-attempts",
+    "-m",
+    type=click.IntRange(min=1),
+    default=None,
+    show_default="DEPDIRECTOR_MAX_FIX_ATTEMPTS or 3",
+    help="Maximum fix-and-test attempts per failing PR before it is skipped.",
 )
 @click.option(
     "--no-sandbox",
@@ -182,33 +263,13 @@ class _RunAgentKwargs(TypedDict, total=False):
     help="Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).",
 )
 @click.option(
-    "--model",
-    type=str,
-    default=None,
-    show_default=f"DEPDIRECTOR_MODEL or {DEFAULT_MODEL}",
-    help="Gemini model identifier.",
-)
-@click.option(
-    "--visibility",
-    type=click.Choice(REPO_VISIBILITY_CHOICES, case_sensitive=False),
-    default=None,
-    show_default="DEPDIRECTOR_VISIBILITY or all",
-    help="Filter repositories by visibility.",
-)
-@click.option(
     "--log-level",
     type=click.Choice(LOG_LEVEL_CHOICES, case_sensitive=False),
     default=None,
     show_default="DEPDIRECTOR_LOG_LEVEL or warning",
     help="Set logging verbosity.",
 )
-@click.option(
-    "--output",
-    "-o",
-    type=str,
-    default=None,
-    help="Write --plan JSON report to PATH (or '-' for stdout).",
-)
+@click.version_option(package_name="dependency-director")
 def cli(
     target: str | None,
     concurrency: int | None,
