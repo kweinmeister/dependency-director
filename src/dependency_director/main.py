@@ -1,7 +1,6 @@
 """dependency-director: Autonomous dependency triage and patching agent."""
 
 import asyncio
-import contextvars
 import logging
 import shutil
 import sys
@@ -10,14 +9,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-import click
 from google.antigravity import Agent, LocalAgentConfig, types
 from google.antigravity.hooks import hooks, policy
+from pydantic import ValidationError
 from rich.markdown import Markdown
+from rich.text import Text
 
 from dependency_director.config import (
     BotConfig,
     Settings,
+    format_validation_error,
     get_dry_run_policies,
     get_safety_policies,
 )
@@ -25,6 +26,7 @@ from dependency_director.diff_preview import extract_workspace_diff_preview
 from dependency_director.fast_path import list_open_bot_prs, try_merge_green_prs_fast_path
 from dependency_director.github_client import GitHubClient
 from dependency_director.instructions import get_system_instructions
+from dependency_director.logging_config import current_repo
 from dependency_director.metrics import (
     PrCounts,
     PrOutcome,
@@ -35,16 +37,20 @@ from dependency_director.metrics import (
 from dependency_director.render import (
     build_display_path_prefixes,
     build_token_usage_panel,
+    emit_line,
+    err_console,
     format_error,
     preserve_status_line_breaks,
     render_banner,
     render_cleaned_text,
     render_diff_preview,
+    render_no_open_prs,
     render_policy_denial,
     render_repo_header,
     render_run_summary,
     render_tool_call,
     split_policy_denial,
+    strip_ansi,
     strip_ephemeral_file_links,
 )
 from dependency_director.render import console as console  # noqa: PLC0414
@@ -66,14 +72,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SKILLS_PATH = PROJECT_ROOT / ".agents" / "skills"
 
 
-logging.basicConfig(
-    level=logging.WARNING,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    stream=sys.stdout,
-)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logger = logging.getLogger("dependency_director")
-logger.setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 async def get_repositories(
@@ -131,12 +130,6 @@ async def _check_open_bot_prs(
     return await list_open_bot_prs(client, owner, repo_name, bots)
 
 
-# The repository whose run the current task belongs to. Each repo runs in its
-# own asyncio task, which copies the context, so a set() inside one run is
-# invisible to the others and needs no locking.
-_current_repo: contextvars.ContextVar[str] = contextvars.ContextVar("current_repo", default="")
-
-
 class _SdkIssueCollector(logging.Handler):
     """Collect warning-or-worse log records emitted by anything but us.
 
@@ -161,7 +154,7 @@ class _SdkIssueCollector(logging.Handler):
         """Record the message unless we logged it or another repo caused it."""
         if record.name.startswith("dependency_director"):
             return
-        emitting_repo = _current_repo.get()
+        emitting_repo = current_repo.get()
         # A record from a thread or callback that never inherited the context
         # reaches every collector. Duplicating a warning is better than
         # dropping one, which is the failure this handler exists to prevent.
@@ -171,16 +164,20 @@ class _SdkIssueCollector(logging.Handler):
 
 
 class ToolErrorHook(hooks.OnToolErrorHook):  # type: ignore[misc]
-    """Print the tool errors the SDK would otherwise only pass to the model.
+    """Print the tool errors the SDK would otherwise only pass to the model."""
 
-    Holds no per-run state — the repository is not part of the message — so
-    one class serves every run rather than being rebuilt inside each.
-    """
+    def __init__(self, *, repo_label: str | None = None) -> None:
+        """Bind an optional short repository label for concurrent run attribution."""
+        self._repo_label = repo_label
 
     async def run(self, context: hooks.HookContext | None, data: Exception) -> None:
-        """Report the failure to the console, ignoring the hook context."""
+        """Report the failure to the console safely without markup parsing."""
         _ = context
-        console.print(f"  [tool.fail]Tool error: {data!r}[/tool.fail]")
+        line = Text("  ", overflow="fold")
+        if self._repo_label:
+            line.append(f"[{self._repo_label}] ", style="dim")
+        line.append(f"Tool error: {strip_ansi(format_error(data))}", style="tool.fail")
+        console.print(line)
 
     async def __call__(self, error: Exception) -> None:
         """Accept the bare-callable form the SDK also invokes hooks through."""
@@ -338,21 +335,21 @@ async def run_agent_for_repo(
 ) -> RepoRunResult:
     """Run the triage agent for a single GitHub repository."""
     # Claims the root-logger records raised by this run; see _SdkIssueCollector.
-    _current_repo.set(repo)
-    client = GitHubClient(token=settings.github_token)
-    tools = create_agent_tools(
-        client=client,
-        bots=settings.bots,
-        dry_run=dry_run,
-        review_wait=review_wait,
-        log_limits=settings.log_limits,
-        output_limits=settings.output_limits,
-    )
-
+    repo_ctx_token = current_repo.set(repo)
+    client: GitHubClient | None = None
     workspace_tmp: str | None = None
     bot_prs: list[PullRequest] = []
     run_command: Any | None = None
     try:
+        client = GitHubClient(token=settings.github_token)
+        tools = create_agent_tools(
+            client=client,
+            bots=settings.bots,
+            dry_run=dry_run,
+            review_wait=review_wait,
+            log_limits=settings.log_limits,
+            output_limits=settings.output_limits,
+        )
         # Check for work before building anything: a repo with no bot PRs should
         # cost one API call, not a workspace and a sandbox configuration.
         owner, repo_name = repo.split("/", 1)
@@ -360,8 +357,7 @@ async def run_agent_for_repo(
 
         if not bot_prs:
             if not quiet_no_prs:
-                click.echo("Open Pull Requests (Initial List)\n")
-                click.echo(f" • No open dependency update PRs were found for {repo}.\n")
+                render_no_open_prs(console, repo)
             return RepoRunResult(repo=repo, status="no_prs")
 
         remaining_prs = bot_prs
@@ -392,7 +388,7 @@ async def run_agent_for_repo(
                         if dry_run
                         else f"Fast-path merged all green PRs for {repo} (0 LLM tokens)."
                     )
-                    console.print(f"\n[bold green]✨ {msg}[/bold green]")
+                    emit_line(console, f"\n✨ {msg}", style="bold green")
                 return RepoRunResult(
                     repo=repo,
                     status="completed",
@@ -432,7 +428,7 @@ async def run_agent_for_repo(
             location=(settings.google_cloud_location or None) if settings.vertex else None,
             system_instructions=system_instructions,
             policies=policies,
-            hooks=[ToolErrorHook()],
+            hooks=[ToolErrorHook(repo_label=repo_label)],
             tools=agent_tools,
             skills_paths=[skills_path],
             # Workspaces are what file tools may touch. Grant the clone and the
@@ -459,7 +455,7 @@ async def run_agent_for_repo(
             mode_str = f"{mode_str} · dry-run"
         render_repo_header(console, repo, effective_model, mode_str, progress_prefix=progress_prefix)
         if hint:
-            click.secho(f"💡 Hint: {hint}", fg="blue")
+            emit_line(console, f"💡 Hint: {hint}", style="blue")
         async with Agent(config=config) as agent:
             prompt = _build_agent_prompt(
                 owner,
@@ -484,14 +480,17 @@ async def run_agent_for_repo(
                 )
             except Exception as e:
                 logger.exception("Agent execution failed for %s", repo)
-                console.print(
-                    f"\n[bold red]❌ Agent execution failed for {repo} (see log above).[/bold red]",
+                err_text = format_error(e)
+                emit_line(
+                    console,
+                    f"\n❌ Agent execution failed for {repo}: {err_text} (see stderr for traceback).",
+                    style="bold red",
                 )
                 return RepoRunResult(
                     repo=repo,
                     status="failed",
                     usage=extract_token_usage(agent),
-                    error=format_error(e),
+                    error=err_text,
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
                 )
             finally:
@@ -501,21 +500,25 @@ async def run_agent_for_repo(
             stopped_early = False
             if isinstance(stop_reason, types.StopReason) and stop_reason is not types.StopReason.UNSPECIFIED:
                 stopped_early = True
-                console.print(
-                    f"\n[bold yellow]⚠ Agent execution for {repo} stopped early "
-                    f"({stop_reason.value}); the run may be incomplete.[/bold yellow]",
+                emit_line(
+                    console,
+                    f"\n⚠ Agent execution for {repo} stopped early ({stop_reason.value}); the run may be incomplete.",
+                    style="bold yellow",
                 )
             if issues.messages:
-                console.print(
-                    f"\n[bold yellow]⚠ Agent execution for {repo} ended with "
-                    f"{len(issues.messages)} error(s) the SDK only logged; "
-                    f"the run may be incomplete.[/bold yellow]",
+                emit_line(
+                    console,
+                    f"\n⚠ Agent execution for {repo} ended with {len(issues.messages)} error(s) "
+                    "the SDK only logged; the run may be incomplete.",
+                    style="bold yellow",
                 )
                 for message in issues.messages:
-                    console.print(f"  [yellow]{message}[/yellow]")
+                    emit_line(console, f"  {message}", style="yellow")
             elif not stopped_early:
-                console.print(
-                    f"\n[bold green]✨ Agent execution completed for {repo}.[/bold green]",
+                emit_line(
+                    console,
+                    f"\n✨ Agent execution completed for {repo}.",
+                    style="bold green",
                 )
 
             token_usage = extract_token_usage(agent)
@@ -530,36 +533,40 @@ async def run_agent_for_repo(
                 pr_counts=PrCounts.from_outcomes(pr_outcomes),
             )
     finally:
-        await client.close()
-        cleanup_sandbox = getattr(run_command, "cleanup", None)
-        if cleanup_sandbox:
-            cleanup_sandbox()
-        if workspace_tmp:
-            try:
-                if dry_run:
-                    await _maybe_render_dry_run_diff(workspace_tmp, repo, settings, bot_prs)
-            finally:
-                await asyncio.to_thread(_cleanup_workspace, workspace_tmp)
+        try:
+            if client is not None:
+                await client.close()
+            cleanup_sandbox = getattr(run_command, "cleanup", None)
+            if cleanup_sandbox:
+                cleanup_sandbox()
+            if workspace_tmp:
+                try:
+                    if dry_run:
+                        await _maybe_render_dry_run_diff(workspace_tmp, repo, settings, bot_prs)
+                finally:
+                    await asyncio.to_thread(_cleanup_workspace, workspace_tmp)
+        finally:
+            current_repo.reset(repo_ctx_token)
 
 
-def _check_api_keys(settings: Settings) -> None:
+def check_api_keys(settings: Settings) -> None:
     if settings.vertex:
         if not settings.gemini_api_key and not (settings.google_cloud_project and settings.google_cloud_location):
-            click.secho(
+            emit_line(
+                err_console,
                 "❌ Vertex AI mode requires GOOGLE_CLOUD_PROJECT and "
                 "GOOGLE_CLOUD_LOCATION (or a GEMINI_API_KEY for Express Mode).",
-                fg="red",
-                bold=True,
+                style="bold red",
             )
             sys.exit(1)
     elif not settings.gemini_api_key:
-        click.secho(
+        emit_line(
+            err_console,
             "❌ GEMINI_API_KEY is required. Get one at "
             "https://aistudio.google.com/app/api-keys\n"
             "   Or set GOOGLE_GENAI_USE_VERTEXAI=TRUE to use Vertex AI "
             "with Application Default Credentials.",
-            fg="red",
-            bold=True,
+            style="bold red",
         )
         sys.exit(1)
 
@@ -574,7 +581,11 @@ async def _validate_repo_accessibility(repo: str, token: str | None) -> Reposito
 
 def load_and_validate_settings(*, verify_all: bool, no_sandbox: bool) -> Settings:
     """Load settings, apply the --no-sandbox override, and validate sandbox requirements."""
-    settings = Settings()
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        emit_line(err_console, format_validation_error(exc), style="bold red")
+        sys.exit(1)
     if no_sandbox:
         settings.no_sandbox = True
     _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
@@ -601,7 +612,10 @@ async def run_agent(
     sandbox_validated: bool = False,
 ) -> None:
     """Run dependency-director triage and patch execution across repositories."""
-    click.secho("⚙️  Initializing dependency-director configuration...", fg="cyan")
+    if concurrency < 1:
+        msg = f"concurrency must be >= 1, got {concurrency}"
+        raise ValueError(msg)
+
     if settings is None:
         settings = load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
     else:
@@ -611,11 +625,12 @@ async def run_agent(
         if not sandbox_validated:
             _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
 
-    _check_api_keys(settings)
+    check_api_keys(settings)
 
     effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
 
     check_github_token(settings.github_token, effective_visibility)
+    emit_line(console, "⚙️  Initializing dependency-director configuration...", style="cyan")
 
     # Built once: the single-repo and per-owner paths must not be able to
     # disagree about what a run means, which is what two copies invite.
@@ -633,44 +648,55 @@ async def run_agent(
         repo_kwargs["model"] = model
 
     if repo:
-        click.secho(
+        emit_line(
+            console,
             f"📦 Restricting triage run to repository: {repo}",
-            fg="magenta",
-            bold=True,
+            style="bold magenta",
         )
         repo_info = await _validate_repo_accessibility(repo, settings.github_token)
-        if not check_repo_visibility(repo, repo_info, effective_visibility):
+        if not check_repo_visibility(repo, repo_info, effective_visibility, console=console):
             return
 
-        await run_agent_for_repo(
-            repo,
-            settings,
-            max_attempts,
-            **repo_kwargs,
-        )
+        try:
+            await run_agent_for_repo(
+                repo,
+                settings,
+                max_attempts,
+                **repo_kwargs,
+            )
+        except Exception as e:
+            logger.exception("Unhandled error processing repository %s", repo)
+            emit_line(
+                err_console,
+                f"❌ Error processing repository {repo}: {format_error(e)}",
+                style="bold red",
+            )
+            sys.exit(1)
     else:
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
-        click.secho(f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", fg="cyan")
+        emit_line(console, f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", style="cyan")
         try:
             repos = await get_repositories(owner, settings.github_token, visibility=effective_visibility)
         except Exception as e:  # noqa: BLE001
-            click.secho(
+            emit_line(
+                err_console,
                 f"❌ Failed to fetch repositories for owner '{owner}': {format_error(e)}",
-                fg="red",
-                bold=True,
+                style="bold red",
             )
             sys.exit(1)
 
         if not repos:
-            click.secho(
+            emit_line(
+                console,
                 f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",
-                fg="yellow",
+                style="yellow",
             )
             return
 
-        click.secho(
+        emit_line(
+            console,
             f"📚 Found {len(repos)} {vis_label}repositories to process with concurrency={concurrency}.",
-            fg="green",
+            style="bold green",
         )
 
         semaphore = asyncio.Semaphore(concurrency)
@@ -691,35 +717,36 @@ async def run_agent(
                         repo_label=repo_label,
                         **repo_kwargs,
                     )
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
+                    logger.debug("Unhandled error processing repository %s", r, exc_info=True)
                     err_msg = format_error(e)
-                    click.secho(
+                    emit_line(
+                        console,
                         f"❌ {progress} Error processing repository {r}: {err_msg}",
-                        fg="red",
-                        bold=True,
+                        style="bold red",
                     )
                     return RepoRunResult(repo=r, status="failed", error=err_msg)
 
                 if result.status == "no_prs":
-                    click.secho(f"⏭ {progress} {r} — no open bot PRs", dim=True)
+                    emit_line(console, f"⏭ {progress} {r} — no open bot PRs", style="dim")
                 elif result.status == "failed":
                     err_suffix = f": {result.error}" if result.error else ""
-                    click.secho(
+                    emit_line(
+                        console,
                         f"❌ {progress} Failed processing repository: {r}{err_suffix}",
-                        fg="red",
-                        bold=True,
+                        style="bold red",
                     )
                 elif result.status == "incomplete":
-                    click.secho(
+                    emit_line(
+                        console,
                         f"⚠️  {progress} Finished with warnings (incomplete): {r}",
-                        fg="yellow",
-                        bold=True,
+                        style="bold yellow",
                     )
                 else:
-                    click.secho(
+                    emit_line(
+                        console,
                         f"✅ {progress} Finished processing for repository: {r}",
-                        fg="green",
-                        bold=True,
+                        style="bold green",
                     )
                 return result
 
@@ -740,12 +767,12 @@ def print_banner() -> None:
 
 def _check_sandbox_requirements(*, verify_all: bool, no_sandbox: bool) -> None:
     if verify_all and no_sandbox:
-        click.secho(
+        emit_line(
+            err_console,
             "❌ Error: --verify-all is not allowed in --no-sandbox mode.\n"
             "   Local test verification requires OS-level sandboxing (sandbox-runtime) "
             "to safely execute untrusted package dependencies.",
-            fg="red",
-            bold=True,
+            style="bold red",
         )
         sys.exit(1)
 
@@ -753,33 +780,34 @@ def _check_sandbox_requirements(*, verify_all: bool, no_sandbox: bool) -> None:
         srt_installed = shutil.which("srt") is not None
         if srt_installed:
             if sys.platform == "linux" and not is_ripgrep_available():
-                click.secho(
+                emit_line(
+                    err_console,
                     "❌ Error: sandbox-runtime (srt) is installed, but ripgrep (rg) is missing.\n"
                     "   srt requires ripgrep on Linux to enforce write restrictions.\n"
                     "   Please install ripgrep (e.g. sudo apt-get install ripgrep).",
-                    fg="red",
-                    bold=True,
+                    style="bold red",
                 )
             else:
-                click.secho(
+                emit_line(
+                    err_console,
                     "❌ Error: sandbox-runtime (srt) is installed but not functioning properly.\n"
                     "   Ensure bubblewrap and socat are installed on Linux.",
-                    fg="red",
-                    bold=True,
+                    style="bold red",
                 )
         else:
-            click.secho(
+            emit_line(
+                err_console,
                 "❌ Error: sandbox-runtime (srt) is not available.\n"
                 "   Install it with: npm install -g @anthropic-ai/sandbox-runtime\n"
                 "   Or pass --no-sandbox to run without sandboxing (run cautiously).",
-                fg="red",
-                bold=True,
+                style="bold red",
             )
         sys.exit(1)
 
     if no_sandbox:
-        click.secho(
+        emit_line(
+            err_console,
             "⚠️ Warning: Running in --no-sandbox mode. "
             "Restricted to GitHub-only API operations (no shell command execution).",
-            fg="yellow",
+            style="bold yellow",
         )

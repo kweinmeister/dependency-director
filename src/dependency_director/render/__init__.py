@@ -3,9 +3,13 @@
 from dependency_director.render.base import (
     BANNER_MIN_WIDTH,
     console,
+    emit_line,
+    err_console,
     format_error,
     render_banner,
+    render_no_open_prs,
     render_repo_header,
+    strip_ansi,
 )
 from dependency_director.render.diff import (
     build_diff_preview_panel,
@@ -41,6 +45,8 @@ __all__ = [
     "build_run_summary_panel",
     "build_token_usage_panel",
     "console",
+    "emit_line",
+    "err_console",
     "format_error",
     "format_tool_args",
     "format_tool_call",
@@ -49,11 +55,13 @@ __all__ = [
     "render_banner",
     "render_cleaned_text",
     "render_diff_preview",
+    "render_no_open_prs",
     "render_plan_summary",
     "render_policy_denial",
     "render_repo_header",
     "render_run_summary",
     "render_tool_call",
     "split_policy_denial",
+    "strip_ansi",
     "strip_ephemeral_file_links",
 ]

@@ -1,4 +1,4 @@
-"""Shared Rich console, theme, banner, headers, and low-level text primitives."""
+"""Shared Rich consoles, theme, banner, headers, and low-level text primitives."""
 
 import re
 from typing import Final
@@ -9,26 +9,26 @@ from rich.rule import Rule
 from rich.text import Text
 from rich.theme import Theme
 
-console = Console(
-    theme=Theme(
-        {
-            "thinking": "dim",
-            "tool.name": "bold yellow",
-            "tool.args": "dim",
-            "tool.ok": "green",
-            "tool.fail": "bold red",
-            "banner": "bold cyan",
-            "status": "cyan",
-            "diff.header": "bold cyan",
-            "diff.meta": "dim",
-            "diff.hunk": "cyan",
-            "diff.add": "green",
-            "diff.del": "red",
-            "diff.note": "dim italic",
-        },
-    ),
-    highlight=False,
+_THEME = Theme(
+    {
+        "thinking": "dim",
+        "tool.name": "bold yellow",
+        "tool.args": "dim",
+        "tool.ok": "green",
+        "tool.fail": "bold red",
+        "banner": "bold cyan",
+        "status": "cyan",
+        "diff.header": "bold cyan",
+        "diff.meta": "dim",
+        "diff.hunk": "cyan",
+        "diff.add": "green",
+        "diff.del": "red",
+        "diff.note": "dim italic",
+    },
 )
+
+console = Console(theme=_THEME, highlight=False)
+err_console = Console(stderr=True, theme=_THEME, highlight=False)
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]"
@@ -38,6 +38,24 @@ _ANSI_ESCAPE_RE = re.compile(
 def strip_ansi(text: str) -> str:
     """Strip ANSI/OSC/C1 terminal control sequences from untrusted text."""
     return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def emit_line(target_console: Console, message: str, *, style: str | None = None) -> None:
+    """Print untrusted or dynamic text literally without markup, emoji, highlight, or hard wrapping."""
+    target_console.print(
+        strip_ansi(message),
+        style=style,
+        markup=False,
+        emoji=False,
+        highlight=False,
+        soft_wrap=True,
+    )
+
+
+def render_no_open_prs(target_console: Console, repo: str) -> None:
+    """Print the standard empty-PR-list block for a single repository run or plan."""
+    emit_line(target_console, "Open Pull Requests (Initial List)\n")
+    emit_line(target_console, f" • No open dependency update PRs were found for {repo}.\n")
 
 
 def format_error(exc: Exception) -> str:

@@ -1,23 +1,29 @@
 """Read-only ``--plan`` mode: preview open bot PRs and planned actions with 0 LLM tokens."""
 
 import asyncio
+import logging
 import sys
 from collections.abc import Sequence
 
-import click
 from rich.console import Console
 
 from dependency_director.config import BotConfig, Settings
 from dependency_director.fast_path import check_prs_ci, is_green_and_clean, list_open_bot_prs, parse_pr_status
 from dependency_director.github_client import GitHubClient
+from dependency_director.logging_config import current_repo
 from dependency_director.render import console as default_console
 from dependency_director.render import (
+    emit_line,
+    err_console,
     format_error,
+    render_no_open_prs,
     render_plan_summary,
     render_repo_header,
 )
 from dependency_director.schemas import PlannedAction, PlannedPr, PlanReport, RepoPlan, RepoVisibility
 from dependency_director.target import check_github_token, check_repo_accessible_or_exit, check_repo_visibility
+
+logger = logging.getLogger(__name__)
 
 
 def classify_planned_action(
@@ -58,40 +64,43 @@ async def plan_repo(
     console: Console | None = None,
 ) -> RepoPlan:
     """Inspect a single repository read-only and classify its open dependency-bot PRs."""
-    owner, repo_name = repo.split("/", 1)
-    bot_prs = await list_open_bot_prs(client, owner, repo_name, bots)
-
-    if not bot_prs:
-        if not quiet_no_prs:
-            click.echo("Open Pull Requests (Initial List)\n")
-            click.echo(f" • No open dependency update PRs were found for {repo}.\n")
-        return RepoPlan(repo=repo, status="no_prs")
-
-    statuses = await check_prs_ci(client, owner, repo_name, [pr.number for pr in bot_prs])
-
-    planned_prs: list[PlannedPr] = []
-    for pr, (ci_status, merge_status, status_payload) in zip(bot_prs, statuses, strict=True):
-        parsed = parse_pr_status(status_payload)
-        planned_prs.append(
-            PlannedPr(
-                number=pr.number,
-                title=pr.title,
-                author=pr.author,
-                head_sha=parsed.head_sha if parsed else pr.head.sha,
-                base_ref=parsed.base_ref if parsed else pr.base.ref,
-                ci_status=ci_status,
-                merge_status=merge_status,
-                action=classify_planned_action(ci_status, merge_status, verify_all=verify_all),
-            ),
-        )
-
     active_console = console or default_console
-    render_repo_header(active_console, repo, "plan", "0 LLM tokens", progress_prefix=progress_prefix)
-    label_prefix = f"[{repo_label}] " if repo_label else ""
-    for item in planned_prs:
-        click.echo(format_planned_pr_line(item, label_prefix=label_prefix))
+    repo_ctx_token = current_repo.set(repo)
+    try:
+        owner, repo_name = repo.split("/", 1)
+        bot_prs = await list_open_bot_prs(client, owner, repo_name, bots)
 
-    return RepoPlan(repo=repo, status="planned", prs=planned_prs)
+        if not bot_prs:
+            if not quiet_no_prs:
+                render_no_open_prs(active_console, repo)
+            return RepoPlan(repo=repo, status="no_prs")
+
+        statuses = await check_prs_ci(client, owner, repo_name, [pr.number for pr in bot_prs])
+
+        planned_prs: list[PlannedPr] = []
+        for pr, (ci_status, merge_status, status_payload) in zip(bot_prs, statuses, strict=True):
+            parsed = parse_pr_status(status_payload)
+            planned_prs.append(
+                PlannedPr(
+                    number=pr.number,
+                    title=pr.title,
+                    author=pr.author,
+                    head_sha=parsed.head_sha if parsed else pr.head.sha,
+                    base_ref=parsed.base_ref if parsed else pr.base.ref,
+                    ci_status=ci_status,
+                    merge_status=merge_status,
+                    action=classify_planned_action(ci_status, merge_status, verify_all=verify_all),
+                ),
+            )
+
+        render_repo_header(active_console, repo, "plan", "0 LLM tokens", progress_prefix=progress_prefix)
+        label_prefix = f"[{repo_label}] " if repo_label else ""
+        for item in planned_prs:
+            emit_line(active_console, format_planned_pr_line(item, label_prefix=label_prefix))
+
+        return RepoPlan(repo=repo, status="planned", prs=planned_prs)
+    finally:
+        current_repo.reset(repo_ctx_token)
 
 
 async def run_plan(
@@ -116,10 +125,10 @@ async def run_plan(
     client = GitHubClient(token=active_settings.github_token)
     try:
         if repo:
-            click.secho(f"📦 Planning triage for repository: {repo}", fg="magenta", bold=True)
+            emit_line(active_console, f"📦 Planning triage for repository: {repo}", style="bold magenta")
             repo_info = await check_repo_accessible_or_exit(client, repo)
 
-            if not check_repo_visibility(repo, repo_info, effective_visibility):
+            if not check_repo_visibility(repo, repo_info, effective_visibility, console=active_console):
                 return PlanReport(target=repo, visibility=effective_visibility)
 
             try:
@@ -130,12 +139,13 @@ async def run_plan(
                     verify_all=verify_all,
                     console=active_console,
                 )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
+                logger.debug("Failed planning repository %s", repo, exc_info=True)
                 err_msg = format_error(e)
-                click.secho(
+                emit_line(
+                    active_console,
                     f"❌ Failed planning repository: {repo}: {err_msg}",
-                    fg="red",
-                    bold=True,
+                    style="bold red",
                 )
                 repo_plan = RepoPlan(repo=repo, status="failed", error=err_msg)
 
@@ -144,24 +154,29 @@ async def run_plan(
             return report
 
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
-        click.secho(f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", fg="cyan")
+        emit_line(active_console, f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", style="cyan")
         try:
             repos = await client.get_repositories(owner, visibility=effective_visibility)
         except Exception as e:  # noqa: BLE001
-            click.secho(
+            emit_line(
+                err_console,
                 f"❌ Failed to fetch repositories for owner '{owner}': {format_error(e)}",
-                fg="red",
-                bold=True,
+                style="bold red",
             )
             sys.exit(1)
 
         if not repos:
-            click.secho(f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.", fg="yellow")
+            emit_line(
+                active_console,
+                f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",
+                style="yellow",
+            )
             return PlanReport(target=owner, visibility=effective_visibility)
 
-        click.secho(
+        emit_line(
+            active_console,
             f"📚 Planning {len(repos)} {vis_label}repositories with concurrency={concurrency}...",
-            fg="green",
+            style="green",
         )
 
         semaphore = asyncio.Semaphore(concurrency)
@@ -183,17 +198,18 @@ async def run_plan(
                         repo_label=repo_label,
                         console=active_console,
                     )
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
+                    logger.debug("Failed planning repository %s", r, exc_info=True)
                     err_msg = format_error(e)
-                    click.secho(
+                    emit_line(
+                        active_console,
                         f"❌ {progress} Failed planning repository: {r}: {err_msg}",
-                        fg="red",
-                        bold=True,
+                        style="bold red",
                     )
                     return RepoPlan(repo=r, status="failed", error=err_msg)
 
                 if repo_plan.status == "no_prs":
-                    click.secho(f"⏭ {progress} {r} — no open bot PRs", dim=True)
+                    emit_line(active_console, f"⏭ {progress} {r} — no open bot PRs", style="dim")
                 return repo_plan
 
         results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))

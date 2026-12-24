@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import logging
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from http import HTTPStatus
@@ -28,6 +29,7 @@ from dependency_director.schemas import (
     RepoVisibility,
 )
 
+logger = logging.getLogger(__name__)
 OWNER_RE = re.compile(r"^[a-zA-Z0-9-]{1,39}$")
 REPO_RE = re.compile(r"^[a-zA-Z0-9._-]{1,100}$")
 
@@ -228,6 +230,13 @@ class GitHubClient:
                 wait = _retry_delay(attempt, retry_after)
                 if attempt >= RATE_LIMIT_MAX_ATTEMPTS or wait > RATE_LIMIT_MAX_DELAY_SECONDS:
                     raise
+                logger.warning(
+                    "GitHub API %s; retrying in %.1fs (attempt %d/%d)",
+                    type(exc).__name__,
+                    wait,
+                    attempt,
+                    RATE_LIMIT_MAX_ATTEMPTS,
+                )
                 await asyncio.sleep(wait)
 
     async def _request(
@@ -729,8 +738,8 @@ class GitHubClient:
             # Swallowing it here would silently fall back to the public
             # endpoint and hide half the owner's repositories.
             raise
-        except (httpx.HTTPError, GitHubClientError, ValidationError):
-            pass
+        except (httpx.HTTPError, GitHubClientError, ValidationError) as exc:
+            logger.debug("Falling back from /user probe for %s: %s", owner, type(exc).__name__)
         return False
 
     async def _fetch_repos_page(

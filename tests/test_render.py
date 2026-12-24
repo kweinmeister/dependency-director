@@ -905,3 +905,85 @@ def test_render_facade_all_and_no_metrics_reexports() -> None:
         "extract_token_usage",
     }
     assert metrics_symbols.isdisjoint(dir(render_pkg))
+
+
+@pytest.mark.asyncio
+async def test_emit_line_and_tool_error_hook_escape_markup_and_strip_ansi() -> None:
+    """Dynamic brackets, emoji shortcodes, and ANSI sequences render literally."""
+    from dependency_director.main import ToolErrorHook
+    from dependency_director.render import emit_line
+
+    buf_console = Console(width=120, record=True, no_color=True, highlight=True)
+    emit_line(buf_console, "\x1b[31m[red] [deps] [/tool.fail] :package: :bug: bump foo 123\x1b[0m")
+    rendered = buf_console.export_text()
+    assert "[red] [deps] [/tool.fail] :package: :bug: bump foo 123" in rendered
+    assert "📦" not in rendered
+    assert "🐛" not in rendered
+    assert "\x1b[" not in rendered
+
+    hook = ToolErrorHook(repo_label="red")
+    with patch("dependency_director.main.console", buf_console):
+        await hook.run(None, RuntimeError("\x1b[33mboom [deps] [/tool.fail]\x1b[0m"))
+    hook_out = buf_console.export_text()
+    assert "[red] Tool error: RuntimeError: boom [deps] [/tool.fail]" in hook_out
+    assert "\x1b[" not in hook_out
+
+
+def test_configure_logging_idempotent_stderr_and_repo_context(capsys: pytest.CaptureFixture[str]) -> None:
+    """configure_logging attaches once, strips ANSI, formats tracebacks, and prefixes repo on stderr."""
+    import logging
+
+    from dependency_director.logging_config import configure_logging, current_repo
+
+    root_logger = logging.getLogger()
+    configure_logging()
+    configure_logging()
+    dd_handlers = [h for h in root_logger.handlers if getattr(h, "_dd_handler", False)]
+    assert len(dd_handlers) == 1
+
+    test_logger = logging.getLogger("dependency_director.test_ctx")
+    token = current_repo.set("org/demo")
+    try:
+        test_logger.warning("\x1b[31mrate limit hit\x1b[0m")
+    finally:
+        current_repo.reset(token)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[org/demo]" in captured.err
+    assert "rate limit hit" in captured.err
+    assert "\x1b[" not in captured.err
+
+    token = current_repo.set("org/demo")
+    try:
+        try:
+            raise RuntimeError("boom inside log")
+        except RuntimeError:
+            test_logger.exception("repo failed")
+    finally:
+        current_repo.reset(token)
+    exc_captured = capsys.readouterr()
+    assert exc_captured.out == ""
+    assert "[org/demo]" in exc_captured.err
+    assert "RuntimeError: boom inside log" in exc_captured.err
+
+    # Direct formatter check ensures record.msg itself is never mutated.
+    record = logging.LogRecord("dependency_director.test", logging.WARNING, "", 0, "raw message", (), None)
+    formatter = dd_handlers[0].formatter
+    assert formatter is not None
+    token = current_repo.set("org/other")
+    try:
+        formatted = formatter.format(record)
+    finally:
+        current_repo.reset(token)
+    assert formatted == "[org/other] raw message"
+    assert record.msg == "raw message"
+
+    httpx_logger = logging.getLogger("httpx")
+    saved_httpx_level = httpx_logger.level
+    try:
+        configure_logging(level=logging.DEBUG)
+        assert httpx_logger.level == logging.WARNING
+        configure_logging(level=logging.ERROR)
+        assert httpx_logger.level == logging.ERROR
+    finally:
+        httpx_logger.setLevel(saved_httpx_level)

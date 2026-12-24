@@ -1905,6 +1905,7 @@ async def test_get_pr_diff_handles_empty_diff(
         "fast_path",
         "github_client",
         "instructions",
+        "logging_config",
         "main",
         "metrics",
         "plan",
@@ -2260,3 +2261,32 @@ async def test_get_file_contents_leaves_non_decodable_payloads_untouched(
 
     assert payload["encoding"] == encoding
     assert payload["content"] == content
+
+
+@pytest.mark.asyncio
+async def test_github_client_logs_retry_warning_without_token(caplog: pytest.LogCaptureFixture) -> None:
+    """_send_with_backoff logs a warning on retry without leaking authorization headers."""
+    import logging
+
+    secret_token = "ghp_super_secret_test_value_12345"
+    client = GitHubClient(token=secret_token)
+    try:
+        call_count = 0
+
+        async def flaky_send() -> httpx_mod.Response:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise httpx_mod.ConnectError("transient network error")
+            return httpx_mod.Response(200, json={"ok": True})
+
+        with (
+            caplog.at_level(logging.WARNING, logger="dependency_director.github_client"),
+            patch("dependency_director.github_client.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            resp = await client._send_with_backoff(flaky_send, retry_on_read_timeout=True)
+        assert resp.status_code == 200
+        assert any("ConnectError" in rec.message and "retrying in" in rec.message for rec in caplog.records)
+        assert all(secret_token not in rec.message for rec in caplog.records)
+    finally:
+        await client.close()

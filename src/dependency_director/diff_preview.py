@@ -21,7 +21,7 @@ from dependency_director.schemas import (
     WorkspaceDiffPreview,
 )
 
-logger = logging.getLogger("dependency_director")
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_DIFF_LINES_PER_BRANCH = 120
 DEFAULT_MAX_DIFF_LINES_TOTAL = 300

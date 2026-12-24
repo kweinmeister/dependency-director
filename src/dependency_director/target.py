@@ -5,9 +5,11 @@ from urllib.parse import urlparse
 
 import click
 import httpx
+from rich.console import Console
 
-from dependency_director.github_client import GitHubClient, GitHubClientError
-from dependency_director.render import format_error
+from dependency_director.github_client import GitHubClient, GitHubClientError, validate_repo_params
+from dependency_director.render import console as default_console
+from dependency_director.render import emit_line, err_console, format_error
 from dependency_director.schemas import RepositoryPayload, RepoVisibility
 
 # The hosts a target may name. Everything we do runs against api.github.com,
@@ -73,36 +75,54 @@ def _parse_target_string(s: str, target: str) -> tuple[str, str | None]:
 
 def resolve_target(target: str | None, default_owner: str | None) -> tuple[str, str | None]:
     """Resolve the owner and repository targets from the input string."""
-    if not target:
-        if default_owner:
-            return default_owner, None
-        msg = (
-            "No target specified. Provide a GitHub user/org or owner/repo "
-            "as an argument, or set DEPDIRECTOR_OWNER in your environment."
+    cleaned_default_owner = default_owner.strip() if default_owner else None
+    if target is None:
+        if cleaned_default_owner:
+            owner, repo = cleaned_default_owner, None
+            target_label = cleaned_default_owner
+        else:
+            msg = (
+                "No target specified. Provide a GitHub user/org or owner/repo "
+                "as an argument, or set DEPDIRECTOR_OWNER in your environment."
+            )
+            raise click.UsageError(msg)
+    else:
+        # Clean target string (remove .git suffix). Trailing slashes are left to
+        # the parser: they are noise on a URL, but 'owner/' is a malformed repo.
+        s = target.strip()
+        s = s.removesuffix(".git")
+        owner, repo = _parse_target_string(s, target)
+        target_label = target
+
+    repo_name = repo.split("/", 1)[1] if repo is not None else "placeholder"
+    try:
+        validate_repo_params(owner, repo_name)
+    except ValueError as exc:
+        msg = f"Invalid target '{target_label}': {exc}"
+        raise click.UsageError(msg) from exc
+
+    return owner, repo
+
+
+def require_github_token_for_visibility(token: str, visibility: RepoVisibility) -> None:
+    """Exit 1 when filtering for private/internal repositories without GITHUB_TOKEN."""
+    if not token and visibility in ("private", "internal"):
+        emit_line(
+            err_console,
+            f"❌ GITHUB_TOKEN is required when filtering for '{visibility}' repositories.\n{_GITHUB_TOKEN_HELP}",
+            style="bold red",
         )
-        raise click.UsageError(msg)
-
-    # Clean target string (remove .git suffix). Trailing slashes are left to
-    # the parser: they are noise on a URL, but 'owner/' is a malformed repo.
-    s = target.strip()
-    s = s.removesuffix(".git")
-
-    return _parse_target_string(s, target)
+        sys.exit(1)
 
 
 def check_github_token(token: str, visibility: RepoVisibility) -> None:
     """Validate GITHUB_TOKEN presence, failing fast for private/internal filters."""
+    require_github_token_for_visibility(token, visibility)
     if not token:
-        if visibility in ("private", "internal"):
-            click.secho(
-                f"❌ GITHUB_TOKEN is required when filtering for '{visibility}' repositories.\n{_GITHUB_TOKEN_HELP}",
-                fg="red",
-                bold=True,
-            )
-            sys.exit(1)
-        click.secho(
+        emit_line(
+            err_console,
             f"⚠️ GITHUB_TOKEN is not set. API calls to private repos will fail.\n{_GITHUB_TOKEN_HELP}",
-            fg="yellow",
+            style="yellow",
         )
 
 
@@ -112,20 +132,28 @@ async def check_repo_accessible_or_exit(client: GitHubClient, repo: str) -> Repo
     try:
         return await client.check_repo_accessible(owner_name, repo_name)
     except (httpx.HTTPError, GitHubClientError, ValueError) as e:
-        click.secho(
+        emit_line(
+            err_console,
             f"❌ Failed to access repository '{repo}': {format_error(e)}",
-            fg="red",
-            bold=True,
+            style="bold red",
         )
         sys.exit(1)
 
 
-def check_repo_visibility(repo: str, repo_info: RepositoryPayload, visibility: RepoVisibility) -> bool:
+def check_repo_visibility(
+    repo: str,
+    repo_info: RepositoryPayload,
+    visibility: RepoVisibility,
+    *,
+    console: Console | None = None,
+) -> bool:
     """Return True if ``repo_info`` matches ``visibility``, else print a skip line."""
     if not repo_info.matches_visibility(visibility):
-        click.secho(
+        active_console = console or default_console
+        emit_line(
+            active_console,
             f"⏭ Skipping {repo} — visibility is '{repo_info.visibility}' (filter: '{visibility}').",
-            fg="yellow",
+            style="yellow",
         )
         return False
     return True

@@ -6,12 +6,15 @@ from collections.abc import Coroutine
 from typing import Any, TypedDict
 
 import click
+from pydantic import ValidationError
 
 from dependency_director import main
 from dependency_director import plan as plan_mod
-from dependency_director.config import DEFAULT_MODEL, REPO_VISIBILITY_CHOICES, Settings
+from dependency_director.config import DEFAULT_MODEL, REPO_VISIBILITY_CHOICES, Settings, format_validation_error
+from dependency_director.logging_config import configure_logging
+from dependency_director.render import emit_line, err_console
 from dependency_director.schemas import RepoVisibility
-from dependency_director.target import resolve_target
+from dependency_director.target import require_github_token_for_visibility, resolve_target
 
 
 def _run_async(coro: Coroutine[Any, Any, Any]) -> None:
@@ -19,10 +22,10 @@ def _run_async(coro: Coroutine[Any, Any, Any]) -> None:
     try:
         asyncio.run(coro)
     except* KeyboardInterrupt:
-        click.secho(
+        emit_line(
+            err_console,
             "\n🛑 Execution interrupted by user. Shutting down...",
-            fg="yellow",
-            bold=True,
+            style="bold yellow",
         )
         sys.exit(130)
 
@@ -54,7 +57,7 @@ class _RunAgentKwargs(TypedDict, total=False):
 @click.option(
     "--max-attempts",
     "-m",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
     help="Maximum fix-and-test attempts per failing PR before it is skipped.",
 )
@@ -99,7 +102,7 @@ class _RunAgentKwargs(TypedDict, total=False):
 @click.option(
     "--review-wait",
     "-w",
-    type=int,
+    type=click.IntRange(min=0),
     default=None,
     help="Number of minutes to wait for PR review approval checks to pass.",
 )
@@ -149,10 +152,18 @@ def cli(
     TARGET is a GitHub user/org (scan all repos) or owner/repo (scan one repo).
     If omitted, uses DEPDIRECTOR_OWNER from env.
     """
-    main.print_banner()
+    configure_logging()
+    resolved = resolve_target(target, None) if target is not None else None
     if plan:
-        settings = Settings()
-        owner, repo = resolve_target(target, settings.owner)
+        try:
+            settings = Settings()
+        except ValidationError as exc:
+            emit_line(err_console, format_validation_error(exc), style="bold red")
+            sys.exit(1)
+        owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
+        effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
+        require_github_token_for_visibility(settings.github_token, effective_visibility)
+        main.print_banner()
         concurrency_val = concurrency if concurrency is not None else settings.concurrency
         _run_async(
             plan_mod.run_plan(
@@ -167,7 +178,11 @@ def cli(
         return
 
     settings = main.load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
-    owner, repo = resolve_target(target, settings.owner)
+    owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
+    effective_visibility = visibility if visibility is not None else settings.visibility
+    main.check_api_keys(settings)
+    require_github_token_for_visibility(settings.github_token, effective_visibility)
+    main.print_banner()
 
     concurrency_val = concurrency if concurrency is not None else settings.concurrency
     max_attempts_val = max_attempts if max_attempts is not None else settings.max_fix_attempts
