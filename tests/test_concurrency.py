@@ -1323,8 +1323,9 @@ async def test_run_agent_for_repo_fast_path_counts_rebased_prs_separately_from_m
     github_token: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Fast-path rebased PRs must be tallied in pr_counts.rebased, not pr_counts.merged."""
-    from dependency_director.schemas import PullRequest
+    """Real fast-path execution through run_agent_for_repo tallies rebased PRs separately from merged."""
+    from dependency_director.fast_path import try_merge_green_prs_fast_path as real_fast_path
+    from dependency_director.schemas import PrStatus, PullRequest
 
     settings = make_settings(
         github_token=github_token,
@@ -1336,18 +1337,50 @@ async def test_run_agent_for_repo_fast_path_counts_rebased_prs_separately_from_m
     pr2 = PullRequest.model_validate(
         {"number": 2, "title": "bump b", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
     )
-
-    async def fake_fast_path(*_args: Any, outcomes: dict[int, Any] | None = None, **_kwargs: Any) -> list[Any]:
-        if outcomes is not None:
-            outcomes[1] = "merged"
-            outcomes[2] = "rebased"
-        return []
+    status1 = PrStatus(
+        pr_number=1,
+        title="bump a",
+        head_sha="sha-1",
+        head_ref="dependabot/a",
+        base_ref="main",
+        mergeable=True,
+        mergeable_state="clean",
+        ci_status="GREEN",
+        merge_status="CLEAN",
+        checks=[],
+    )
+    status2 = PrStatus(
+        pr_number=2,
+        title="bump b",
+        head_sha="sha-2",
+        head_ref="dependabot/b",
+        base_ref="main",
+        mergeable=False,
+        mergeable_state="dirty",
+        ci_status="GREEN",
+        merge_status="CONFLICT",
+        checks=[],
+    )
+    bot_commits = [
+        {
+            "sha": "bot-sha",
+            "author": {"login": "dependabot[bot]"},
+            "commit": {"author": {"date": "2026-06-02T00:00:00Z"}, "committer": {"date": "2026-06-02T00:00:00Z"}},
+        },
+    ]
 
     with (
-        patch("dependency_director.github_client.GitHubClient.list_open_prs", new_callable=AsyncMock) as mock_list,
-        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=fake_fast_path),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=real_fast_path),
+        patch("dependency_director.github_client.GitHubClient.list_open_prs", AsyncMock(return_value=[pr1, pr2])),
+        patch("dependency_director.fast_path._check_ci", AsyncMock(side_effect=[status1, status2])),
+        patch(
+            "dependency_director.github_client.GitHubClient.get_pr_author", AsyncMock(return_value="dependabot[bot]")
+        ),
+        patch("dependency_director.github_client.GitHubClient.merge_pr", AsyncMock(return_value={"message": "ok"})),
+        patch("dependency_director.github_client.GitHubClient.list_pr_commits", AsyncMock(return_value=bot_commits)),
+        patch("dependency_director.github_client.GitHubClient.list_issue_comments", AsyncMock(return_value=[])),
+        patch("dependency_director.github_client.GitHubClient.comment_on_pr", AsyncMock(return_value={"id": 1})),
     ):
-        mock_list.return_value = [pr1, pr2]
         result = await run_agent_for_repo(
             repo="test-owner/rebased-repo",
             settings=settings,

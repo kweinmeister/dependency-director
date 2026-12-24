@@ -1526,3 +1526,10 @@ async def test_render_tool_call_splits_compound_shell_commands_onto_indented_lin
     assert labeled_lines[0].startswith("  [demo] $ git add ")
     assert labeled_lines[1].startswith("  [demo]   && git commit ")
     assert labeled_lines[2] == "  [demo]   && git push origin pr-8:dependabot/go"
+
+    or_call = types.ToolCall(
+        name="run_command_sandboxed",
+        args={"command_line": "npm test || echo fallback"},
+    )
+    or_lines = (await _render(or_call, console_width=80)).splitlines()
+    assert or_lines == ["  $ npm test", "    || echo fallback"]
