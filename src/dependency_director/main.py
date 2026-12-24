@@ -12,12 +12,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 import click
-import httpx
 from google.antigravity import Agent, LocalAgentConfig, types
 from google.antigravity.hooks import hooks, policy
-from rich.console import Console
 from rich.markdown import Markdown
-from rich.theme import Theme
 
 from dependency_director.config import (
     BotConfig,
@@ -25,11 +22,8 @@ from dependency_director.config import (
     get_dry_run_policies,
     get_safety_policies,
 )
-from dependency_director.fast_path import try_merge_green_prs_fast_path
-from dependency_director.github_client import (
-    GitHubClient,
-    GitHubClientError,
-)
+from dependency_director.fast_path import list_open_bot_prs, try_merge_green_prs_fast_path
+from dependency_director.github_client import GitHubClient
 from dependency_director.instructions import get_system_instructions
 from dependency_director.render import (
     PrCounts,
@@ -50,6 +44,7 @@ from dependency_director.render import (
     render_repo_header,
     render_tool_call,
 )
+from dependency_director.render import console as console  # noqa: PLC0414
 from dependency_director.sandbox import (
     create_run_command_tool,
     is_ripgrep_available,
@@ -57,25 +52,15 @@ from dependency_director.sandbox import (
 )
 from dependency_director.schemas import BotPrList, PullRequest, RepositoryPayload, RepoVisibility, json_payload
 from dependency_director.target import GITHUB_HOSTS as GITHUB_HOSTS  # noqa: PLC0414
+from dependency_director.target import (
+    check_github_token,
+    check_repo_accessible_or_exit,
+    check_repo_visibility,
+)
 from dependency_director.tools import create_agent_tools
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SKILLS_PATH = PROJECT_ROOT / ".agents" / "skills"
-
-console = Console(
-    theme=Theme(
-        {
-            "thinking": "dim",
-            "tool.name": "bold yellow",
-            "tool.args": "dim",
-            "tool.ok": "green",
-            "tool.fail": "bold red",
-            "banner": "bold cyan",
-            "status": "cyan",
-        },
-    ),
-    highlight=False,
-)
 
 
 logging.basicConfig(
@@ -86,9 +71,6 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("dependency_director")
 logger.setLevel(logging.INFO)
-
-
-_GITHUB_TOKEN_HELP = "   Get a token: run 'gh auth token' or visit https://github.com/settings/tokens"
 
 
 async def get_repositories(
@@ -118,9 +100,7 @@ async def _check_open_bot_prs(
     client: GitHubClient,
     bots: list[BotConfig],
 ) -> list[PullRequest]:
-    open_prs = await client.list_open_prs(owner, repo_name)
-    allowed_authors = {b.author for b in bots}
-    return [pr for pr in open_prs if pr.author in allowed_authors]
+    return await list_open_bot_prs(client, owner, repo_name, bots)
 
 
 # The repository whose run the current task belongs to. Each repo runs in its
@@ -556,17 +536,9 @@ def _check_api_keys(settings: Settings) -> None:
 
 
 async def _validate_repo_accessibility(repo: str, token: str | None) -> RepositoryPayload:
-    owner_name, repo_name = repo.split("/", 1)
     client = GitHubClient(token=token)
     try:
-        return await client.check_repo_accessible(owner_name, repo_name)
-    except (httpx.HTTPError, GitHubClientError, ValueError) as e:
-        click.secho(
-            f"❌ Failed to access repository '{repo}': {_format_error(e)}",
-            fg="red",
-            bold=True,
-        )
-        sys.exit(1)
+        return await check_repo_accessible_or_exit(client, repo)
     finally:
         await client.close()
 
@@ -614,19 +586,7 @@ async def run_agent(
 
     effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
 
-    if not settings.github_token:
-        if effective_visibility in ("private", "internal"):
-            click.secho(
-                f"❌ GITHUB_TOKEN is required when filtering for '{effective_visibility}' repositories.\n"
-                f"{_GITHUB_TOKEN_HELP}",
-                fg="red",
-                bold=True,
-            )
-            sys.exit(1)
-        click.secho(
-            f"⚠️ GITHUB_TOKEN is not set. API calls to private repos will fail.\n{_GITHUB_TOKEN_HELP}",
-            fg="yellow",
-        )
+    check_github_token(settings.github_token, effective_visibility)
 
     # Built once: the single-repo and per-owner paths must not be able to
     # disagree about what a run means, which is what two copies invite.
@@ -650,11 +610,7 @@ async def run_agent(
             bold=True,
         )
         repo_info = await _validate_repo_accessibility(repo, settings.github_token)
-        if not repo_info.matches_visibility(effective_visibility):
-            click.secho(
-                f"⏭ Skipping {repo} — visibility is '{repo_info.visibility}' (filter: '{effective_visibility}').",
-                fg="yellow",
-            )
+        if not check_repo_visibility(repo, repo_info, effective_visibility):
             return
 
         await run_agent_for_repo(

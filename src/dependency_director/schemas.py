@@ -387,6 +387,39 @@ class BotPrList(BaseModel):
         return cls(bot_prs=summaries, count=len(summaries))
 
 
+PlannedAction = Literal["merge", "verify", "rebase", "fix", "wait", "blocked"]
+
+
+class PlannedPr(BaseModel):
+    """One open dependency-bot PR and its planned triage action in ``--plan`` mode."""
+
+    number: int
+    title: str
+    author: str
+    head_sha: str
+    base_ref: str
+    ci_status: str
+    merge_status: str
+    action: PlannedAction
+
+
+class RepoPlan(BaseModel):
+    """Read-only triage plan for a single repository."""
+
+    repo: str
+    status: Literal["planned", "no_prs", "failed"]
+    prs: list[PlannedPr] = Field(default_factory=list)
+    error: str = ""
+
+
+class PlanReport(BaseModel):
+    """Serializable report backing ``--plan`` mode terminal output."""
+
+    target: str
+    visibility: RepoVisibility = "all"
+    repos: list[RepoPlan] = Field(default_factory=list)
+
+
 class OpenPrSummary(BaseModel):
     """The reply to ``find_open_pr_for_branch`` when a branch already has a PR.
 

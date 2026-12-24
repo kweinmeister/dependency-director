@@ -3,7 +3,7 @@
 import re
 from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
-from typing import Any, Final, Literal, NamedTuple, Self
+from typing import Any, Final, Literal, NamedTuple, Self, get_args
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -11,9 +11,25 @@ from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from rich.theme import Theme
 
 from dependency_director.argv import COMPOUND_OPERATORS, ENV_FLAGS_WITH_ARG
-from dependency_director.schemas import RepoVisibility
+from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
+
+console = Console(
+    theme=Theme(
+        {
+            "thinking": "dim",
+            "tool.name": "bold yellow",
+            "tool.args": "dim",
+            "tool.ok": "green",
+            "tool.fail": "bold red",
+            "banner": "bold cyan",
+            "status": "cyan",
+        },
+    ),
+    highlight=False,
+)
 
 MAX_ARGS_DISPLAY_LEN = 80
 _MAX_ENV_VALUE_DISPLAY_LEN: Final[int] = 24
@@ -519,6 +535,48 @@ def _print_run_summary(
             dry_run=dry_run,
         ),
     )
+
+
+_PLANNED_ACTION_ORDER: tuple[PlannedAction, ...] = get_args(PlannedAction)
+
+
+def build_plan_summary_panel(report: PlanReport) -> Panel:
+    """Build an 80-col-safe summary panel for a read-only ``--plan`` report."""
+    scanned = len(report.repos)
+    with_prs = sum(1 for r in report.repos if r.status == "planned")
+    idle = sum(1 for r in report.repos if r.status == "no_prs")
+    failed = [r.repo for r in report.repos if r.status == "failed"]
+
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold")
+    grid.add_column()
+    grid.add_row(
+        "Repositories",
+        f"{scanned} scanned, {with_prs} with PRs, {idle} idle, {len(failed)} failed",
+    )
+
+    action_counts: dict[PlannedAction, int] = dict.fromkeys(_PLANNED_ACTION_ORDER, 0)
+    for repo_plan in report.repos:
+        for pr in repo_plan.prs:
+            action_counts[pr.action] += 1
+    if sum(action_counts.values()):
+        parts = [f"{action_counts[action]} {action}" for action in _PLANNED_ACTION_ORDER if action_counts[action]]
+        grid.add_row("Planned PRs", ", ".join(parts))
+
+    if failed:
+        grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
+
+    scope_suffix = f" ({report.visibility})" if report.visibility != "all" else ""
+    return Panel(
+        grid,
+        title=f"Plan Summary — {escape_markup(report.target)}{scope_suffix}",
+        style="bold cyan" if not failed else "bold yellow",
+    )
+
+
+def render_plan_summary(target_console: Console, report: PlanReport) -> None:
+    """Print the rollup summary panel for a read-only ``--plan`` scan."""
+    target_console.print(build_plan_summary_panel(report))
 
 
 _BANNER_ART = r"""

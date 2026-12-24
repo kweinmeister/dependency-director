@@ -1,12 +1,19 @@
 """Parsing and validation for GitHub CLI target specifications."""
 
+import sys
 from urllib.parse import urlparse
 
 import click
+import httpx
+
+from dependency_director.github_client import GitHubClient, GitHubClientError
+from dependency_director.render import _format_error
+from dependency_director.schemas import RepositoryPayload, RepoVisibility
 
 # The hosts a target may name. Everything we do runs against api.github.com,
 # so a target pointing anywhere else is a mistake, not a destination.
 GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
+_GITHUB_TOKEN_HELP = "   Get a token: run 'gh auth token' or visit https://github.com/settings/tokens"
 
 
 def _require_github_host(host: str, target: str) -> None:
@@ -81,3 +88,44 @@ def resolve_target(target: str | None, default_owner: str | None) -> tuple[str, 
     s = s.removesuffix(".git")
 
     return _parse_target_string(s, target)
+
+
+def check_github_token(token: str, visibility: RepoVisibility) -> None:
+    """Validate GITHUB_TOKEN presence, failing fast for private/internal filters."""
+    if not token:
+        if visibility in ("private", "internal"):
+            click.secho(
+                f"❌ GITHUB_TOKEN is required when filtering for '{visibility}' repositories.\n{_GITHUB_TOKEN_HELP}",
+                fg="red",
+                bold=True,
+            )
+            sys.exit(1)
+        click.secho(
+            f"⚠️ GITHUB_TOKEN is not set. API calls to private repos will fail.\n{_GITHUB_TOKEN_HELP}",
+            fg="yellow",
+        )
+
+
+async def check_repo_accessible_or_exit(client: GitHubClient, repo: str) -> RepositoryPayload:
+    """Verify a single ``owner/repo`` target is accessible, exiting on failure."""
+    owner_name, repo_name = repo.split("/", 1)
+    try:
+        return await client.check_repo_accessible(owner_name, repo_name)
+    except (httpx.HTTPError, GitHubClientError, ValueError) as e:
+        click.secho(
+            f"❌ Failed to access repository '{repo}': {_format_error(e)}",
+            fg="red",
+            bold=True,
+        )
+        sys.exit(1)
+
+
+def check_repo_visibility(repo: str, repo_info: RepositoryPayload, visibility: RepoVisibility) -> bool:
+    """Return True if ``repo_info`` matches ``visibility``, else print a skip line."""
+    if not repo_info.matches_visibility(visibility):
+        click.secho(
+            f"⏭ Skipping {repo} — visibility is '{repo_info.visibility}' (filter: '{visibility}').",
+            fg="yellow",
+        )
+        return False
+    return True

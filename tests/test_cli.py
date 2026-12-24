@@ -787,3 +787,75 @@ def test_cli_visibility_rejects_invalid_choice() -> None:
         result = CliRunner().invoke(cli, ["owner", "--visibility", "bogus"])
     assert result.exit_code == 2
     mock_run.assert_not_called()
+
+
+def test_cli_exposes_plan_flag() -> None:
+    """--plan appears in --help describing read-only preview."""
+    result = CliRunner().invoke(cli, ["--help"])
+    assert result.exit_code == 0
+    assert "--plan" in result.output
+
+
+@pytest.mark.parametrize(
+    (
+        "args",
+        "default_owner",
+        "expected_owner",
+        "expected_concurrency",
+        "expected_repo",
+        "expected_verify",
+        "expected_vis",
+    ),
+    [
+        (["my-org", "--plan", "--visibility", "private", "--verify-all"], "", "my-org", 1, None, True, "private"),
+        (["my-org", "--plan", "-c", "4"], "", "my-org", 4, None, False, None),
+        (["my-org/my-repo", "--plan", "--concurrency", "2"], "", "my-org", 2, "my-org/my-repo", False, None),
+        (["--plan"], "env-org", "env-org", 1, None, False, None),
+    ],
+)
+def test_cli_plan_skips_sandbox_and_invokes_run_plan(
+    args: list[str],
+    default_owner: str,
+    expected_owner: str,
+    expected_concurrency: int,
+    expected_repo: str | None,
+    *,
+    expected_verify: bool,
+    expected_vis: str | None,
+) -> None:
+    """--plan skips srt/agent validation and forwards target, concurrency, verify-all, and visibility."""
+    settings = make_settings(gemini_api_key="", github_token="placeholder", owner=default_owner)
+    with (
+        patch("dependency_director.cli.Settings", return_value=settings),
+        patch("dependency_director.main.is_srt_available", return_value=False) as mock_srt,
+        patch("dependency_director.main.load_and_validate_settings") as mock_validate,
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent,
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock) as mock_run_plan,
+    ):
+        result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0
+    mock_srt.assert_not_called()
+    mock_validate.assert_not_called()
+    mock_run_agent.assert_not_awaited()
+    mock_run_plan.assert_awaited_once_with(
+        expected_owner,
+        expected_concurrency,
+        expected_repo,
+        verify_all=expected_verify,
+        visibility=expected_vis,
+        settings=settings,
+    )
+
+
+@pytest.mark.parametrize("bad_concurrency", ["0", "-1"])
+def test_cli_concurrency_rejects_non_positive_values(bad_concurrency: str) -> None:
+    """--concurrency < 1 exits with a Click usage error (code 2) before running plan or agent."""
+    with (
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock) as mock_run_plan,
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent,
+    ):
+        result = CliRunner().invoke(cli, ["owner", "--plan", "--concurrency", bad_concurrency])
+    assert result.exit_code == 2
+    mock_run_plan.assert_not_awaited()
+    mock_run_agent.assert_not_awaited()
