@@ -71,7 +71,7 @@ async def check_prs_ci(
         *(_bounded_check_ci(pr_number) for pr_number in pr_numbers),
         return_exceptions=True,
     )
-    statuses: list[tuple[str, str, str]] = []
+    statuses: list[PrStatus] = []
     for pr_number, result in zip(pr_numbers, results, strict=True):
         if isinstance(result, BaseException):
             if not isinstance(result, Exception) or isinstance(
@@ -86,7 +86,20 @@ async def check_prs_ci(
                 pr_number,
                 format_error(result),
             )
-            statuses.append(("NONE", "UNKNOWN", ""))
+            statuses.append(
+                PrStatus(
+                    pr_number=pr_number,
+                    title="",
+                    head_sha="",
+                    head_ref="",
+                    base_ref="",
+                    mergeable=None,
+                    mergeable_state=None,
+                    ci_status="NONE",
+                    merge_status="UNKNOWN",
+                    checks=[],
+                ),
+            )
         else:
             statuses.append(result)
     return statuses

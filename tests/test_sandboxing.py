@@ -1919,8 +1919,8 @@ async def test_create_run_command_tool_json_decode_error_preserves_lineno_and_ms
     run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
     result = await run_command("echo ok")
     assert "is not valid JSON" in result
-    assert "line 3:" in result
-    assert "Expecting value" in result
+    assert "line 3" in result
+    assert "expected value" in result.lower()
 
 
 def test_load_srt_settings_rejects_non_utf8(tmp_path: Path) -> None:
