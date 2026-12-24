@@ -9,7 +9,12 @@ import httpx as httpx_mod
 import pytest
 
 from dependency_director.config import DEFAULT_BOTS, DEFAULT_MAX_FAILED_JOBS, LogLimits
-from dependency_director.github_client import GitHubClient, GitHubNotFoundError
+from dependency_director.github_client import (
+    GitHubAuthenticationError,
+    GitHubClient,
+    GitHubNotFoundError,
+    GitHubRateLimitError,
+)
 from dependency_director.schemas import FAILING_CONCLUSIONS, PullRequest
 from dependency_director.tools import (
     AgentTools,
@@ -611,7 +616,7 @@ async def test_tool_get_pr_workflow_run_logs_api_error_on_logs(
     mock_client.get_job_logs = AsyncMock(side_effect=GitHubNotFoundError("GitHub API error 404"))
     result = await get_pr_workflow_run_logs("owner", "repo", 22)
     assert "--- FAILED JOB: CI / build (ID: 111) ---" in result
-    assert "Failed to retrieve log: GitHub API error 404" in result
+    assert "Failed to retrieve log: GitHubNotFoundError: GitHub API error 404" in result
 
 
 def _run(run_id: int, name: str, conclusion: str = "failure", created_at: str = "") -> dict[str, object]:
@@ -1358,3 +1363,171 @@ async def test_pr_status_reports_the_branch_the_pr_targets(
     result = json.loads(await get_pr_status("owner", "repo", 42))
     assert result["base_ref"] == "release/2.0"
     assert result["head_ref"] == "dependabot/npm_and_yarn/byam-b929d93a17"
+
+
+@pytest.mark.asyncio
+async def test_workflow_run_logs_isolates_failing_get_workflow_run_jobs(
+    mock_client: MagicMock,
+    get_pr_workflow_run_logs: ToolFn,
+) -> None:
+    """A failing get_workflow_run_jobs call does not abort log retrieval for other runs or skew cap math."""
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={
+            "total_count": 2,
+            "workflow_runs": [
+                _run(101, "Expired"),
+                _run(102, "CI"),
+            ],
+        },
+    )
+
+    async def _jobs_side_effect(_owner: str, _repo: str, run_id: int) -> dict[str, object]:
+        if run_id == 101:
+            raise GitHubNotFoundError("404 expired")
+        return {"jobs": [_job(202, "test")]}
+
+    mock_client.get_workflow_run_jobs = AsyncMock(side_effect=_jobs_side_effect)
+    mock_client.get_job_logs = AsyncMock(return_value="pytest failed\n")
+
+    result = await get_pr_workflow_run_logs("owner", "repo", 22)
+    assert "--- FAILED JOB: CI / test (ID: 202) ---" in result
+    assert "pytest failed" in result
+    assert "Failed to retrieve jobs: GitHubNotFoundError: 404 expired" in result
+    assert "omitted" not in result
+
+
+@pytest.mark.asyncio
+async def test_workflow_run_logs_all_runs_failed_returns_run_errors(
+    mock_client: MagicMock,
+    get_pr_workflow_run_logs: ToolFn,
+) -> None:
+    """When the sole candidate run fails get_workflow_run_jobs, return the run error instead of 'No failed jobs'."""
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={"total_count": 1, "workflow_runs": [_run(101, "Expired")]},
+    )
+    mock_client.get_workflow_run_jobs = AsyncMock(side_effect=GitHubNotFoundError("404 expired"))
+
+    result = await get_pr_workflow_run_logs("owner", "repo", 22)
+    assert "Failed to retrieve jobs: GitHubNotFoundError: 404 expired" in result
+    assert "No failed jobs found" not in result
+
+
+@pytest.mark.parametrize(
+    "fatal_error",
+    [
+        GitHubAuthenticationError("401 bad credentials"),
+        GitHubRateLimitError("429 rate limited"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_workflow_run_logs_propagates_fatal_github_errors(
+    mock_client: MagicMock,
+    get_pr_workflow_run_logs: ToolFn,
+    fatal_error: Exception,
+) -> None:
+    """Fatal auth and rate-limit errors propagate immediately without querying later workflow runs."""
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={"total_count": 2, "workflow_runs": [_run(101, "First"), _run(102, "Second")]},
+    )
+    mock_client.get_workflow_run_jobs = AsyncMock(side_effect=fatal_error)
+
+    with pytest.raises(type(fatal_error)):
+        await get_pr_workflow_run_logs("owner", "repo", 22)
+    assert mock_client.get_workflow_run_jobs.await_count == 1
+
+
+@pytest.mark.parametrize("cancel_waiter", ["creator", "joiner"])
+@pytest.mark.asyncio
+async def test_tool_get_branch_ci_status_shields_in_flight_poll_from_cancellation(
+    mock_client: MagicMock,
+    cancel_waiter: str,
+) -> None:
+    """Cancelling either waiter on a shared in-flight branch poll does not cancel the other."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _check_runs(_owner: str, _repo: str, _ref: str) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}
+
+    mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
+    mock_client.get_commit_check_runs = AsyncMock(side_effect=_check_runs)
+    tool = _make_get_branch_ci_status(mock_client, delays=[0.0])
+
+    task1 = asyncio.create_task(tool("owner", "repo", "main"))
+    await started.wait()
+    task2 = asyncio.create_task(tool("owner", "repo", "main"))
+    await asyncio.sleep(0)
+
+    cancelled, survivor = (task1, task2) if cancel_waiter == "creator" else (task2, task1)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    release.set()
+    res = json.loads(await survivor)
+    assert res["ci_status"] == "GREEN"
+    assert mock_client.get_commit_check_runs.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_get_branch_ci_status_cancels_poll_when_all_waiters_cancel(
+    mock_client: MagicMock,
+) -> None:
+    """Cancelling all waiters cancels the underlying poll task and clears in_flight for future calls."""
+    started = asyncio.Event()
+    poll_cancelled = asyncio.Event()
+    call_count = 0
+
+    async def _check_runs(_owner: str, _repo: str, _ref: str) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                poll_cancelled.set()
+                raise
+        return {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}
+
+    mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
+    mock_client.get_commit_check_runs = AsyncMock(side_effect=_check_runs)
+    tool = _make_get_branch_ci_status(mock_client, delays=[0.0])
+
+    task1 = asyncio.create_task(tool("owner", "repo", "main"))
+    await started.wait()
+    task2 = asyncio.create_task(tool("owner", "repo", "main"))
+    await asyncio.sleep(0)
+
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+    assert not poll_cancelled.is_set()
+
+    task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task2
+    await asyncio.wait_for(poll_cancelled.wait(), timeout=1.0)
+
+    # A subsequent call starts a fresh poll cleanly rather than reusing the cancelled task.
+    res = json.loads(await tool("owner", "repo", "main"))
+    assert res["ci_status"] == "GREEN"
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_tool_get_branch_ci_status_live_waiter_receives_exception(
+    mock_client: MagicMock,
+) -> None:
+    """A live waiter still receives an exception raised by _fetch_and_poll despite the done callback."""
+    mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
+    mock_client.get_commit_check_runs = AsyncMock(side_effect=RuntimeError("poll boom"))
+    tool = _make_get_branch_ci_status(mock_client, delays=[0.0])
+
+    with pytest.raises(RuntimeError, match="poll boom"):
+        await tool("owner", "repo", "main")

@@ -1846,3 +1846,90 @@ async def test_sandbox_runner_expands_tilde_working_dir(
     assert "Security Error:" not in output
     mock_exec.assert_called_once()
     assert mock_exec.call_args.kwargs["cwd"] == str(home_sub)
+
+
+@pytest.mark.parametrize("exc_cls", [asyncio.CancelledError, KeyboardInterrupt, TimeoutError])
+@pytest.mark.asyncio
+async def test_sandbox_runner_kills_and_reaps_subprocess_on_interruption(
+    tmp_path: Path,
+    async_fs: type[AsyncFSHelper],
+    exc_cls: type[BaseException],
+) -> None:
+    """TimeoutError, CancelledError, and KeyboardInterrupt kill and reap the srt child process."""
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    await async_fs.write_text(settings_file, '{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+
+    mock_process = MagicMock()
+    mock_process.kill = MagicMock()
+    mock_process.wait = AsyncMock(return_value=-9)
+    mock_process.returncode = -9
+
+    async def _hang() -> tuple[bytes, bytes]:
+        await asyncio.sleep(10)
+        return b"", b""
+
+    mock_process.communicate = _hang
+    with (
+        patch("asyncio.create_subprocess_exec", return_value=mock_process),
+        patch("dependency_director.sandbox.asyncio.wait_for", side_effect=exc_cls("stop")),
+    ):
+        if exc_cls is TimeoutError:
+            result = await run_command("echo ok")
+            assert "timed out" in result
+        else:
+            with pytest.raises(exc_cls):
+                await run_command("echo ok")
+
+    mock_process.kill.assert_called_once()
+    mock_process.wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_runner_propagates_file_not_found(
+    tmp_path: Path,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """FileNotFoundError from create_subprocess_exec propagates untouched."""
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    await async_fs.write_text(settings_file, '{"filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError("srt not found")),
+        pytest.raises(FileNotFoundError, match="srt not found"),
+    ):
+        await run_command("echo ok")
+
+
+@pytest.mark.asyncio
+async def test_create_run_command_tool_json_decode_error_preserves_lineno_and_msg(
+    tmp_path: Path,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """JSONDecodeError init_error preserves line number and parser message."""
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "bad.json"
+    await async_fs.write_text(settings_file, '{\n  "filesystem": \n}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+    result = await run_command("echo ok")
+    assert "is not valid JSON" in result
+    assert "line 3" in result
+    assert "expected value" in result.lower()
+
+
+def test_load_srt_settings_rejects_non_utf8(tmp_path: Path) -> None:
+    """load_srt_settings returns a clear error message on invalid UTF-8 bytes."""
+    from dependency_director.sandbox import load_srt_settings
+
+    settings_file = tmp_path / "binary.json"
+    settings_file.write_bytes(b"\xff\xfe\x00\x01")
+    loaded, err = load_srt_settings(settings_file)
+    assert loaded is None
+    assert err is not None
+    assert "not valid UTF-8" in err

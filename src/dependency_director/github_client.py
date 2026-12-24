@@ -127,6 +127,15 @@ def _github_error_detail(response: httpx.Response) -> str:
     return " — ".join(parts)
 
 
+def _parse_json(response: httpx.Response) -> Any:
+    """Decode a JSON response body, raising GitHubClientError on invalid JSON."""
+    try:
+        return response.json()
+    except ValueError as exc:
+        msg = f"GitHub API returned invalid JSON on {response.url}: {exc}"
+        raise GitHubClientError(msg) from exc
+
+
 def _raise_for_status(response: httpx.Response) -> None:
     """Raise on a 4xx/5xx, folding GitHub's explanation into the message.
 
@@ -189,7 +198,7 @@ class GitHubClient:
                     msg += " - Unauthorized. Please verify your GITHUB_TOKEN."
                     raise GitHubAuthenticationError(msg)
                 if response.status_code == HTTPStatus.FORBIDDEN:
-                    msg += " - Forbidden/Rate Limited. Please verify your token scopes and rate limits."
+                    msg += " - Forbidden. Please verify your token scopes and repository permissions."
                     raise GitHubForbiddenError(msg)
                 if response.status_code == HTTPStatus.NOT_FOUND:
                     msg += " - Not Found. Please verify the owner/repository names exist and your token has access."
@@ -349,7 +358,10 @@ class GitHubClient:
         while True:
             req_params["page"] = page
             response = await self._get(path, owner, repo, params=req_params)
-            data = response.json()
+            data = _parse_json(response)
+            if not isinstance(data, list):
+                msg = f"GitHub API returned unexpected payload on {response.url}: expected list"
+                raise GitHubClientError(msg)
             if not data:
                 break
             for item in data:
@@ -374,7 +386,7 @@ class GitHubClient:
             repo,
             json_data={"merge_method": "squash"},
         )
-        return cast("dict[str, Any]", response.json())
+        return cast("dict[str, Any]", _parse_json(response))
 
     async def comment_on_pr(
         self,
@@ -390,7 +402,7 @@ class GitHubClient:
             repo,
             json_data={"body": body},
         )
-        return cast("dict[str, Any]", response.json())
+        return cast("dict[str, Any]", _parse_json(response))
 
     async def create_pull_request(
         self,
@@ -409,7 +421,7 @@ class GitHubClient:
             repo,
             json_data={"title": title, "head": head, "base": base, "body": body},
         )
-        return cast("dict[str, Any]", response.json())
+        return cast("dict[str, Any]", _parse_json(response))
 
     async def find_open_pr_for_head(
         self,
@@ -432,7 +444,7 @@ class GitHubClient:
             repo,
             params={"head": f"{owner}:{branch}", "state": "open"},
         )
-        data = response.json()
+        data = _parse_json(response)
         if not isinstance(data, list) or not data:
             return None
         return PullRequest.model_validate(data[0])
@@ -440,7 +452,7 @@ class GitHubClient:
     async def check_repo_accessible(self, owner: str, repo: str) -> RepositoryPayload:
         """Verify that a repository exists and is accessible with the current token."""
         response = await self._get("", owner, repo)
-        return RepositoryPayload.model_validate(response.json())
+        return RepositoryPayload.model_validate(_parse_json(response))
 
     async def get_default_branch(self, owner: str, repo: str) -> str:
         """Fetch the repository's default branch, falling back to ``main``."""
@@ -481,7 +493,7 @@ class GitHubClient:
     ) -> dict[str, Any]:
         """Fetch general details of a specific pull request."""
         response = await self._get(f"pulls/{pr_number}", owner, repo)
-        return cast("dict[str, Any]", response.json())
+        return cast("dict[str, Any]", _parse_json(response))
 
     async def _get_paginated_envelope(
         self,
@@ -501,7 +513,10 @@ class GitHubClient:
         while True:
             req_params = {**(params or {}), "per_page": per_page, "page": page}
             response = await self._get(path, owner, repo, params=req_params)
-            data = cast("dict[str, Any]", response.json())
+            data = _parse_json(response)
+            if not isinstance(data, dict):
+                msg = f"GitHub API returned unexpected payload on {response.url}: expected object"
+                raise GitHubClientError(msg)
             page_items = data.get(items_key) or []
             all_items.extend(page_items)
             raw_total = data.get("total_count")
@@ -535,7 +550,7 @@ class GitHubClient:
     ) -> dict[str, Any]:
         """Fetch combined legacy commit status for a commit reference."""
         response = await self._get(f"commits/{ref}/status", owner, repo)
-        return cast("dict[str, Any]", response.json())
+        return cast("dict[str, Any]", _parse_json(response))
 
     async def get_workflow_runs_for_commit(
         self,
@@ -628,15 +643,20 @@ class GitHubClient:
         pr_number: int,
     ) -> list[ChangedFile]:
         """Fetch the list of files changed in a pull request."""
-        return [
-            ChangedFile(
-                filename=f["filename"],
-                status=f.get("status", ""),
-                additions=f.get("additions", 0),
-                deletions=f.get("deletions", 0),
+        files: list[ChangedFile] = []
+        async for f in self._list_paginated(f"pulls/{pr_number}/files", owner, repo):
+            if not isinstance(f, dict) or not isinstance(f.get("filename"), str):
+                msg = f"GitHub API returned malformed PR file entry for {owner}/{repo}#{pr_number}: missing 'filename'"
+                raise GitHubClientError(msg)
+            files.append(
+                ChangedFile(
+                    filename=f["filename"],
+                    status=f.get("status", ""),
+                    additions=f.get("additions", 0),
+                    deletions=f.get("deletions", 0),
+                ),
             )
-            async for f in self._list_paginated(f"pulls/{pr_number}/files", owner, repo)
-        ]
+        return files
 
     async def get_file_contents(
         self,
@@ -644,14 +664,15 @@ class GitHubClient:
         repo: str,
         path: str,
         ref: str | None = None,
-    ) -> dict[str, Any]:
-        """Fetch file contents from a repository.
+    ) -> dict[str, Any] | list[Any]:
+        """Fetch file contents (or a directory listing) from a repository.
 
-        Returns a dict with 'name', 'path', 'size', 'content' (base64), and 'encoding'.
+        Returns a dict with 'name', 'path', 'size', 'content' (base64), and 'encoding'
+        for files, or a list of entry dicts when ``path`` refers to a directory.
         """
         params = {"ref": ref} if ref else None
         response = await self._get(f"contents/{path}", owner, repo, params=params)
-        return cast("dict[str, Any]", response.json())
+        return cast("dict[str, Any] | list[Any]", _parse_json(response))
 
     async def list_commits(
         self,
@@ -665,7 +686,11 @@ class GitHubClient:
         if sha:
             params["sha"] = sha
         response = await self._get("commits", owner, repo, params=params)
-        parsed = [CommitResponse.model_validate(item) for item in response.json()]
+        data = _parse_json(response)
+        if not isinstance(data, list):
+            msg = f"GitHub API returned unexpected payload on {response.url}: expected list"
+            raise GitHubClientError(msg)
+        parsed = [CommitResponse.model_validate(item) for item in data]
         return [
             CommitSummary(
                 sha=c.sha[:7],
@@ -684,7 +709,7 @@ class GitHubClient:
     ) -> CommitDetails:
         """Fetch details of a specific commit."""
         response = await self._get(f"commits/{sha}", owner, repo)
-        parsed = CommitResponse.model_validate(response.json())
+        parsed = CommitResponse.model_validate(_parse_json(response))
         return CommitDetails(
             sha=parsed.sha,
             message=parsed.commit.message,
@@ -706,7 +731,13 @@ class GitHubClient:
         repo: str,
     ) -> list[str]:
         """Fetch branch names for a repository."""
-        return [b["name"] async for b in self._list_paginated("branches", owner, repo)]
+        branches: list[str] = []
+        async for b in self._list_paginated("branches", owner, repo):
+            if not isinstance(b, dict) or not isinstance(b.get("name"), str):
+                msg = f"GitHub API returned malformed branch entry for {owner}/{repo}: missing 'name'"
+                raise GitHubClientError(msg)
+            branches.append(b["name"])
+        return branches
 
     async def _check_is_authenticated_user(self, owner: str) -> bool:
         if "Authorization" not in self.headers:
@@ -726,8 +757,8 @@ class GitHubClient:
                 ),
                 retry_on_read_timeout=True,
             )
-            response.raise_for_status()
-            user_data = response.json()
+            _raise_for_status(response)
+            user_data = _parse_json(response)
             if isinstance(user_data, dict):
                 user = GitHubUser.model_validate(user_data)
                 login = user.login or ""
@@ -762,8 +793,12 @@ class GitHubClient:
                 functools.partial(self.client.get, url, headers=self.headers),
                 retry_on_read_timeout=True,
             )
-            response.raise_for_status()
-            return is_authenticated_user, endpoint_prefix, response.json()
+            _raise_for_status(response)
+            data = _parse_json(response)
+            if not isinstance(data, list):
+                msg = f"GitHub API returned unexpected payload on {response.url}: expected list"
+                raise GitHubClientError(msg)
+            return is_authenticated_user, endpoint_prefix, data
         except (httpx.HTTPStatusError, GitHubNotFoundError) as e:
             is_404 = isinstance(e, GitHubNotFoundError) or (
                 isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.NOT_FOUND

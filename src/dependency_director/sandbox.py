@@ -654,6 +654,14 @@ def _is_git_command_argv(argv: list[str]) -> bool:
     return resolved is not None and resolved.name == "git"
 
 
+async def _terminate_process(process: asyncio.subprocess.Process, comm_coro: Any) -> None:
+    """Close an active communicate coroutine, kill the child process, and reap it."""
+    comm_coro.close()
+    with contextlib.suppress(OSError):
+        process.kill()
+    await process.wait()
+
+
 class SandboxConfig(NamedTuple):
     """Immutable configuration for sandboxed command execution.
 
@@ -696,7 +704,7 @@ class SandboxedCommandRunner:
         if self.config_path:
             path = self.config_path
             self.config_path = None
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError):
                 Path(path).unlink()
 
     def __del__(self) -> None:
@@ -833,12 +841,12 @@ class SandboxedCommandRunner:
             try:
                 stdout, stderr = await asyncio.wait_for(comm_coro, timeout=self.cfg.command_timeout)
             except TimeoutError:
-                comm_coro.close()
                 logger.warning("Sandboxed command timed out after %ds", self.cfg.command_timeout)
-                with contextlib.suppress(Exception):
-                    process.kill()
-                await process.wait()
+                await _terminate_process(process, comm_coro)
                 return CommandResult(f"Error: Command timed out after {self.cfg.command_timeout} seconds.", -1)
+            except BaseException:
+                await _terminate_process(process, comm_coro)
+                raise
             rc = process.returncode if process.returncode is not None else -1
             return CommandResult(
                 _format_command_result(stdout, stderr, rc, self.cfg.output_limits, redact_token=token),
@@ -846,8 +854,30 @@ class SandboxedCommandRunner:
             )
         finally:
             if git_config_temp_path:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(Path(git_config_temp_path).unlink, missing_ok=True)
+                with contextlib.suppress(OSError):
+                    Path(git_config_temp_path).unlink(missing_ok=True)
+
+
+def load_srt_settings(path: str | Path) -> tuple[SrtSettings | None, str | None]:
+    """Load and validate an srt-settings JSON file.
+
+    Returns ``(srt_config, None)`` on success, or ``(None, error_message)`` on failure.
+    """
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+        return SrtSettings.model_validate_json(raw), None
+    except FileNotFoundError:
+        return None, f"Error: Sandbox settings file not found at {path}."
+    except UnicodeDecodeError as e:
+        return None, f"Error: Sandbox settings file at {path} is not valid UTF-8: {e}"
+    except OSError as e:
+        return None, f"Error: Could not read sandbox settings file at {path}: {e}"
+    except ValidationError as e:
+        json_err = next((err for err in e.errors() if err["type"] == "json_invalid"), None)
+        if json_err is not None:
+            detail = json_err.get("ctx", {}).get("error") or json_err.get("msg", "")
+            return None, f"Error: Sandbox settings file at {path} is not valid JSON ({detail})."
+        return None, f"Error: Sandbox settings file at {path} failed schema validation: {e}"
 
 
 def create_run_command_tool(
@@ -860,7 +890,6 @@ def create_run_command_tool(
 ) -> Callable[..., Awaitable[str]]:
     """Create a sandboxed run_command tool bound to a workspace."""
     config_path = None
-    init_error = None
     srt_config = SrtSettings()
 
     # The cache outlives the workspace, so it may already exist from an earlier repo.
@@ -868,8 +897,11 @@ def create_run_command_tool(
     _ensure_workspace_tmp(workspace_dir)
 
     base_path = srt_settings_path or DEFAULT_SRT_SETTINGS_PATH
-    try:
-        srt_config = SrtSettings.model_validate_json(Path(base_path).read_bytes())
+    loaded_config, init_error = load_srt_settings(base_path)
+    if init_error is not None:
+        logger.warning("%s", init_error)
+    elif loaded_config is not None:
+        srt_config = loaded_config
         srt_config.filesystem.allowGitConfig = False
 
         for path in (workspace_dir, cache_dir):
@@ -888,16 +920,6 @@ def create_run_command_tool(
         ) as temp_f:
             temp_f.write(srt_config.model_dump_json())
             config_path = temp_f.name
-
-    except FileNotFoundError:
-        init_error = f"Error: Sandbox settings file not found at {base_path}."
-        logger.warning("%s", init_error)
-    except ValidationError as e:
-        if any(err["type"] == "json_invalid" for err in e.errors()):
-            init_error = f"Error: Sandbox settings file at {base_path} is not valid JSON."
-        else:
-            init_error = f"Error: Sandbox settings file at {base_path} failed schema validation: {e}"
-        logger.warning("%s", init_error)
 
     runner = SandboxedCommandRunner(
         config=SandboxConfig(

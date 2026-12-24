@@ -13,6 +13,7 @@ from dependency_director.github_client import (
     GitHubAuthenticationError,
     GitHubClient,
     GitHubNotFoundError,
+    GitHubRateLimitError,
 )
 from dependency_director.render import console as default_render_console
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest, json_payload
@@ -862,3 +863,73 @@ async def test_fast_path_merge_request_error_uses_format_error_and_hands_off() -
 
     assert remaining == prs
     assert "merge failed (ReadTimeout)" in buf_console.export_text()
+
+
+@pytest.mark.asyncio
+async def test_check_prs_ci_isolates_single_pr_failure_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failure on one PR returns PrStatus(NONE, UNKNOWN) without aborting sibling PR checks."""
+    import logging
+
+    from dependency_director.fast_path import check_prs_ci
+
+    client = _make_mock_client()
+
+    async def _side_effect(_client: Any, _owner: str, _repo: str, pr_number: int) -> PrStatus:
+        if pr_number == 2:
+            raise httpx.ReadTimeout("")
+        return _pr_status(pr_number)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="dependency_director.fast_path"),
+        patch("dependency_director.fast_path._check_ci", side_effect=_side_effect),
+    ):
+        statuses = await check_prs_ci(client, "owner", "repo", [1, 2, 3])
+
+    assert statuses[0].ci_status == "GREEN"
+    assert statuses[1] == PrStatus(
+        pr_number=2,
+        title="",
+        head_sha="",
+        head_ref="",
+        base_ref="",
+        mergeable=None,
+        mergeable_state=None,
+        ci_status="NONE",
+        merge_status="UNKNOWN",
+        checks=[],
+    )
+    assert statuses[2].ci_status == "GREEN"
+    assert any("owner/repo#2" in rec.message and "ReadTimeout" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "match"),
+    [
+        (lambda: GitHubAuthenticationError("401 Unauthorized"), "401 Unauthorized"),
+        (lambda: GitHubRateLimitError("429 Rate limited", retry_after=60.0), "429 Rate limited"),
+    ],
+    ids=["auth-error", "rate-limit-error"],
+)
+@pytest.mark.asyncio
+async def test_check_prs_ci_propagates_fatal_github_errors(
+    exc_factory: Any,
+    match: str,
+) -> None:
+    """GitHubAuthenticationError and GitHubRateLimitError inside check_prs_ci propagate instead of degrading."""
+    from dependency_director.fast_path import check_prs_ci
+
+    client = _make_mock_client()
+    exc = exc_factory()
+
+    async def _side_effect(_client: Any, _owner: str, _repo: str, pr_number: int) -> PrStatus:
+        if pr_number == 2:
+            raise exc
+        return _pr_status(pr_number)
+
+    with (
+        patch("dependency_director.fast_path._check_ci", side_effect=_side_effect),
+        pytest.raises(type(exc), match=match),
+    ):
+        await check_prs_ci(client, "owner", "repo", [1, 2, 3])

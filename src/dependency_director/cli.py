@@ -13,14 +13,14 @@ from dependency_director import plan as plan_mod
 from dependency_director.config import DEFAULT_MODEL, REPO_VISIBILITY_CHOICES, Settings, format_validation_error
 from dependency_director.logging_config import configure_logging
 from dependency_director.render import emit_line, err_console
-from dependency_director.schemas import RepoVisibility
+from dependency_director.schemas import PlanReport, RepoVisibility
 from dependency_director.target import require_github_token_for_visibility, resolve_target
 
 
-def _run_async(coro: Coroutine[Any, Any, Any]) -> None:
+def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
     """Run an async entrypoint, handling Ctrl+C cleanly with exit code 130."""
     try:
-        asyncio.run(coro)
+        return asyncio.run(coro)
     except* KeyboardInterrupt:
         emit_line(
             err_console,
@@ -165,7 +165,7 @@ def cli(
         require_github_token_for_visibility(settings.github_token.get_secret_value(), effective_visibility)
         main.print_banner()
         concurrency_val = concurrency if concurrency is not None else settings.concurrency
-        _run_async(
+        report = _run_async(
             plan_mod.run_plan(
                 owner,
                 concurrency_val,
@@ -175,6 +175,8 @@ def cli(
                 settings=settings,
             ),
         )
+        if isinstance(report, PlanReport) and any(r.status == "failed" for r in report.repos):
+            sys.exit(1)
         return
 
     settings = main.load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
@@ -205,7 +207,7 @@ def cli(
     if visibility is not None:
         run_kwargs["visibility"] = visibility
 
-    _run_async(
+    results = _run_async(
         main.run_agent(
             owner,
             concurrency_val,
@@ -214,6 +216,8 @@ def cli(
             **run_kwargs,
         ),
     )
+    if isinstance(results, list) and any(r.status in ("failed", "incomplete") for r in results):
+        sys.exit(1)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -2290,3 +2290,147 @@ async def test_github_client_logs_retry_warning_without_token(caplog: pytest.Log
         assert all(secret_token not in rec.message for rec in caplog.records)
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_file_contents_directory_returns_structured_message(
+    mock_client: MagicMock,
+    agent_tools: AgentTools,
+) -> None:
+    """Directory listings from GitHub Contents API return structured JSON instead of ValidationError."""
+    mock_client.get_file_contents = AsyncMock(
+        return_value=[
+            {"name": "README.md", "type": "file"},
+            {"name": "src", "type": "dir"},
+        ],
+    )
+    payload = json.loads(await agent_tools.get_file_contents("owner", "repo", "docs"))
+    assert payload == {
+        "type": "directory",
+        "path": "docs",
+        "entries": ["README.md", "src"],
+        "message": "'docs' is a directory, not a file. Specify a file path to read its contents.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_file_contents_directory_caps_entries_at_100(
+    mock_client: MagicMock,
+    agent_tools: AgentTools,
+) -> None:
+    """Large directory listings cap entries at 100 and report total_entries and truncated."""
+    mock_client.get_file_contents = AsyncMock(
+        return_value=[{"name": f"file-{i:03d}.py", "type": "file"} for i in range(120)],
+    )
+    payload = json.loads(await agent_tools.get_file_contents("owner", "repo", "src"))
+    assert payload["type"] == "directory"
+    assert payload["path"] == "src"
+    assert len(payload["entries"]) == 100
+    assert payload["entries"][0] == "file-000.py"
+    assert payload["entries"][-1] == "file-099.py"
+    assert payload["total_entries"] == 120
+    assert payload["truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_github_client_forbidden_message_and_invalid_json_and_missing_keys(
+    github_token: str,
+) -> None:
+    """Verify Forbidden wording, JSON parse wrapping, and missing-key guards on GitHub responses."""
+    from dependency_director.github_client import GitHubClientError, GitHubForbiddenError
+
+    client, _ = make_client_with_responses(
+        [
+            httpx_mod.Response(403),
+            httpx_mod.Response(200, content=b"not-json"),
+            httpx_mod.Response(200, json=[{"status": "modified"}]),
+            httpx_mod.Response(200, json=[{"protected": False}]),
+            httpx_mod.Response(200, json={"unexpected": "dict"}),
+        ],
+        token=github_token,
+    )
+    try:
+        with pytest.raises(GitHubForbiddenError) as forbidden_exc:
+            await client.get_pr_details("owner", "repo", 1)
+        assert "Rate Limited" not in str(forbidden_exc.value)
+        assert "Forbidden" in str(forbidden_exc.value)
+
+        with pytest.raises(GitHubClientError, match="invalid JSON"):
+            await client.get_pr_details("owner", "repo", 2)
+
+        with pytest.raises(GitHubClientError, match="missing 'filename'"):
+            await client.get_pr_files("owner", "repo", 3)
+
+        with pytest.raises(GitHubClientError, match="missing 'name'"):
+            await client.list_branches("owner", "repo")
+
+        with pytest.raises(GitHubClientError, match="expected list"):
+            await client.list_commits("owner", "repo")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_github_client_fetch_repos_page_and_user_probe_preserve_error_detail(github_token: str) -> None:
+    """_fetch_repos_page and _check_is_authenticated_user use _raise_for_status to preserve error details."""
+    from dependency_director.github_client import _raise_for_status
+
+    client, _ = make_client_with_responses(
+        [
+            httpx_mod.Response(500, json={"message": "Backend overloaded"}),
+            httpx_mod.Response(502, json={"message": "Upstream gateway error"}),
+        ],
+        token=github_token,
+    )
+    try:
+        with pytest.raises(httpx_mod.HTTPStatusError, match="Backend overloaded"):
+            await client._fetch_repos_page(
+                "owner",
+                "https://api.github.com/orgs/owner/repos",
+                1,
+                is_authenticated_user=False,
+            )
+
+        with (
+            patch(
+                "dependency_director.github_client._raise_for_status",
+                wraps=_raise_for_status,
+            ) as mock_raise,
+        ):
+            assert await client._check_is_authenticated_user("owner") is False
+            mock_raise.assert_called_once()
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    ("method_name", "args", "bad_payload", "expected_msg"),
+    [
+        ("list_branches", ("owner", "repo"), {"not": "a-list"}, "expected list"),
+        ("get_commit_check_runs", ("owner", "repo", "sha"), ["not", "a-dict"], "expected object"),
+        ("get_repositories", ("owner",), {"not": "a-list"}, "expected list"),
+    ],
+    ids=["list-paginated", "paginated-envelope", "fetch-repos-page"],
+)
+@pytest.mark.asyncio
+async def test_github_client_rejects_unexpected_json_shapes(
+    github_token: str,
+    method_name: str,
+    args: tuple[str, ...],
+    bad_payload: object,
+    expected_msg: str,
+) -> None:
+    """Paginated GitHub helpers raise GitHubClientError when response JSON has the wrong container type."""
+    from dependency_director.github_client import GitHubClientError
+
+    responses = (
+        [httpx_mod.Response(200, json={"login": "other"}), httpx_mod.Response(200, json=bad_payload)]
+        if method_name == "get_repositories"
+        else [httpx_mod.Response(200, json=bad_payload)]
+    )
+    client, _ = make_client_with_responses(responses, token=github_token)
+    try:
+        with pytest.raises(GitHubClientError, match=expected_msg):
+            await getattr(client, method_name)(*args)
+    finally:
+        await client.close()

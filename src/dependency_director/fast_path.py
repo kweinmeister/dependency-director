@@ -9,7 +9,12 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from dependency_director.config import BotConfig
-from dependency_director.github_client import GitHubClient, GitHubNotFoundError
+from dependency_director.github_client import (
+    GitHubAuthenticationError,
+    GitHubClient,
+    GitHubNotFoundError,
+    GitHubRateLimitError,
+)
 from dependency_director.render import console as default_console
 from dependency_director.render import emit_line, format_error, render_repo_header
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest
@@ -62,7 +67,42 @@ async def check_prs_ci(
         async with semaphore:
             return await _check_ci(client, owner, repo_name, pr_number)
 
-    return list(await asyncio.gather(*(_bounded_check_ci(pr_number) for pr_number in pr_numbers)))
+    results = await asyncio.gather(
+        *(_bounded_check_ci(pr_number) for pr_number in pr_numbers),
+        return_exceptions=True,
+    )
+    statuses: list[PrStatus] = []
+    for pr_number, result in zip(pr_numbers, results, strict=True):
+        if isinstance(result, BaseException):
+            if not isinstance(result, Exception) or isinstance(
+                result,
+                (GitHubAuthenticationError, GitHubRateLimitError),
+            ):
+                raise result
+            logger.warning(
+                "Failed to check CI status for %s/%s#%d: %s",
+                owner,
+                repo_name,
+                pr_number,
+                format_error(result),
+            )
+            statuses.append(
+                PrStatus(
+                    pr_number=pr_number,
+                    title="",
+                    head_sha="",
+                    head_ref="",
+                    base_ref="",
+                    mergeable=None,
+                    mergeable_state=None,
+                    ci_status="NONE",
+                    merge_status="UNKNOWN",
+                    checks=[],
+                ),
+            )
+        else:
+            statuses.append(result)
+    return statuses
 
 
 async def _try_rebase_pr(
