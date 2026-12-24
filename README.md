@@ -319,11 +319,12 @@ file. A template is provided in [`.env.template`](.env.template).
 
 | Environment Variable            | Description                                                                                | Default                                                                   |
 | :------------------------------ | :----------------------------------------------------------------------------------------- | :------------------------------------------------------------------------ |
-| `GEMINI_API_KEY`                | API Key for accessing Gemini Developer API models (not needed if using Vertex).             | _(Required)_                                                              |
+| `GEMINI_API_KEY`                | API Key for Gemini Developer API (AI Studio); not needed when using ADC on Gemini platform. | _(Required unless ADC/GOOGLE_API_KEY)_                                    |
+| `GOOGLE_API_KEY`                | Google Cloud / Gemini platform API key (alternative to `GEMINI_API_KEY` or ADC).            | _(Optional)_                                                              |
 | `GITHUB_TOKEN`                  | GitHub Personal Access Token. Required to perform merges, comments, or scan private repos.  | _(Recommended)_                                                           |
-| `GOOGLE_CLOUD_LOCATION`         | Google Cloud region/location (required if using Vertex AI).                                 | _(Optional)_                                                              |
-| `GOOGLE_CLOUD_PROJECT`          | Google Cloud project ID (required if using Vertex AI).                                      | _(Optional)_                                                              |
-| `GOOGLE_GENAI_USE_VERTEXAI`     | Set to `true` to use Google Cloud Vertex AI instead of Gemini Developer API.                | `false`                                                                   |
+| `GOOGLE_CLOUD_LOCATION`         | Endpoint location for Gemini platform ADC (e.g. `global` or `us-central1`).                 | _(Optional)_                                                              |
+| `GOOGLE_CLOUD_PROJECT`          | Google Cloud project ID (required with `GOOGLE_CLOUD_LOCATION` for ADC).                    | _(Optional)_                                                              |
+| `GOOGLE_GENAI_USE_ENTERPRISE`   | Set to `true` to use Gemini platform / Vertex AI (alias: `GOOGLE_GENAI_USE_VERTEXAI`).      | `false`                                                                   |
 | `DEPDIRECTOR_BOTS`              | JSON array of bot configs (`[{"author":"...","rebase_command":"..."}]`).                    | Default bots (automated dependency update tools like Renovate/Dependabot) |
 | `DEPDIRECTOR_CACHE_DIR`         | Package cache shared by every repository and run (see [Package cache](#package-cache)).     | `<tmp>/dependency-director-cache`                                         |
 | `DEPDIRECTOR_COMMAND_TIMEOUT`   | Seconds allowed per sandboxed command before it is killed (minimum 10).                     | `300`                                                                     |

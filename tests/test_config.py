@@ -886,7 +886,18 @@ async def test_file_tools_are_denied_outside_the_workspace(
             "my-project",
             "us-central1",
         ),
+        (
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "true",
+                "GOOGLE_CLOUD_PROJECT": "my-enterprise-project",
+                "GOOGLE_CLOUD_LOCATION": "global",
+            },
+            True,
+            "my-enterprise-project",
+            "global",
+        ),
         ({"GOOGLE_GENAI_USE_VERTEXAI": "true"}, True, "", ""),
+        ({"GOOGLE_GENAI_USE_ENTERPRISE": "1"}, True, "", ""),
         ({}, False, "", ""),
     ],
 )
@@ -898,7 +909,8 @@ def test_settings_vertex_loading(
     expected_project: str,
     expected_location: str,
 ) -> None:
-    """Verify configuration settings for Vertex AI are loaded correctly."""
+    """Verify configuration settings for Gemini platform / Vertex AI are loaded correctly."""
+    monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
     monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
@@ -1591,3 +1603,333 @@ def test_resolve_skills_path_falls_back_to_bundled_wheel_skills(tmp_path: Path) 
         patch.object(main_mod, "_BUNDLED_SKILLS_PATH", bundled),
     ):
         assert main_mod._resolve_skills_path() == checkout_skills
+
+
+@pytest.mark.asyncio
+async def test_agent_config_forwards_dotenv_api_key_and_explicit_vertex_false(
+    mock_agent_class: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    github_token: str,
+) -> None:
+    """Developer API forwards api_key explicitly (supporting .env-only keys) and sets vertex=False."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    # Even if ambient enterprise env var is set, explicit vertex=False keeps Developer API.
+    monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", "true")
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="dotenv-only-key",
+        google_api_key="",
+        vertex=False,
+    )
+    await run_agent_for_repo(
+        repo="test-owner/test-repo",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    config_passed = mock_agent_class.call_args[1]["config"]
+    assert config_passed.vertex is False
+    assert config_passed.api_key == "dotenv-only-key"
+    assert config_passed.project is None
+    assert config_passed.location is None
+    for target in config_passed.models:
+        target.endpoint.validate_endpoint()
+
+
+@pytest.mark.asyncio
+async def test_agent_config_vertex_adc_omits_api_key_even_when_keys_present(
+    mock_agent_class: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+    github_token: str,
+) -> None:
+    """Vertex ADC mode omits api_key so VertexEndpoint validation succeeds even when keys exist in env."""
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="ambient-gemini-key",
+        google_api_key="ambient-google-key",
+        vertex=True,
+        google_cloud_project="my-project",
+        google_cloud_location="global",
+    )
+    await run_agent_for_repo(
+        repo="test-owner/test-repo",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    config_passed = mock_agent_class.call_args[1]["config"]
+    assert config_passed.vertex is True
+    assert config_passed.project == "my-project"
+    assert config_passed.location == "global"
+    assert config_passed.api_key is None
+    for target in config_passed.models:
+        target.endpoint.validate_endpoint()
+    assert "Vertex AI (ADC)" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gemini_key", "google_key", "expected_key"),
+    [
+        ("", "vertex-google-key", "vertex-google-key"),
+        ("vertex-gemini-key", "", "vertex-gemini-key"),
+        ("vertex-gemini-key", "vertex-google-key", "vertex-google-key"),
+    ],
+    ids=["google-api-key", "gemini-api-key-fallback", "google-api-key-preferred"],
+)
+async def test_agent_config_vertex_api_key_mode_validates_without_project_location(
+    mock_agent_class: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    github_token: str,
+    gemini_key: str,
+    google_key: str,
+    expected_key: str,
+) -> None:
+    """Vertex API key mode passes api_key with project/location omitted and validates cleanly."""
+    # Ambient shell project/location must not conflict with explicit Vertex API key mode.
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "ambient-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key=gemini_key,
+        google_api_key=google_key,
+        vertex=True,
+        google_cloud_project="",
+        google_cloud_location="",
+    )
+    await run_agent_for_repo(
+        repo="test-owner/test-repo",
+        settings=settings,
+        max_attempts=3,
+        dry_run=True,
+    )
+    config_passed = mock_agent_class.call_args[1]["config"]
+    assert config_passed.vertex is True
+    assert config_passed.api_key == expected_key
+    assert config_passed.project is None
+    assert config_passed.location is None
+    for target in config_passed.models:
+        target.endpoint.validate_endpoint()
+    assert "Vertex AI (API Key)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"vertex": False, "gemini_api_key": "k", "google_api_key": ""},
+        {"vertex": False, "gemini_api_key": "", "google_api_key": "k"},
+        {
+            "vertex": True,
+            "gemini_api_key": "",
+            "google_api_key": "k",
+            "google_cloud_project": "",
+            "google_cloud_location": "",
+        },
+        {
+            "vertex": True,
+            "gemini_api_key": "k",
+            "google_api_key": "",
+            "google_cloud_project": "",
+            "google_cloud_location": "",
+        },
+        {
+            "vertex": True,
+            "gemini_api_key": "",
+            "google_api_key": "",
+            "google_cloud_project": "p",
+            "google_cloud_location": "global",
+        },
+    ],
+)
+def test_check_api_keys_accepts_all_supported_gemini_surfaces(overrides: dict[str, Any]) -> None:
+    """check_api_keys accepts Developer API keys, Vertex ADC (project+location), and Vertex API keys."""
+    main.check_api_keys(make_settings(**overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"vertex": False, "gemini_api_key": "", "google_api_key": ""},
+        {
+            "vertex": True,
+            "gemini_api_key": "",
+            "google_api_key": "",
+            "google_cloud_project": "",
+            "google_cloud_location": "",
+        },
+        {
+            "vertex": True,
+            "gemini_api_key": "",
+            "google_api_key": "",
+            "google_cloud_project": "p",
+            "google_cloud_location": "",
+        },
+        {
+            "vertex": True,
+            "gemini_api_key": "",
+            "google_api_key": "",
+            "google_cloud_project": "",
+            "google_cloud_location": "global",
+        },
+    ],
+)
+def test_check_api_keys_rejects_incomplete_credentials(overrides: dict[str, Any]) -> None:
+    """check_api_keys exits with code 1 when required credentials for the selected surface are missing."""
+    with pytest.raises(SystemExit) as exc_info:
+        main.check_api_keys(make_settings(**overrides))
+    assert exc_info.value.code == 1
+
+
+def test_settings_reads_google_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Settings loads GOOGLE_API_KEY into a SecretStr and masks it in repr."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "super-secret-cloud-key")
+    settings = _load_settings()
+    assert settings.google_api_key.get_secret_value() == "super-secret-cloud-key"
+    assert "super-secret-cloud-key" not in repr(settings)
+
+
+def test_model_auth_config_masks_api_key_in_repr() -> None:
+    """ModelAuthConfig keeps api_key as SecretStr so repr/str never leak plaintext keys."""
+    secret = "super-secret-model-api-key"
+    dev_auth = make_settings(vertex=False, gemini_api_key=secret, google_api_key="").resolve_model_auth()
+    assert isinstance(dev_auth.api_key, SecretStr)
+    assert dev_auth.api_key.get_secret_value() == secret
+    assert secret not in repr(dev_auth)
+    assert secret not in str(dev_auth)
+
+    vertex_key_auth = make_settings(
+        vertex=True,
+        gemini_api_key="",
+        google_api_key=secret,
+        google_cloud_project="",
+        google_cloud_location="",
+    ).resolve_model_auth()
+    assert isinstance(vertex_key_auth.api_key, SecretStr)
+    assert vertex_key_auth.api_key.get_secret_value() == secret
+    assert secret not in repr(vertex_key_auth)
+
+
+@pytest.mark.parametrize(
+    ("project", "location", "expected_missing"),
+    [
+        ("my-project", "", "GOOGLE_CLOUD_LOCATION"),
+        ("", "global", "GOOGLE_CLOUD_PROJECT"),
+    ],
+    ids=["missing-location", "missing-project"],
+)
+def test_partial_vertex_adc_does_not_downgrade_to_ambient_api_key(
+    capsys: pytest.CaptureFixture[str],
+    project: str,
+    location: str,
+    expected_missing: str,
+) -> None:
+    """Partial Vertex ADC config fails fast instead of silently downgrading to an ambient API key."""
+    settings = make_settings(
+        vertex=True,
+        gemini_api_key="ambient-gemini-key",
+        google_api_key="ambient-google-key",
+        google_cloud_project=project,
+        google_cloud_location=location,
+    )
+    auth = settings.resolve_model_auth()
+    assert auth.vertex is True
+    assert auth.api_key is None
+    assert auth.project == (project or None)
+    assert auth.location == (location or None)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main.check_api_keys(settings)
+    assert exc_info.value.code == 1
+    assert expected_missing in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"vertex": False, "gemini_api_key": "   ", "google_api_key": "\t\n"},
+        {
+            "vertex": True,
+            "gemini_api_key": "   ",
+            "google_api_key": "   ",
+            "google_cloud_project": "   ",
+            "google_cloud_location": "   ",
+        },
+        {
+            "vertex": True,
+            "gemini_api_key": "",
+            "google_api_key": "",
+            "google_cloud_project": "my-project",
+            "google_cloud_location": "   ",
+        },
+    ],
+    ids=["blank-dev-keys", "blank-vertex-all", "blank-vertex-location"],
+)
+def test_whitespace_only_credentials_are_rejected(overrides: dict[str, Any]) -> None:
+    """Whitespace-only API keys, project IDs, or locations cannot bypass credential checks."""
+    settings = make_settings(**overrides)
+    assert settings.gemini_api_key.get_secret_value() == ""
+    assert settings.google_api_key.get_secret_value() == ""
+    with pytest.raises(SystemExit) as exc_info:
+        main.check_api_keys(settings)
+    assert exc_info.value.code == 1
+
+
+def test_settings_strips_valid_keys_project_and_location() -> None:
+    """Surrounding whitespace on valid keys, project IDs, and locations is stripped."""
+    settings = make_settings(
+        gemini_api_key="  dev-key  ",
+        google_api_key=SecretStr("  cloud-key  "),
+        github_token="  ghp_tok  ",
+        vertex=True,
+        google_cloud_project="  example.com:my-proj-123  ",
+        google_cloud_location="  us-central1  ",
+    )
+    assert settings.gemini_api_key.get_secret_value() == "dev-key"
+    assert settings.google_api_key.get_secret_value() == "cloud-key"
+    assert settings.github_token.get_secret_value() == "ghp_tok"
+    assert settings.google_cloud_project == "example.com:my-proj-123"
+    assert settings.google_cloud_location == "us-central1"
+
+
+@pytest.mark.parametrize(
+    "bad_project",
+    [
+        "../other-project",
+        "my-proj/locations/evil",
+        "my-proj?key=leak",
+        "my-proj#frag",
+        "user@evil.com",
+        "my proj",
+        "my-proj\nInjected",
+        "my-proj-",
+        "-my-proj",
+        "foo..bar",
+    ],
+)
+def test_settings_rejects_unsafe_google_cloud_project(bad_project: str) -> None:
+    """Unsafe GCP project IDs that could inject URL paths, queries, or hosts are rejected."""
+    with pytest.raises(ValidationError):
+        make_settings(google_cloud_project=bad_project)
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        "us-central1.evil.com",
+        "us-central1/foo",
+        "us-central1?x=1",
+        "us-central1#frag",
+        "user@evil",
+        "us central1",
+        "US-CENTRAL1",
+        "-us-central1",
+        "us-central1-",
+        "a",
+    ],
+)
+def test_settings_rejects_unsafe_google_cloud_location(bad_location: str) -> None:
+    """Unsafe GCP locations that could inject endpoint hosts, URL paths, or queries are rejected."""
+    with pytest.raises(ValidationError):
+        make_settings(google_cloud_location=bad_location)
