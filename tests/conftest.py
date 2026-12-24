@@ -142,6 +142,7 @@ def reset_rich_console(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep Rich console output uncolored and width-stable across terminal environments."""
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.delenv("TTY_COMPATIBLE", raising=False)
+    monkeypatch.delenv("COLUMNS", raising=False)
     monkeypatch.setattr("dependency_director.render.base.console._color_system", None)
     monkeypatch.setattr("dependency_director.render.base.console._width", 120)
     monkeypatch.setattr("dependency_director.render.base.err_console._color_system", None)

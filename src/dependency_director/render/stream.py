@@ -7,7 +7,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
 
-from dependency_director.render.base import prefixed_line
+from dependency_director.render.base import prefixed_line, strip_ansi
 
 # The glyphs the agent is told to open a per-PR status line with. A line
 # starting with one is a log entry, not prose, and belongs on its own line.
@@ -93,7 +93,7 @@ def build_policy_denial_line(policy_name: str, *, repo_label: str | None = None)
     """Build a single-line Rich Text renderable for a policy refusal."""
     denial_line = prefixed_line(repo_label)
     denial_line.append("⏭ ")
-    denial_line.append(f"blocked by policy '{policy_name}'", style="tool.args")
+    denial_line.append(f"blocked by policy '{strip_ansi(policy_name)}'", style="tool.args")
     return denial_line
 
 
@@ -113,6 +113,7 @@ def render_policy_denial(
 
 def render_cleaned_text(target_console: Console, cleaned: str, *, repo_label: str | None = None) -> None:
     """Render cleaned agent output, prefixing status lines when ``repo_label`` is set."""
+    cleaned = strip_ansi(cleaned)
     if not repo_label:
         target_console.print(Markdown(cleaned))
         return
@@ -135,7 +136,7 @@ def render_cleaned_text(target_console: Console, cleaned: str, *, repo_label: st
         if not in_fence and stripped.startswith(STATUS_GLYPHS):
             _flush_md()
             status_line = Text()
-            status_line.append(f"[{repo_label}] ", style="dim")
+            status_line.append(f"[{strip_ansi(repo_label)}] ", style="muted")
             status_line.append(stripped)
             target_console.print(status_line)
         else:

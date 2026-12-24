@@ -8,6 +8,7 @@ from rich.console import Console
 from dependency_director.config import DEFAULT_BOTS
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.plan import classify_planned_action, format_planned_pr_line, plan_repo, run_plan
+from dependency_director.render import THEME
 from dependency_director.schemas import (
     CiStatus,
     MergeStatus,
@@ -56,6 +57,11 @@ def _make_pr(number: int, author: str = "dependabot[bot]") -> PullRequest:
             "head": {"ref": f"dependabot/pkg-{number}", "sha": f"sha-{number}"},
         },
     )
+
+
+def _recording_console(width: int = 80) -> Console:
+    """Create a deterministic, uncolored recording Console configured with THEME."""
+    return Console(width=width, record=True, no_color=True, highlight=False, theme=THEME)
 
 
 def _make_mock_client() -> MagicMock:
@@ -150,7 +156,7 @@ async def test_plan_repo_classifies_mixed_prs(capsys: pytest.CaptureFixture[str]
     client = _make_mock_client()
     prs = [_make_pr(i) for i in range(1, 6)] + [_make_pr(99, author="human")]
     client.list_open_prs = AsyncMock(return_value=prs)
-    recording_console = Console(width=100, record=True, no_color=True, highlight=False)
+    recording_console = _recording_console(100)
 
     mock_check = AsyncMock(
         return_value=[
@@ -188,7 +194,7 @@ async def test_plan_repo_uses_head_sha_and_base_ref_from_pr_status() -> None:
     client = _make_mock_client()
     client.list_open_prs = AsyncMock(return_value=[_make_pr(10)])
     fresh_status = _make_status(10, head_sha="fresh-sha-10", base_ref="release/v2")
-    recording_console = Console(width=100, record=True, no_color=True, highlight=False)
+    recording_console = _recording_console(100)
 
     with patch(
         "dependency_director.plan.check_prs_ci",
@@ -273,7 +279,7 @@ async def test_run_plan_single_repo_skips_mismatch_and_runs_match(
         return_value=RepositoryPayload.model_validate({"name": "repo", "visibility": "private"}),
     )
     client.list_open_prs = AsyncMock(return_value=[_make_pr(42)])
-    recording_console = Console(width=80, record=True, no_color=True, highlight=False)
+    recording_console = _recording_console(80)
 
     with (
         patch("dependency_director.plan.GitHubClient", return_value=client),
@@ -316,7 +322,7 @@ async def test_run_plan_single_repo_handles_plan_repo_error(
     """Single-repo errors during plan_repo record a failed RepoPlan and render a yellow summary."""
     client = _make_mock_client()
     client.list_open_prs = AsyncMock(side_effect=RuntimeError("rate limited"))
-    recording_console = Console(width=80, record=True, no_color=True, highlight=False)
+    recording_console = _recording_console(80)
 
     with patch("dependency_director.plan.GitHubClient", return_value=client):
         report = await run_plan(
@@ -373,7 +379,7 @@ async def test_run_plan_owner_scan_isolates_errors_and_honors_override(
         raise RuntimeError(msg)
 
     client.list_open_prs = AsyncMock(side_effect=list_prs_side_effect)
-    recording_console = Console(width=80, record=True, no_color=True, highlight=False)
+    recording_console = _recording_console(80)
 
     with (
         patch("dependency_director.plan.GitHubClient", return_value=client),
@@ -491,7 +497,7 @@ async def test_run_plan_failed_worker_duration_excludes_semaphore_wait() -> None
                 "org",
                 concurrency=1,
                 settings=make_settings(gemini_api_key=""),
-                console=Console(quiet=True),
+                console=Console(quiet=True, theme=THEME),
             ),
             advance_clock_once_blocked(),
         )

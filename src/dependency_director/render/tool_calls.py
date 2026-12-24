@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.text import Text
 
 from dependency_director.argv import COMPOUND_OPERATORS, ENV_FLAGS_WITH_ARG
-from dependency_director.render.base import prefixed_line
+from dependency_director.render.base import prefixed_line, strip_ansi
 
 MAX_ARGS_DISPLAY_LEN = 80
 _MAX_ENV_VALUE_DISPLAY_LEN: Final[int] = 24
@@ -187,9 +187,9 @@ def build_tool_call_line(name: str, args_str: str, *, repo_label: str | None = N
     """Build a single-line Rich Text renderable for a generic tool invocation."""
     tool_line = prefixed_line(repo_label)
     tool_line.append("🔧 ")
-    tool_line.append(name, style="tool.name")
+    tool_line.append(strip_ansi(name), style="tool.name")
     tool_line.append("(")
-    tool_line.append(args_str, style="tool.args")
+    tool_line.append(strip_ansi(args_str), style="tool.args")
     tool_line.append(")")
     return tool_line
 
@@ -205,25 +205,29 @@ def format_tool_call(
     """Build a compact single-line Rich Text renderable for a tool invocation."""
     if name == "run_command_sandboxed":
         cmd = args.get("command_line")
-        if isinstance(cmd, str) and cmd.strip():
-            single_line_cmd = " ".join(part.strip() for part in cmd.splitlines() if part.strip())
-            if path_prefixes:
-                single_line_cmd = _shorten_embedded_paths(single_line_cmd, path_prefixes)
-            single_line_cmd = _compact_env_assignments(single_line_cmd)
-            tool_line = prefixed_line(repo_label)
-            tool_line.append("$", style="tool.name")
-            tool_line.append(" ")
-            tool_line.append(single_line_cmd, style="tool.args")
-            return tool_line
+        if isinstance(cmd, str):
+            clean_cmd = strip_ansi(cmd)
+            if clean_cmd.strip():
+                single_line_cmd = " ".join(part.strip() for part in clean_cmd.splitlines() if part.strip())
+                if path_prefixes:
+                    single_line_cmd = _shorten_embedded_paths(single_line_cmd, path_prefixes)
+                single_line_cmd = _compact_env_assignments(single_line_cmd)
+                tool_line = prefixed_line(repo_label)
+                tool_line.append("$", style="tool.name")
+                tool_line.append(" ")
+                tool_line.append(single_line_cmd, style="tool.args")
+                return tool_line
 
     if name == "view_file":
         file_path = args.get("file_path")
-        if isinstance(file_path, str) and file_path.strip():
-            short_path = _shorten_path_str(file_path, path_prefixes) if path_prefixes else file_path
-            tool_line = prefixed_line(repo_label)
-            tool_line.append("📄 ")
-            tool_line.append(short_path, style="tool.args")
-            return tool_line
+        if isinstance(file_path, str):
+            clean_path = strip_ansi(file_path)
+            if clean_path.strip():
+                short_path = _shorten_path_str(clean_path, path_prefixes) if path_prefixes else clean_path
+                tool_line = prefixed_line(repo_label)
+                tool_line.append("📄 ")
+                tool_line.append(short_path, style="tool.args")
+                return tool_line
 
     args_str = format_tool_args(args, path_prefixes=path_prefixes, omit_keys=omit_keys)
     return build_tool_call_line(name, args_str, repo_label=repo_label)

@@ -1,5 +1,6 @@
 """Tests for the dependency-director command-line interface."""
 
+import importlib.metadata
 import json
 import logging
 from collections.abc import Generator
@@ -10,10 +11,9 @@ import httpx
 import pytest
 from click.testing import CliRunner
 from rich.console import Console
-from rich.theme import Theme
 
 from dependency_director.cli import cli
-from dependency_director.config import Settings
+from dependency_director.config import DEFAULT_MODEL, Settings
 from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.main import (
     GITHUB_HOSTS,
@@ -23,7 +23,7 @@ from dependency_director.main import (
     print_banner,
 )
 from dependency_director.metrics import RepoRunResult
-from dependency_director.render import BANNER_MIN_WIDTH, format_error
+from dependency_director.render import BANNER_MIN_WIDTH, THEME, format_error
 from dependency_director.schemas import PlannedPr, PlanReport, PrStatus, PullRequest, RepoPlan, RepositoryPayload
 
 from .conftest import make_settings
@@ -239,8 +239,9 @@ def test_cli_rejects_targets_hosted_elsewhere(
         result = runner.invoke(cli, [foreign_target])
 
         assert result.exit_code != 0
+        assert result.stdout == ""
         # Say which hosts would have worked, rather than just "invalid".
-        assert all(host in result.output for host in GITHUB_HOSTS)
+        assert all(host in result.stderr for host in GITHUB_HOSTS)
         mock_run_agent.assert_not_called()
 
 
@@ -475,7 +476,8 @@ def test_cli_srt_not_available_exits(mock_run_agent: MagicMock) -> None:
         result = runner.invoke(cli, [])
 
         assert result.exit_code != 0
-        assert "sandbox-runtime (srt) is not available" in result.output
+        assert result.stdout == ""
+        assert "sandbox-runtime (srt) is not available" in result.stderr
         mock_run_agent.assert_not_called()
 
 
@@ -493,7 +495,7 @@ def test_cli_srt_not_available_but_no_sandbox_allowed(
         result = runner.invoke(cli, ["--no-sandbox"])
 
         assert result.exit_code == 0
-        assert "Running in --no-sandbox mode" in result.output
+        assert "Running in --no-sandbox mode" in result.stderr
         mock_run_agent.assert_called_once()
 
 
@@ -514,7 +516,8 @@ def test_cli_srt_installed_but_missing_ripgrep_on_linux(
         result = runner.invoke(cli, [])
 
         assert result.exit_code != 0
-        assert "ripgrep (rg) is missing" in result.output
+        assert result.stdout == ""
+        assert "ripgrep (rg) is missing" in result.stderr
         mock_run_agent.assert_not_called()
 
 
@@ -534,7 +537,8 @@ def test_cli_srt_installed_but_not_functioning(
         result = runner.invoke(cli, [])
 
         assert result.exit_code != 0
-        assert "installed but not functioning properly" in result.output
+        assert result.stdout == ""
+        assert "installed but not functioning properly" in result.stderr
         mock_run_agent.assert_not_called()
 
 
@@ -547,7 +551,8 @@ def test_cli_verify_all_with_no_sandbox_rejected(mock_run_agent: MagicMock) -> N
         result = runner.invoke(cli, ["--verify-all", "--no-sandbox"])
 
         assert result.exit_code != 0
-        assert "verify-all is not allowed in --no-sandbox mode" in result.output.lower()
+        assert result.stdout == ""
+        assert "verify-all is not allowed in --no-sandbox mode" in result.stderr.lower()
         mock_run_agent.assert_not_called()
 
 
@@ -661,7 +666,7 @@ def test_cli_runs_startup_checks_once(
         assert mock_settings_cls.call_count == 1
         assert mock_check_sandbox.call_count == 1
         assert mock_srt.call_count == expected_srt_calls
-        assert result.output.count("Running in --no-sandbox mode") == expected_no_sandbox_warnings
+        assert result.stderr.count("Running in --no-sandbox mode") == expected_no_sandbox_warnings
         assert settings.no_sandbox is bool(expected_no_sandbox_warnings)
         mock_run_repo.assert_awaited_once()
 
@@ -745,9 +750,8 @@ def test_format_error(exc: Exception, expected: str) -> None:
 
 def test_print_banner_responsive_width() -> None:
     """Use compact header below BANNER_MIN_WIDTH and full ASCII art at or above it."""
-    theme = Theme({"banner": "bold cyan", "status": "cyan"})
     for width in (80, BANNER_MIN_WIDTH - 1):
-        narrow = Console(width=width, record=True, no_color=True, highlight=False, theme=theme)
+        narrow = Console(width=width, record=True, no_color=True, highlight=False, markup=False, theme=THEME)
         with patch("dependency_director.main.console", narrow):
             print_banner()
         narrow_out = narrow.export_text()
@@ -756,7 +760,7 @@ def test_print_banner_responsive_width() -> None:
         assert all(len(line) <= width for line in narrow_out.splitlines())
 
     for width in (BANNER_MIN_WIDTH, 120):
-        wide = Console(width=width, record=True, no_color=True, highlight=False, theme=theme)
+        wide = Console(width=width, record=True, no_color=True, highlight=False, markup=False, theme=THEME)
         with patch("dependency_director.main.console", wide):
             print_banner()
         wide_out = wide.export_text()
@@ -1496,3 +1500,49 @@ def test_cli_plan_output_to_stdout_emits_only_valid_json(
     if expected_statuses:
         assert report.duration_seconds is not None and report.duration_seconds >= 0.0
         assert all(r.duration_seconds is not None and r.duration_seconds >= 0.0 for r in report.repos)
+
+
+@pytest.mark.parametrize("help_flag", ["-h", "--help"])
+def test_cli_help_flags_and_context_settings(help_flag: str) -> None:
+    """Support -h and --help with max_content_width=100."""
+    assert cli.context_settings.get("max_content_width") == 100
+    assert "-h" in cli.context_settings.get("help_option_names", ())
+    result = CliRunner().invoke(cli, [help_flag])
+    assert result.exit_code == 0
+    assert "Usage:" in result.stdout
+    assert all(len(line) <= 100 for line in result.stdout.splitlines())
+
+
+def test_cli_version_option() -> None:
+    """--version prints the installed dependency-director version and exits 0."""
+    expected_version = importlib.metadata.version("dependency-director")
+    result = CliRunner().invoke(cli, ["--version"])
+    assert result.exit_code == 0
+    assert f"version {expected_version}" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected_default_fragment"),
+    [
+        ("--concurrency", "DEPDIRECTOR_CONCURRENCY or 1"),
+        ("--max-attempts", "DEPDIRECTOR_MAX_FIX_ATTEMPTS or 3"),
+        ("--review-wait", "DEPDIRECTOR_REVIEW_WAIT or 0"),
+        ("--model", f"DEPDIRECTOR_MODEL or {DEFAULT_MODEL}"),
+        ("--visibility", "DEPDIRECTOR_VISIBILITY or all"),
+        ("--no-sandbox", "DEPDIRECTOR_NO_SANDBOX or false"),
+        ("--log-level", "DEPDIRECTOR_LOG_LEVEL or warning"),
+    ],
+)
+def test_cli_settings_backed_options_document_defaults_without_envvar(
+    flag: str,
+    expected_default_fragment: str,
+) -> None:
+    """Settings-backed flags document env-var fallbacks via show_default without wiring Click envvar."""
+    import click
+
+    param = next(p for p in cli.params if isinstance(p, click.Option) and flag in p.opts)
+    assert param.envvar is None
+    assert param.show_default == expected_default_fragment
+    result = CliRunner().invoke(cli, ["--help"])
+    assert result.exit_code == 0
+    assert expected_default_fragment in result.stdout

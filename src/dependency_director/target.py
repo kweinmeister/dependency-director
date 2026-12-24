@@ -110,7 +110,7 @@ def require_github_token_for_visibility(token: str, visibility: RepoVisibility) 
         emit_line(
             err_console,
             f"❌ GITHUB_TOKEN is required when filtering for '{visibility}' repositories.\n{_GITHUB_TOKEN_HELP}",
-            style="bold red",
+            style="error",
         )
         sys.exit(1)
 
@@ -122,7 +122,7 @@ def check_github_token(token: str, visibility: RepoVisibility) -> None:
         emit_line(
             err_console,
             f"⚠️ GITHUB_TOKEN is not set. API calls to private repos will fail.\n{_GITHUB_TOKEN_HELP}",
-            style="yellow",
+            style="warning.detail",
         )
 
 
@@ -135,7 +135,7 @@ async def check_repo_accessible_or_exit(client: GitHubClient, repo: str) -> Repo
         emit_line(
             err_console,
             f"❌ Failed to access repository '{repo}': {format_error(e)}",
-            style="bold red",
+            style="error",
         )
         sys.exit(1)
 
@@ -147,13 +147,16 @@ def check_repo_visibility(
     *,
     console: Console | None = None,
 ) -> bool:
-    """Return True if ``repo_info`` matches ``visibility``, else print a skip line."""
+    """Return True if ``repo_info`` matches ``visibility``, else print a skip line.
+
+    Custom ``console`` instances should be configured with ``dependency_director.render.THEME``.
+    """
     if not repo_info.matches_visibility(visibility):
         active_console = console or default_console
         emit_line(
             active_console,
             f"⏭ Skipping {repo} — visibility is '{repo_info.visibility}' (filter: '{visibility}').",
-            style="yellow",
+            style="warning.detail",
         )
         return False
     return True
