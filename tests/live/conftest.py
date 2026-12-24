@@ -30,14 +30,17 @@ REPO_NAME = "widget"
 
 def _has_model_credentials() -> bool:
     """Report whether a live run can authenticate to a model backend."""
-    if os.environ.get("GEMINI_API_KEY"):
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
         return True
-    return os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true")
+    return any(
+        os.environ.get(var, "").lower() in ("1", "true")
+        for var in ("GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI")
+    )
 
 
 requires_model = pytest.mark.skipif(
     not _has_model_credentials(),
-    reason="live harness needs GEMINI_API_KEY or Vertex configuration",
+    reason="live harness needs GEMINI_API_KEY, GOOGLE_API_KEY, or Gemini platform / Vertex configuration",
 )
 
 

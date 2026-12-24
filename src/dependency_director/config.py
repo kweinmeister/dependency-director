@@ -1,6 +1,7 @@
 """Configuration settings and command filtering logic for dependency-director."""
 
 import importlib.resources
+import re
 import shlex
 import tempfile
 from pathlib import Path
@@ -8,7 +9,17 @@ from typing import Annotated, Any, NamedTuple, get_args
 
 from google.antigravity import types
 from google.antigravity.hooks import policy
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, StringConstraints, ValidationError
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dependency_director.argv import is_git_push_argv
@@ -21,6 +32,24 @@ LOG_LEVEL_CHOICES: tuple[str, ...] = get_args(LogLevel)
 def _normalize_choice(value: object) -> object:
     """Strip and lowercase string enum choices from env vars."""
     return value.strip().lower() if isinstance(value, str) else value
+
+
+def _strip_secret(value: object) -> object:
+    """Strip surrounding whitespace from secrets so blank values evaluate empty."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, SecretStr):
+        return SecretStr(value.get_secret_value().strip())
+    return value
+
+
+# Google Cloud project IDs and locations are interpolated directly into
+# Vertex/Gemini platform REST hosts and URL paths; reject path, query, host,
+# whitespace, and traversal characters at the config boundary.
+_GCP_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9:.-]*[A-Za-z0-9])?$")
+_GCP_LOCATION_RE = re.compile(r"^[a-z][a-z0-9-]*[a-z0-9]$")
+
+StrippedSecretStr = Annotated[SecretStr, BeforeValidator(_strip_secret)]
 
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -217,14 +246,31 @@ SAFE_ENV_ALLOWLIST: set[str] = {
 }
 
 
+class ModelAuthConfig(NamedTuple):
+    """Resolved, mutually exclusive authentication kwargs for ``LocalAgentConfig``."""
+
+    vertex: bool
+    api_key: SecretStr | None = None
+    project: str | None = None
+    location: str | None = None
+
+    @property
+    def mode_label(self) -> str:
+        """Return a human-readable backend label for terminal headers."""
+        if not self.vertex:
+            return "Developer API"
+        return "Vertex AI (ADC)" if (self.project or self.location) else "Vertex AI (API Key)"
+
+
 class Settings(BaseSettings):
     """Global configuration settings for dependency-director.
 
     Loaded from environment variables.
     """
 
-    gemini_api_key: SecretStr = Field(default=SecretStr(""), validation_alias="gemini_api_key")
-    github_token: SecretStr = Field(default=SecretStr(""), validation_alias="github_token")
+    gemini_api_key: StrippedSecretStr = Field(default=SecretStr(""), validation_alias="gemini_api_key")
+    google_api_key: StrippedSecretStr = Field(default=SecretStr(""), validation_alias="google_api_key")
+    github_token: StrippedSecretStr = Field(default=SecretStr(""), validation_alias="github_token")
     max_fix_attempts: int = Field(default=3, ge=1)
     owner: str = ""
     concurrency: int = Field(default=1, ge=1)
@@ -233,7 +279,10 @@ class Settings(BaseSettings):
         default_factory=lambda: list(DEFAULT_BOTS),
         min_length=1,
     )
-    vertex: bool = Field(default=False, validation_alias="google_genai_use_vertexai")
+    vertex: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("google_genai_use_enterprise", "google_genai_use_vertexai"),
+    )
     google_cloud_project: str = Field(
         default="",
         validation_alias="google_cloud_project",
@@ -283,6 +332,70 @@ class Settings(BaseSettings):
         if self.compaction_tokens <= 0:
             return None
         return types.CompactionConfig(token_threshold=self.compaction_tokens)
+
+    @field_validator("google_cloud_project", mode="after")
+    @classmethod
+    def _validate_google_cloud_project(cls, value: str) -> str:
+        """Strip and reject unsafe characters in GCP project IDs interpolated into REST URLs."""
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if ".." in cleaned or not _GCP_PROJECT_ID_RE.fullmatch(cleaned):
+            msg = "must be a valid Google Cloud project ID (e.g. 'my-project-123')"
+            raise ValueError(msg)
+        return cleaned
+
+    @field_validator("google_cloud_location", mode="after")
+    @classmethod
+    def _validate_google_cloud_location(cls, value: str) -> str:
+        """Strip and reject unsafe characters in GCP locations interpolated into endpoint hosts/URLs."""
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if not _GCP_LOCATION_RE.fullmatch(cleaned):
+            msg = "must be a valid lowercase Google Cloud location (e.g. 'global' or 'us-central1')"
+            raise ValueError(msg)
+        return cleaned
+
+    def resolve_model_auth(self) -> ModelAuthConfig:
+        """Resolve mutually exclusive ``LocalAgentConfig`` auth kwargs for the active Gemini surface.
+
+        - Gemini platform / Vertex AI (``vertex=True``): prefers Standard Mode (ADC) when both
+          ``google_cloud_project`` and ``google_cloud_location`` are set (omitting ``api_key``
+          so ``VertexEndpoint`` never raises a mutual-exclusivity error if a key is also in env);
+          preserves partial ADC config without silently downgrading to an ambient API key so
+          validation fails fast; otherwise uses API key auth (``GOOGLE_API_KEY`` then
+          ``GEMINI_API_KEY``).
+        - Gemini Developer API (``vertex=False``): passes explicit ``vertex=False`` and
+          ``GEMINI_API_KEY`` (or ``GOOGLE_API_KEY``) so ``.env``-only keys work and ambient
+          ``GOOGLE_GENAI_USE_*`` env vars cannot hijack the backend.
+        """
+        gemini_key = self.gemini_api_key.get_secret_value()
+        google_key = self.google_api_key.get_secret_value()
+        if self.vertex:
+            if self.google_cloud_project and self.google_cloud_location:
+                return ModelAuthConfig(
+                    vertex=True,
+                    project=self.google_cloud_project,
+                    location=self.google_cloud_location,
+                )
+            if self.google_cloud_project or self.google_cloud_location:
+                # Partial ADC config: fail closed instead of silently downgrading to an ambient API key.
+                return ModelAuthConfig(
+                    vertex=True,
+                    project=self.google_cloud_project or None,
+                    location=self.google_cloud_location or None,
+                )
+            key = google_key or gemini_key
+            return ModelAuthConfig(
+                vertex=True,
+                api_key=SecretStr(key) if key else None,
+            )
+        key = gemini_key or google_key
+        return ModelAuthConfig(
+            vertex=False,
+            api_key=SecretStr(key) if key else None,
+        )
 
     model_config = SettingsConfigDict(
         env_prefix="DEPDIRECTOR_",

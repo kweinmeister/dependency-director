@@ -131,6 +131,7 @@ async def _maybe_render_dry_run_diff(
             redact_secrets=(
                 settings.github_token.get_secret_value(),
                 settings.gemini_api_key.get_secret_value(),
+                settings.google_api_key.get_secret_value(),
             ),
             use_sandbox=True,
         )
@@ -456,11 +457,13 @@ async def run_agent_for_repo(
             agent_tools.append(run_command)
 
         effective_model = model or settings.model
+        auth = settings.resolve_model_auth()
         config = LocalAgentConfig(
             model=effective_model,
-            vertex=settings.vertex or None,
-            project=(settings.google_cloud_project or None) if settings.vertex else None,
-            location=(settings.google_cloud_location or None) if settings.vertex else None,
+            vertex=auth.vertex,
+            api_key=auth.api_key.get_secret_value() if auth.api_key else None,
+            project=auth.project,
+            location=auth.location,
             system_instructions=system_instructions,
             policies=policies,
             hooks=[ToolErrorHook(repo_label=repo_label)],
@@ -485,7 +488,7 @@ async def run_agent_for_repo(
             compaction_config=settings.compaction_config,
         )
 
-        mode_str = "Vertex AI" if settings.vertex else "Developer API"
+        mode_str = auth.mode_label
         if dry_run:
             mode_str = f"{mode_str} · dry-run"
         render_repo_header(console, repo, effective_model, mode_str, progress_prefix=progress_prefix)
@@ -592,25 +595,36 @@ async def run_agent_for_repo(
 
 
 def check_api_keys(settings: Settings) -> None:
-    """Verify required Gemini Developer API or Vertex AI credentials are configured."""
-    if settings.vertex:
-        if not settings.gemini_api_key.get_secret_value() and not (
-            settings.google_cloud_project and settings.google_cloud_location
-        ):
+    """Verify required Gemini Developer API or Gemini platform (Vertex AI) credentials are configured."""
+    auth = settings.resolve_model_auth()
+    if auth.vertex:
+        if bool(auth.project) != bool(auth.location):
+            missing = "GOOGLE_CLOUD_LOCATION" if auth.project else "GOOGLE_CLOUD_PROJECT"
+            present = "GOOGLE_CLOUD_PROJECT" if auth.project else "GOOGLE_CLOUD_LOCATION"
             emit_line(
                 err_console,
-                "❌ Vertex AI mode requires GOOGLE_CLOUD_PROJECT and "
-                "GOOGLE_CLOUD_LOCATION (or a GEMINI_API_KEY for Express Mode).",
+                f"❌ Partial Vertex AI ADC configuration: {present} is set without {missing}.\n"
+                "   Set both GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION "
+                "(e.g. GOOGLE_CLOUD_LOCATION=global) for ADC, or unset both to use an API key.",
                 style="error",
             )
             sys.exit(1)
-    elif not settings.gemini_api_key.get_secret_value():
+        if not auth.api_key and not (auth.project and auth.location):
+            emit_line(
+                err_console,
+                "❌ Vertex AI / Gemini platform mode requires GOOGLE_CLOUD_PROJECT and "
+                "GOOGLE_CLOUD_LOCATION (e.g. GOOGLE_CLOUD_LOCATION=global with ADC), "
+                "or a GOOGLE_API_KEY / GEMINI_API_KEY.",
+                style="error",
+            )
+            sys.exit(1)
+    elif not auth.api_key:
         emit_line(
             err_console,
-            "❌ GEMINI_API_KEY is required. Get one at "
+            "❌ GEMINI_API_KEY is required (or GOOGLE_API_KEY). Get one at "
             "https://aistudio.google.com/app/api-keys\n"
-            "   Or set GOOGLE_GENAI_USE_VERTEXAI=TRUE to use Vertex AI "
-            "with Application Default Credentials.",
+            "   Or set GOOGLE_GENAI_USE_ENTERPRISE=TRUE (or GOOGLE_GENAI_USE_VERTEXAI=TRUE) "
+            "with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION to use ADC.",
             style="error",
         )
         sys.exit(1)

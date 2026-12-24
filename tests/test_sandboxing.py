@@ -379,6 +379,7 @@ async def test_sandbox_sensitive_env_stripped(
     await async_fs.mkdir(workspace)
     monkeypatch.setenv("GITHUB_TOKEN", "secret_github")
     monkeypatch.setenv("GEMINI_API_KEY", "secret_gemini")
+    monkeypatch.setenv("GOOGLE_API_KEY", "secret_google")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret_aws")
     monkeypatch.setenv("STRIPE_API_KEY", "secret_stripe")
     monkeypatch.setenv("VIRTUAL_ENV", "/some/host/project/.venv")
@@ -394,6 +395,7 @@ async def test_sandbox_sensitive_env_stripped(
         called_env = kwargs.get("env", {})
         assert "GITHUB_TOKEN" not in called_env
         assert "GEMINI_API_KEY" not in called_env
+        assert "GOOGLE_API_KEY" not in called_env
         assert "AWS_SECRET_ACCESS_KEY" not in called_env
         assert "STRIPE_API_KEY" not in called_env
         assert "VIRTUAL_ENV" not in called_env
