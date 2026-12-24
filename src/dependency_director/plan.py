@@ -216,8 +216,8 @@ async def run_plan(
         async def worker(idx: int, r: str) -> RepoPlan:
             progress = f"[{idx:>{idx_width}}/{total_repos}]"
             repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
-            worker_started = time.perf_counter()
             async with semaphore:
+                worker_started = time.perf_counter()
                 try:
                     repo_plan = await plan_repo(
                         r,

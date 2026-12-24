@@ -1,5 +1,6 @@
 """Rich summary panels for token usage, multi-repo runs, and ``--plan`` reports."""
 
+import math
 from collections.abc import Sequence
 from typing import get_args
 
@@ -14,10 +15,11 @@ from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibilit
 
 def format_duration(seconds: float) -> str:
     """Format an elapsed duration in seconds into a compact human-readable string."""
-    clamped = max(0.0, seconds)
-    if round(clamped, 1) < 60:
-        return f"{clamped:.1f}s"
-    total_seconds = round(clamped)
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        return "0.0s"
+    if round(seconds, 1) < 60:
+        return f"{seconds:.1f}s"
+    total_seconds = round(seconds)
     minutes, secs = divmod(total_seconds, 60)
     if minutes < 60:
         return f"{minutes}m {secs}s"

@@ -979,20 +979,50 @@ def test_configure_logging_idempotent_stderr_and_repo_context(capsys: pytest.Cap
     assert formatted == "[org/other] raw message"
     assert record.msg == "raw message"
 
+    dd_logger = logging.getLogger("dependency_director")
     httpx_logger = logging.getLogger("httpx")
-    saved_httpx_level = httpx_logger.level
+    httpcore_logger = logging.getLogger("httpcore")
+    configure_logging(level=logging.DEBUG)
+    assert dd_handlers[0].level == logging.DEBUG
+    assert root_logger.level == logging.WARNING
+    assert dd_logger.level == logging.DEBUG
+    assert httpx_logger.level == logging.WARNING
+    assert httpcore_logger.level == logging.WARNING
+
+    configure_logging(level=logging.ERROR)
+    assert dd_handlers[0].level == logging.ERROR
+    assert root_logger.level == logging.WARNING
+    assert dd_logger.level == logging.ERROR
+    assert httpx_logger.level == logging.ERROR
+    assert httpcore_logger.level == logging.ERROR
+
+
+def test_configure_logging_error_level_keeps_sdk_warnings_for_collector(capsys: pytest.CaptureFixture[str]) -> None:
+    """Under --log-level error, root WARNING records stay off stderr yet reach _SdkIssueCollector."""
+    import logging
+
+    from dependency_director.logging_config import configure_logging
+    from dependency_director.main import _SdkIssueCollector
+
+    configure_logging(level=logging.ERROR)
+    collector = _SdkIssueCollector("org/demo")
+    root_logger = logging.getLogger()
+    root_logger.addHandler(collector)
     try:
-        configure_logging(level=logging.DEBUG)
-        assert httpx_logger.level == logging.WARNING
-        configure_logging(level=logging.ERROR)
-        assert httpx_logger.level == logging.ERROR
+        logging.getLogger("google.antigravity.sdk").warning("System step error: loop detected")
     finally:
-        httpx_logger.setLevel(saved_httpx_level)
+        root_logger.removeHandler(collector)
+
+    assert capsys.readouterr().err == ""
+    assert collector.messages == ["System step error: loop detected"]
 
 
 @pytest.mark.parametrize(
     ("seconds", "expected"),
     [
+        (float("nan"), "0.0s"),
+        (float("inf"), "0.0s"),
+        (float("-inf"), "0.0s"),
         (-1.0, "0.0s"),
         (0.0, "0.0s"),
         (0.42, "0.4s"),

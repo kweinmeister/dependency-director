@@ -1066,6 +1066,53 @@ def _assert_repo_result_matches(actual: RepoRunResult, expected: RepoRunResult) 
 
 
 @pytest.mark.asyncio
+async def test_run_agent_failed_worker_duration_excludes_semaphore_wait() -> None:
+    """A queued repo that raises after acquiring the semaphore must not include wait time."""
+    clock = [10.0]
+    captured_results: list[RepoRunResult] = []
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_run_repo(repo: str, *_args: Any, **_kwargs: Any) -> RepoRunResult:
+        if repo.endswith("/r1"):
+            entered_first.set()
+            await release_first.wait()
+            return RepoRunResult(repo=repo, status="completed", duration_seconds=50.0)
+        clock[0] += 0.2
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    async def advance_clock_once_blocked() -> None:
+        await entered_first.wait()
+        clock[0] = 60.0
+        release_first.set()
+
+    def capture_summary(_console: Any, _owner: str, results: list[RepoRunResult], **_kwargs: Any) -> None:
+        captured_results.extend(results)
+
+    with (
+        patch("dependency_director.main.get_repositories", AsyncMock(return_value=["org/r1", "org/r2"])),
+        patch("dependency_director.main.run_agent_for_repo", side_effect=fake_run_repo),
+        patch("dependency_director.main.render_run_summary", side_effect=capture_summary),
+        patch("dependency_director.main.time.perf_counter", side_effect=lambda: clock[0]),
+    ):
+        await asyncio.gather(
+            run_agent(
+                "org",
+                concurrency=1,
+                max_attempts=3,
+                settings=make_settings(),
+                sandbox_validated=True,
+            ),
+            advance_clock_once_blocked(),
+        )
+
+    failed = next(r for r in captured_results if r.repo == "org/r2")
+    assert failed.status == "failed"
+    assert failed.duration_seconds == pytest.approx(0.2)
+
+
+@pytest.mark.asyncio
 async def test_run_agent_for_repo_returns_structured_results(
     mock_agent_class: MagicMock,
     github_token: str,

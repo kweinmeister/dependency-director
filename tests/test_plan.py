@@ -452,3 +452,50 @@ async def test_plan_repo_resets_current_repo_context() -> None:
     assert current_repo.get() == ""
     await plan_repo("owner/repo", client, DEFAULT_BOTS, quiet_no_prs=True)
     assert current_repo.get() == ""
+
+
+@pytest.mark.asyncio
+async def test_run_plan_failed_worker_duration_excludes_semaphore_wait() -> None:
+    """A queued repo that fails after acquiring the semaphore must not include wait time."""
+    import asyncio
+
+    clock = [10.0]
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+    client = _make_mock_client()
+    client.get_repositories = AsyncMock(return_value=["org/r1", "org/r2"])
+
+    async def fake_plan_repo(repo: str, *_args: object, **_kwargs: object) -> object:
+        from dependency_director.schemas import RepoPlan
+
+        if repo.endswith("/r1"):
+            entered_first.set()
+            await release_first.wait()
+            return RepoPlan(repo=repo, status="no_prs", duration_seconds=50.0)
+        clock[0] += 0.25
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    async def advance_clock_once_blocked() -> None:
+        await entered_first.wait()
+        clock[0] = 60.0
+        release_first.set()
+
+    with (
+        patch("dependency_director.plan.GitHubClient", return_value=client),
+        patch("dependency_director.plan.plan_repo", side_effect=fake_plan_repo),
+        patch("dependency_director.plan.time.perf_counter", side_effect=lambda: clock[0]),
+    ):
+        report, _ = await asyncio.gather(
+            run_plan(
+                "org",
+                concurrency=1,
+                settings=make_settings(gemini_api_key=""),
+                console=Console(quiet=True),
+            ),
+            advance_clock_once_blocked(),
+        )
+
+    failed = next(r for r in report.repos if r.repo == "org/r2")
+    assert failed.status == "failed"
+    assert failed.duration_seconds == pytest.approx(0.25)

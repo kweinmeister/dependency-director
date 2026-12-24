@@ -1,9 +1,11 @@
 """Command-line entrypoint for dependency-director."""
 
 import asyncio
-import io
+import contextlib
 import logging
+import os
 import sys
+import tempfile
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any, TypedDict
@@ -33,16 +35,30 @@ def _resolve_log_level(level_name: str) -> int:
 
 
 def _write_plan_report(report: PlanReport, output: str) -> None:
-    """Write a serialized PlanReport to stdout ('-') or a UTF-8 file path."""
+    """Write a serialized PlanReport to stdout ('-') or atomically to a UTF-8 file path."""
     payload = report.model_dump_json(indent=2)
     if output == "-":
         click.echo(payload)
         return
     path = Path(output)
+    tmp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"{payload}\n", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(f"{payload}\n")
+        os.replace(tmp_path, path)
     except OSError as exc:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
         emit_line(
             err_console,
             f"❌ Failed to write plan report to {output}: {format_error(exc)}",
@@ -63,6 +79,13 @@ def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
             style="bold yellow",
         )
         sys.exit(130)
+
+
+class _RunPlanKwargs(TypedDict, total=False):
+    verify_all: bool
+    visibility: RepoVisibility | None
+    settings: Settings
+    console: Console
 
 
 class _RunAgentKwargs(TypedDict, total=False):
@@ -202,9 +225,7 @@ def cli(
     TARGET is a GitHub user/org (scan all repos) or owner/repo (scan one repo).
     If omitted, uses DEPDIRECTOR_OWNER from env.
     """
-    configure_logging()
-    if log_level is not None:
-        configure_logging(level=_resolve_log_level(log_level))
+    configure_logging(level=_resolve_log_level(log_level) if log_level is not None else logging.WARNING)
     if output is not None:
         if not plan:
             msg = "--output is only supported with --plan."
@@ -227,13 +248,13 @@ def cli(
         if output != "-":
             main.print_banner()
         concurrency_val = concurrency if concurrency is not None else settings.concurrency
-        plan_kwargs: dict[str, Any] = {
+        plan_kwargs: _RunPlanKwargs = {
             "verify_all": verify_all,
             "visibility": visibility,
             "settings": settings,
         }
         if output == "-":
-            plan_kwargs["console"] = Console(file=io.StringIO(), no_color=True, highlight=False)
+            plan_kwargs["console"] = Console(quiet=True)
         report = _run_async(
             plan_mod.run_plan(
                 owner,
