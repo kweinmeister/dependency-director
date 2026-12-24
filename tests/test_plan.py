@@ -93,8 +93,8 @@ def _make_mock_client() -> MagicMock:
     ],
 )
 def test_classify_planned_action(
-    ci_status: str,
-    merge_status: str,
+    ci_status: CiStatus,
+    merge_status: MergeStatus,
     *,
     verify_all: bool,
     expected: PlannedAction,
@@ -111,7 +111,7 @@ def test_classify_planned_action(
         ("BEHIND", "[repo] ", "  [repo] • #1 bump foo — GREEN (behind) → rebase"),
     ],
 )
-def test_format_planned_pr_line(merge_status: str, label_prefix: str, expected: str) -> None:
+def test_format_planned_pr_line(merge_status: MergeStatus, label_prefix: str, expected: str) -> None:
     """Format planned PR lines compactly with merge state shown only when non-CLEAN."""
     action = classify_planned_action("GREEN", merge_status)
     item = PlannedPr(

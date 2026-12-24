@@ -18,15 +18,16 @@ from dependency_director.tools import ToolFn, _make_write_tools
 
 
 def make_settings(**overrides: Any) -> Settings:
-    """Build a real validated Settings instance with safe test defaults without reading .env."""
+    """Build a real validated Settings instance with safe test defaults without reading env or .env."""
     unknown = set(overrides) - set(Settings.model_fields)
     if unknown:
         msg = f"Unknown Settings field(s): {', '.join(sorted(unknown))}"
         raise TypeError(msg)
     defaults: dict[str, Any] = {
-        "gemini_api_key": "placeholder",
-        "github_token": "placeholder",
+        name: field.get_default(call_default_factory=True) for name, field in Settings.model_fields.items()
     }
+    defaults["gemini_api_key"] = "placeholder"
+    defaults["github_token"] = "placeholder"
     defaults.update(overrides)
     return Settings(_env_file=None, **defaults)
 

@@ -70,7 +70,7 @@ async def _try_rebase_pr(
     owner: str,
     repo_name: str,
     pr_number: int,
-    merge_status: str,
+    merge_status: MergeStatus,
     label_prefix: str,
     active_console: Console,
 ) -> bool:

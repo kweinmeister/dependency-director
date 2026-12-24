@@ -272,7 +272,24 @@ def test_bot_config_strips_whitespace_and_is_frozen() -> None:
     assert bot.author == "custom[bot]"
     assert bot.rebase_command == "@custom rebase"
     with pytest.raises(ValidationError):
-        bot.author = "other[bot]"  # type: ignore[misc]
+        setattr(bot, "author", "other[bot]")  # noqa: B010
+
+
+def test_make_settings_ignores_ambient_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify make_settings isolates tests from ambient env vars while still validating."""
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.setenv("DEPDIRECTOR_NO_SANDBOX", "true")
+    monkeypatch.setenv("DEPDIRECTOR_VISIBILITY", "private")
+    monkeypatch.setenv("DEPDIRECTOR_MODEL", "custom-model")
+
+    settings = make_settings()
+    assert settings.vertex is False
+    assert settings.no_sandbox is False
+    assert settings.visibility == "all"
+    assert settings.model == "gemini-helium"
+
+    with pytest.raises(ValidationError):
+        make_settings(concurrency=0)
 
 
 def test_default_bots_is_immutable_tuple_and_settings_gets_fresh_list() -> None:

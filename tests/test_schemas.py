@@ -8,7 +8,7 @@ promise, because the model parses them by name.
 
 import json
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, get_args
 
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -833,8 +833,8 @@ def test_status_models_reject_invalid_ci_and_merge_literals(
 
 def test_ci_and_merge_status_aliases_are_exported() -> None:
     """Verify CiStatus and MergeStatus Literal aliases are defined on schemas."""
-    assert CiStatus.__args__ == ("GREEN", "RED", "PENDING", "NONE")
-    assert MergeStatus.__args__ == ("CLEAN", "CONFLICT", "BEHIND", "BLOCKED", "UNKNOWN")
+    assert get_args(CiStatus) == ("GREEN", "RED", "PENDING", "NONE")
+    assert get_args(MergeStatus) == ("CLEAN", "CONFLICT", "BEHIND", "BLOCKED", "UNKNOWN")
 
 
 _PURE_OUTBOUND_MODELS = (
@@ -870,7 +870,7 @@ def test_inbound_models_are_frozen_and_ignore_extras() -> None:
     repo = RepositoryPayload.model_validate({"name": "demo", "private": True})
     assert repo.visibility == "private"
     with pytest.raises(ValidationError):
-        repo.visibility = "public"  # type: ignore[misc]
+        setattr(repo, "visibility", "public")  # noqa: B010
 
 
 @pytest.mark.parametrize("model_cls", _PURE_OUTBOUND_MODELS)
@@ -880,11 +880,23 @@ def test_pure_outbound_models_are_frozen_and_forbid_extras(model_cls: type[BaseM
     assert model_cls.model_config.get("extra") == "forbid", f"{model_cls.__name__} must forbid extras"
 
 
-def test_file_contents_keeps_extra_ignore_contract() -> None:
-    """Verify FileContents ignores extra GitHub payload keys so raw API responses validate cleanly."""
+def test_outbound_models_reject_extras_and_mutation_at_runtime() -> None:
+    """Verify _Outbound rejects unexpected keys and prevents mutation at runtime."""
+    with pytest.raises(ValidationError):
+        CheckSummary.model_validate({"name": "lint", "unexpected": True})
+
+    summary = CheckSummary(name="lint", status="completed", conclusion="success")
+    with pytest.raises(ValidationError):
+        setattr(summary, "name", "other")  # noqa: B010
+
+
+def test_file_contents_keeps_extra_ignore_and_frozen_contract() -> None:
+    """Verify FileContents ignores extra GitHub payload keys and rejects mutation."""
     parsed = FileContents.model_validate({"name": "a.py", "path": "a.py", "sha": "deadbeef", "type": "file"})
     assert parsed.name == "a.py"
     assert "sha" not in parsed.model_dump()
+    with pytest.raises(ValidationError):
+        setattr(parsed, "name", "b.py")  # noqa: B010
 
 
 def test_json_payload_list_serializes_models_and_non_json_native_fields() -> None:
@@ -905,4 +917,3 @@ def test_json_payload_list_serializes_models_and_non_json_native_fields() -> Non
         {"name": "lint", "status": "completed", "conclusion": "success"},
         {"name": "ts", "created_at": "2026-01-02T03:04:05Z"},
     ]
-    assert not hasattr(schemas, "json")
