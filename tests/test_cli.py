@@ -24,7 +24,7 @@ from dependency_director.main import (
 )
 from dependency_director.metrics import RepoRunResult
 from dependency_director.render import BANNER_MIN_WIDTH, format_error
-from dependency_director.schemas import PlannedPr, PlanReport, PullRequest, RepoPlan, RepositoryPayload
+from dependency_director.schemas import PlannedPr, PlanReport, PrStatus, PullRequest, RepoPlan, RepositoryPayload
 
 from .conftest import make_settings
 
@@ -1441,10 +1441,22 @@ def test_cli_plan_output_to_stdout_emits_only_valid_json(
     # Use a token when filtering by private visibility so pre-flight passes.
     token = "placeholder" if "private" in extra_args else ""
     settings = make_settings(gemini_api_key="", github_token=token)
+    mock_status = PrStatus(
+        pr_number=12,
+        title="bump httpx",
+        head_sha="sha-12",
+        head_ref="dependabot/pkg-12",
+        base_ref="main",
+        mergeable=True,
+        mergeable_state="clean",
+        ci_status="GREEN",
+        merge_status="CLEAN",
+        checks=[],
+    )
     with (
         patch("dependency_director.cli.Settings", return_value=settings),
         patch("dependency_director.plan.GitHubClient", return_value=mock_client),
-        patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[("GREEN", "CLEAN", "{}")])),
+        patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[mock_status])),
     ):
         result = CliRunner().invoke(cli, [target, "--plan", "-o", "-", *extra_args])
 
