@@ -1921,3 +1921,15 @@ async def test_create_run_command_tool_json_decode_error_preserves_lineno_and_ms
     assert "is not valid JSON" in result
     assert "line 3:" in result
     assert "Expecting value" in result
+
+
+def test_load_srt_settings_rejects_non_utf8(tmp_path: Path) -> None:
+    """load_srt_settings returns a clear error message on invalid UTF-8 bytes."""
+    from dependency_director.sandbox import load_srt_settings
+
+    settings_file = tmp_path / "binary.json"
+    settings_file.write_bytes(b"\xff\xfe\x00\x01")
+    loaded, err = load_srt_settings(settings_file)
+    assert loaded is None
+    assert err is not None
+    assert "not valid UTF-8" in err

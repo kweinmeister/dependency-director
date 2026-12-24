@@ -654,6 +654,14 @@ def _is_git_command_argv(argv: list[str]) -> bool:
     return resolved is not None and resolved.name == "git"
 
 
+async def _terminate_process(process: asyncio.subprocess.Process, comm_coro: Any) -> None:
+    """Close an active communicate coroutine, kill the child process, and reap it."""
+    comm_coro.close()
+    with contextlib.suppress(OSError, ProcessLookupError):
+        process.kill()
+    await process.wait()
+
+
 class SandboxConfig(NamedTuple):
     """Immutable configuration for sandboxed command execution.
 
@@ -696,7 +704,7 @@ class SandboxedCommandRunner:
         if self.config_path:
             path = self.config_path
             self.config_path = None
-            with contextlib.suppress(OSError, ProcessLookupError):
+            with contextlib.suppress(OSError):
                 Path(path).unlink()
 
     def __del__(self) -> None:
@@ -833,17 +841,11 @@ class SandboxedCommandRunner:
             try:
                 stdout, stderr = await asyncio.wait_for(comm_coro, timeout=self.cfg.command_timeout)
             except TimeoutError:
-                comm_coro.close()
                 logger.warning("Sandboxed command timed out after %ds", self.cfg.command_timeout)
-                with contextlib.suppress(OSError, ProcessLookupError):
-                    process.kill()
-                await process.wait()
+                await _terminate_process(process, comm_coro)
                 return CommandResult(f"Error: Command timed out after {self.cfg.command_timeout} seconds.", -1)
             except BaseException:
-                comm_coro.close()
-                with contextlib.suppress(OSError, ProcessLookupError):
-                    process.kill()
-                await process.wait()
+                await _terminate_process(process, comm_coro)
                 raise
             rc = process.returncode if process.returncode is not None else -1
             return CommandResult(
@@ -852,8 +854,8 @@ class SandboxedCommandRunner:
             )
         finally:
             if git_config_temp_path:
-                with contextlib.suppress(OSError, ProcessLookupError):
-                    await asyncio.to_thread(Path(git_config_temp_path).unlink, missing_ok=True)
+                with contextlib.suppress(OSError):
+                    Path(git_config_temp_path).unlink(missing_ok=True)
 
 
 def load_srt_settings(path: str | Path) -> tuple[SrtSettings | None, str | None]:

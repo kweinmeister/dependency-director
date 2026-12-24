@@ -2314,6 +2314,25 @@ async def test_get_file_contents_directory_returns_structured_message(
 
 
 @pytest.mark.asyncio
+async def test_get_file_contents_directory_caps_entries_at_100(
+    mock_client: MagicMock,
+    agent_tools: AgentTools,
+) -> None:
+    """Large directory listings cap entries at 100 and report total_entries and truncated."""
+    mock_client.get_file_contents = AsyncMock(
+        return_value=[{"name": f"file-{i:03d}.py", "type": "file"} for i in range(120)],
+    )
+    payload = json.loads(await agent_tools.get_file_contents("owner", "repo", "src"))
+    assert payload["type"] == "directory"
+    assert payload["path"] == "src"
+    assert len(payload["entries"]) == 100
+    assert payload["entries"][0] == "file-000.py"
+    assert payload["entries"][-1] == "file-099.py"
+    assert payload["total_entries"] == 120
+    assert payload["truncated"] is True
+
+
+@pytest.mark.asyncio
 async def test_github_client_forbidden_message_and_invalid_json_and_missing_keys(
     github_token: str,
 ) -> None:

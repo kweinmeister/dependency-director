@@ -438,6 +438,7 @@ def _make_get_branch_ci_status(
     # same branch without blocking checks for other branches or repositories.
     cache: dict[tuple[str, str, str], str] = {}
     in_flight: dict[tuple[str, str, str], asyncio.Task[str]] = {}
+    waiters: dict[tuple[str, str, str], int] = {}
     retry_delays = DEFAULT_BRANCH_CI_DELAYS if delays is None else delays
 
     async def _fetch_and_poll(owner: str, repo: str, target: str, key: tuple[str, str, str]) -> str:
@@ -460,7 +461,8 @@ def _make_get_branch_ci_status(
                 cache[key] = payload
             return payload
         finally:
-            in_flight.pop(key, None)
+            if in_flight.get(key) is asyncio.current_task():
+                in_flight.pop(key, None)
 
     async def get_branch_ci_status(owner: str, repo: str, branch: str = "") -> str:
         """Report CI health for a branch, without cloning it.
@@ -484,13 +486,25 @@ def _make_get_branch_ci_status(
         key = (owner, repo, target)
         if key in cache:
             return cache[key]
-        if key in in_flight:
-            return await asyncio.shield(in_flight[key])
+        task = in_flight.get(key)
+        if task is None:
+            task = asyncio.create_task(_fetch_and_poll(owner, repo, target, key))
+            in_flight[key] = task
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
 
-        task = asyncio.create_task(_fetch_and_poll(owner, repo, target, key))
-        in_flight[key] = task
-        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-        return await asyncio.shield(task)
+        waiters[key] = waiters.get(key, 0) + 1
+        try:
+            return await asyncio.shield(task)
+        finally:
+            remaining = waiters.get(key, 1) - 1
+            if remaining <= 0:
+                waiters.pop(key, None)
+                if not task.done():
+                    if in_flight.get(key) is task:
+                        in_flight.pop(key, None)
+                    task.cancel()
+            else:
+                waiters[key] = remaining
 
     return get_branch_ci_status
 
@@ -756,19 +770,22 @@ def _make_legacy_tools(
         """
         data = await client.get_file_contents(owner, repo, path, ref)
         if isinstance(data, list):
+            max_entries = 100
             entries = [
                 name
                 for entry in data
                 if isinstance(entry, dict) and isinstance(name := entry.get("name"), str) and name
             ]
-            return json.dumps(
-                {
-                    "type": "directory",
-                    "path": path,
-                    "entries": entries,
-                    "message": f"'{path}' is a directory, not a file. Specify a file path to read its contents.",
-                },
-            )
+            result: dict[str, object] = {
+                "type": "directory",
+                "path": path,
+                "entries": entries[:max_entries],
+                "message": f"'{path}' is a directory, not a file. Specify a file path to read its contents.",
+            }
+            if len(entries) > max_entries:
+                result["total_entries"] = len(entries)
+                result["truncated"] = True
+            return json.dumps(result)
         return json_payload(_decode_file_contents(FileContents.model_validate(data)))
 
     async def list_commits(

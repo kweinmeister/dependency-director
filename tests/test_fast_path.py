@@ -13,6 +13,7 @@ from dependency_director.github_client import (
     GitHubAuthenticationError,
     GitHubClient,
     GitHubNotFoundError,
+    GitHubRateLimitError,
 )
 from dependency_director.render import console as default_render_console
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest, json_payload
@@ -892,20 +893,32 @@ async def test_check_prs_ci_isolates_single_pr_failure_and_logs_warning(
     assert any("owner/repo#2" in rec.message and "ReadTimeout" in rec.message for rec in caplog.records)
 
 
+@pytest.mark.parametrize(
+    ("exc_factory", "match"),
+    [
+        (lambda: GitHubAuthenticationError("401 Unauthorized"), "401 Unauthorized"),
+        (lambda: GitHubRateLimitError("429 Rate limited", retry_after=60.0), "429 Rate limited"),
+    ],
+    ids=["auth-error", "rate-limit-error"],
+)
 @pytest.mark.asyncio
-async def test_check_prs_ci_propagates_auth_error() -> None:
-    """GitHubAuthenticationError inside check_prs_ci propagates instead of degrading."""
+async def test_check_prs_ci_propagates_fatal_github_errors(
+    exc_factory: Any,
+    match: str,
+) -> None:
+    """GitHubAuthenticationError and GitHubRateLimitError inside check_prs_ci propagate instead of degrading."""
     from dependency_director.fast_path import check_prs_ci
 
     client = _make_mock_client()
+    exc = exc_factory()
 
     async def _side_effect(_client: Any, _owner: str, _repo: str, pr_number: int) -> tuple[str, str, str]:
         if pr_number == 2:
-            raise GitHubAuthenticationError("401 Unauthorized")
+            raise exc
         return _status_tuple(pr_number)
 
     with (
         patch("dependency_director.fast_path._check_ci", side_effect=_side_effect),
-        pytest.raises(GitHubAuthenticationError, match="401 Unauthorized"),
+        pytest.raises(type(exc), match=match),
     ):
         await check_prs_ci(client, "owner", "repo", [1, 2, 3])

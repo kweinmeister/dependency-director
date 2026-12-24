@@ -9,7 +9,12 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from dependency_director.config import BotConfig
-from dependency_director.github_client import GitHubAuthenticationError, GitHubClient, GitHubNotFoundError
+from dependency_director.github_client import (
+    GitHubAuthenticationError,
+    GitHubClient,
+    GitHubNotFoundError,
+    GitHubRateLimitError,
+)
 from dependency_director.render import console as default_console
 from dependency_director.render import emit_line, format_error, render_repo_header
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest
@@ -69,7 +74,10 @@ async def check_prs_ci(
     statuses: list[tuple[str, str, str]] = []
     for pr_number, result in zip(pr_numbers, results, strict=True):
         if isinstance(result, BaseException):
-            if isinstance(result, GitHubAuthenticationError) or not isinstance(result, Exception):
+            if not isinstance(result, Exception) or isinstance(
+                result,
+                (GitHubAuthenticationError, GitHubRateLimitError),
+            ):
                 raise result
             logger.warning(
                 "Failed to check CI status for %s/%s#%d: %s",

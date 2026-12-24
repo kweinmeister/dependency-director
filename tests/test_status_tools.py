@@ -1392,6 +1392,23 @@ async def test_workflow_run_logs_isolates_failing_get_workflow_run_jobs(
     assert "omitted" not in result
 
 
+@pytest.mark.asyncio
+async def test_workflow_run_logs_all_runs_failed_returns_run_errors(
+    mock_client: MagicMock,
+    get_pr_workflow_run_logs: ToolFn,
+) -> None:
+    """When the sole candidate run fails get_workflow_run_jobs, return the run error instead of 'No failed jobs'."""
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={"total_count": 1, "workflow_runs": [_run(101, "Expired")]},
+    )
+    mock_client.get_workflow_run_jobs = AsyncMock(side_effect=GitHubNotFoundError("404 expired"))
+
+    result = await get_pr_workflow_run_logs("owner", "repo", 22)
+    assert "Failed to retrieve jobs: GitHubNotFoundError: 404 expired" in result
+    assert "No failed jobs found" not in result
+
+
 @pytest.mark.parametrize("cancel_waiter", ["creator", "joiner"])
 @pytest.mark.asyncio
 async def test_tool_get_branch_ci_status_shields_in_flight_poll_from_cancellation(
@@ -1425,3 +1442,62 @@ async def test_tool_get_branch_ci_status_shields_in_flight_poll_from_cancellatio
     res = json.loads(await survivor)
     assert res["ci_status"] == "GREEN"
     assert mock_client.get_commit_check_runs.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_get_branch_ci_status_cancels_poll_when_all_waiters_cancel(
+    mock_client: MagicMock,
+) -> None:
+    """Cancelling all waiters cancels the underlying poll task and clears in_flight for future calls."""
+    started = asyncio.Event()
+    poll_cancelled = asyncio.Event()
+    call_count = 0
+
+    async def _check_runs(_owner: str, _repo: str, _ref: str) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                poll_cancelled.set()
+                raise
+        return {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}
+
+    mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
+    mock_client.get_commit_check_runs = AsyncMock(side_effect=_check_runs)
+    tool = _make_get_branch_ci_status(mock_client, delays=[0.0])
+
+    task1 = asyncio.create_task(tool("owner", "repo", "main"))
+    await started.wait()
+    task2 = asyncio.create_task(tool("owner", "repo", "main"))
+    await asyncio.sleep(0)
+
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+    assert not poll_cancelled.is_set()
+
+    task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task2
+    await asyncio.wait_for(poll_cancelled.wait(), timeout=1.0)
+
+    # A subsequent call starts a fresh poll cleanly rather than reusing the cancelled task.
+    res = json.loads(await tool("owner", "repo", "main"))
+    assert res["ci_status"] == "GREEN"
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_tool_get_branch_ci_status_live_waiter_receives_exception(
+    mock_client: MagicMock,
+) -> None:
+    """A live waiter still receives an exception raised by _fetch_and_poll despite the done callback."""
+    mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
+    mock_client.get_commit_check_runs = AsyncMock(side_effect=RuntimeError("poll boom"))
+    tool = _make_get_branch_ci_status(mock_client, delays=[0.0])
+
+    with pytest.raises(RuntimeError, match="poll boom"):
+        await tool("owner", "repo", "main")
