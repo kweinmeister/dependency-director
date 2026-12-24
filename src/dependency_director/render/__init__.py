@@ -20,6 +20,7 @@ from dependency_director.render.panels import (
     build_plan_summary_panel,
     build_run_summary_panel,
     build_token_usage_panel,
+    format_duration,
     render_plan_summary,
     render_run_summary,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "console",
     "emit_line",
     "err_console",
+    "format_duration",
     "format_error",
     "format_tool_args",
     "format_tool_call",

@@ -1055,7 +1055,61 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
     assert "Input: 1,300 (Cached: 500)" in output
     assert "Output: 325 (Thinking: 125)" in output
     assert "Total: 1,625" in output
+    assert "Duration" in output
     assert "test-owner/repo-partial-fail, test-owner/repo-timeout" in output
+
+
+def _assert_repo_result_matches(actual: RepoRunResult, expected: RepoRunResult) -> None:
+    """Assert RepoRunResult matches expected fields and carries a non-negative duration."""
+    assert actual.duration_seconds is not None and actual.duration_seconds >= 0.0
+    assert actual._replace(duration_seconds=None) == expected
+
+
+@pytest.mark.asyncio
+async def test_run_agent_failed_worker_duration_excludes_semaphore_wait() -> None:
+    """A queued repo that raises after acquiring the semaphore must not include wait time."""
+    clock = [10.0]
+    captured_results: list[RepoRunResult] = []
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def fake_run_repo(repo: str, *_args: Any, **_kwargs: Any) -> RepoRunResult:
+        if repo.endswith("/r1"):
+            entered_first.set()
+            await release_first.wait()
+            return RepoRunResult(repo=repo, status="completed", duration_seconds=50.0)
+        clock[0] += 0.2
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    async def advance_clock_once_blocked() -> None:
+        await entered_first.wait()
+        clock[0] = 60.0
+        release_first.set()
+
+    def capture_summary(_console: Any, _owner: str, results: list[RepoRunResult], **_kwargs: Any) -> None:
+        captured_results.extend(results)
+
+    with (
+        patch("dependency_director.main.get_repositories", AsyncMock(return_value=["org/r1", "org/r2"])),
+        patch("dependency_director.main.run_agent_for_repo", side_effect=fake_run_repo),
+        patch("dependency_director.main.render_run_summary", side_effect=capture_summary),
+        patch("dependency_director.main.time.perf_counter", side_effect=lambda: clock[0]),
+    ):
+        await asyncio.gather(
+            run_agent(
+                "org",
+                concurrency=1,
+                max_attempts=3,
+                settings=make_settings(),
+                sandbox_validated=True,
+            ),
+            advance_clock_once_blocked(),
+        )
+
+    failed = next(r for r in captured_results if r.repo == "org/r2")
+    assert failed.status == "failed"
+    assert failed.duration_seconds == pytest.approx(0.2)
 
 
 @pytest.mark.asyncio
@@ -1079,7 +1133,7 @@ async def test_run_agent_for_repo_returns_structured_results(
             max_attempts=3,
             quiet_no_prs=True,
         )
-    assert res_idle == RepoRunResult(repo="test-owner/idle", status="no_prs")
+    _assert_repo_result_matches(res_idle, RepoRunResult(repo="test-owner/idle", status="no_prs"))
     assert "Open Pull Requests (Initial List)" not in capsys.readouterr().out
 
     # 2. failed when agent.chat raises (preserving partial token spend)
@@ -1096,17 +1150,20 @@ async def test_run_agent_for_repo_returns_structured_results(
         max_attempts=3,
         dry_run=True,
     )
-    assert res_failed == RepoRunResult(
-        repo="test-owner/fail",
-        status="failed",
-        usage=TokenUsage(
-            input_tokens=120,
-            cached_tokens=40,
-            output_tokens=30,
-            thinking_tokens=10,
-            total_tokens=150,
+    _assert_repo_result_matches(
+        res_failed,
+        RepoRunResult(
+            repo="test-owner/fail",
+            status="failed",
+            usage=TokenUsage(
+                input_tokens=120,
+                cached_tokens=40,
+                output_tokens=30,
+                thinking_tokens=10,
+                total_tokens=150,
+            ),
+            error="ReadTimeout",
         ),
-        error="ReadTimeout",
     )
 
     # 3. completed with token counts
@@ -1125,15 +1182,18 @@ async def test_run_agent_for_repo_returns_structured_results(
         max_attempts=3,
         dry_run=True,
     )
-    assert res_ok == RepoRunResult(
-        repo="test-owner/ok",
-        status="completed",
-        usage=TokenUsage(
-            input_tokens=500,
-            cached_tokens=200,
-            output_tokens=150,
-            thinking_tokens=50,
-            total_tokens=650,
+    _assert_repo_result_matches(
+        res_ok,
+        RepoRunResult(
+            repo="test-owner/ok",
+            status="completed",
+            usage=TokenUsage(
+                input_tokens=500,
+                cached_tokens=200,
+                output_tokens=150,
+                thinking_tokens=50,
+                total_tokens=650,
+            ),
         ),
     )
 
@@ -1242,11 +1302,14 @@ async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
             dry_run=False,
         )
 
-    assert result == RepoRunResult(
-        repo="test-owner/green-repo",
-        status="completed",
-        usage=TokenUsage(),
-        pr_counts=PrCounts(merged=len(settings.bots)),
+    _assert_repo_result_matches(
+        result,
+        RepoRunResult(
+            repo="test-owner/green-repo",
+            status="completed",
+            usage=TokenUsage(),
+            pr_counts=PrCounts(merged=len(settings.bots)),
+        ),
     )
     mock_agent_class.assert_not_called()
     mock_prepare.assert_not_awaited()
@@ -1274,11 +1337,14 @@ async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
             dry_run=True,
         )
 
-    assert result == RepoRunResult(
-        repo="test-owner/green-repo",
-        status="completed",
-        usage=TokenUsage(),
-        pr_counts=PrCounts(),
+    _assert_repo_result_matches(
+        result,
+        RepoRunResult(
+            repo="test-owner/green-repo",
+            status="completed",
+            usage=TokenUsage(),
+            pr_counts=PrCounts(),
+        ),
     )
     mock_agent_class.assert_not_called()
     output = capsys.readouterr().out

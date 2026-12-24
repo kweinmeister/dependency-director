@@ -150,11 +150,15 @@ def reset_rich_console(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def reset_logging() -> Generator[None]:
-    """Isolate root and dependency_director logger state across tests."""
+    """Isolate root, dependency_director, httpx, and httpcore logger state across tests."""
     root_logger = logging.getLogger()
     dd_logger = logging.getLogger("dependency_director")
+    httpx_logger = logging.getLogger("httpx")
+    httpcore_logger = logging.getLogger("httpcore")
     saved_root_level = root_logger.level
     saved_dd_level = dd_logger.level
+    saved_httpx_level = httpx_logger.level
+    saved_httpcore_level = httpcore_logger.level
     for handler in list(root_logger.handlers):
         if getattr(handler, "_dd_handler", False):
             root_logger.removeHandler(handler)
@@ -166,6 +170,8 @@ def reset_logging() -> Generator[None]:
                 root_logger.removeHandler(handler)
         root_logger.setLevel(saved_root_level)
         dd_logger.setLevel(saved_dd_level)
+        httpx_logger.setLevel(saved_httpx_level)
+        httpcore_logger.setLevel(saved_httpcore_level)
 
 
 @pytest.fixture(autouse=True)

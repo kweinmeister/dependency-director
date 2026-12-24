@@ -12,13 +12,14 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, SecretStr, S
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from dependency_director.argv import is_git_push_argv
-from dependency_director.schemas import RepoVisibility
+from dependency_director.schemas import LogLevel, RepoVisibility
 
 REPO_VISIBILITY_CHOICES: tuple[str, ...] = get_args(RepoVisibility)
+LOG_LEVEL_CHOICES: tuple[str, ...] = get_args(LogLevel)
 
 
-def _normalize_visibility(value: object) -> object:
-    """Strip and lowercase string visibility values from env vars."""
+def _normalize_choice(value: object) -> object:
+    """Strip and lowercase string enum choices from env vars."""
     return value.strip().lower() if isinstance(value, str) else value
 
 
@@ -243,7 +244,8 @@ class Settings(BaseSettings):
     )
     no_sandbox: bool = False
     srt_settings: str = ""
-    visibility: Annotated[RepoVisibility, BeforeValidator(_normalize_visibility)] = "all"
+    visibility: Annotated[RepoVisibility, BeforeValidator(_normalize_choice)] = "all"
+    log_level: Annotated[LogLevel, BeforeValidator(_normalize_choice)] = "warning"
     command_timeout: int = Field(default=DEFAULT_COMMAND_TIMEOUT, ge=10)
     model: NonEmptyStr = DEFAULT_MODEL
     max_output_lines: int = Field(default=DEFAULT_MAX_OUTPUT_LINES, ge=0)

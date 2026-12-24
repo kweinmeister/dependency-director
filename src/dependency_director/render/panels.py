@@ -1,5 +1,6 @@
 """Rich summary panels for token usage, multi-repo runs, and ``--plan`` reports."""
 
+import math
 from collections.abc import Sequence
 from typing import get_args
 
@@ -12,14 +13,33 @@ from dependency_director.metrics import PrCounts, RepoRunResult, TokenUsage
 from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
 
 
-def build_token_usage_panel(repo: str, usage: TokenUsage) -> Panel:
+def format_duration(seconds: float) -> str:
+    """Format an elapsed duration in seconds into a compact human-readable string."""
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        return "0.0s"
+    if round(seconds, 1) < 60:
+        return f"{seconds:.1f}s"
+    total_seconds = round(seconds)
+    minutes, secs = divmod(total_seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {secs}s"
+    hours, mins = divmod(minutes, 60)
+    return f"{hours}h {mins}m"
+
+
+def build_token_usage_panel(
+    repo: str,
+    usage: TokenUsage,
+    *,
+    duration_seconds: float | None = None,
+) -> Panel:
     """Build a compact, 80-col-safe token usage panel for a single repository run."""
     grid = Table.grid(padding=(0, 2))
     grid.add_column()
     grid.add_column()
     grid.add_row(
         f"Input: {usage.input_tokens:,} (Cached: {usage.cached_tokens:,})",
-        "",
+        f"Duration: {format_duration(duration_seconds)}" if duration_seconds is not None else "",
     )
     grid.add_row(
         f"Output: {usage.output_tokens:,} (Thinking: {usage.thinking_tokens:,})",
@@ -44,6 +64,7 @@ def build_run_summary_panel(
     pr_counts: PrCounts | None = None,
     visibility: RepoVisibility = "all",
     dry_run: bool = False,
+    duration_seconds: float | None = None,
 ) -> Panel:
     """Build an 80-col-safe rollup summary panel for a multi-repo scan."""
     counts = [f"{scanned} scanned", f"{completed} completed"]
@@ -76,6 +97,8 @@ def build_run_summary_panel(
             f"Total: {total_usage.total_tokens:,}"
         ),
     )
+    if duration_seconds is not None:
+        grid.add_row("Duration", format_duration(duration_seconds))
     if incomplete:
         grid.add_row("Incomplete", ", ".join(escape_markup(r) for r in incomplete))
     if failed:
@@ -102,6 +125,7 @@ def render_run_summary(
     *,
     visibility: RepoVisibility = "all",
     dry_run: bool = False,
+    duration_seconds: float | None = None,
 ) -> None:
     """Print a rollup summary panel after a multi-repo scan completes."""
     completed = sum(1 for r in results if r.status == "completed")
@@ -121,6 +145,7 @@ def render_run_summary(
             pr_counts=PrCounts.sum(r.pr_counts for r in results),
             visibility=visibility,
             dry_run=dry_run,
+            duration_seconds=duration_seconds,
         ),
     )
 
@@ -128,7 +153,11 @@ def render_run_summary(
 _PLANNED_ACTION_ORDER: tuple[PlannedAction, ...] = get_args(PlannedAction)
 
 
-def build_plan_summary_panel(report: PlanReport) -> Panel:
+def build_plan_summary_panel(
+    report: PlanReport,
+    *,
+    duration_seconds: float | None = None,
+) -> Panel:
     """Build an 80-col-safe summary panel for a read-only ``--plan`` report."""
     scanned = len(report.repos)
     with_prs = sum(1 for r in report.repos if r.status == "planned")
@@ -151,6 +180,10 @@ def build_plan_summary_panel(report: PlanReport) -> Panel:
         parts = [f"{action_counts[action]} {action}" for action in _PLANNED_ACTION_ORDER if action_counts[action]]
         grid.add_row("Planned PRs", ", ".join(parts))
 
+    effective_duration = duration_seconds if duration_seconds is not None else report.duration_seconds
+    if effective_duration is not None:
+        grid.add_row("Duration", format_duration(effective_duration))
+
     if failed:
         grid.add_row("Failed", ", ".join(escape_markup(r) for r in failed))
 
@@ -162,6 +195,11 @@ def build_plan_summary_panel(report: PlanReport) -> Panel:
     )
 
 
-def render_plan_summary(target_console: Console, report: PlanReport) -> None:
+def render_plan_summary(
+    target_console: Console,
+    report: PlanReport,
+    *,
+    duration_seconds: float | None = None,
+) -> None:
     """Print the rollup summary panel for a read-only ``--plan`` scan."""
-    target_console.print(build_plan_summary_panel(report))
+    target_console.print(build_plan_summary_panel(report, duration_seconds=duration_seconds))

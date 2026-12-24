@@ -31,6 +31,7 @@ from dependency_director.render import (
     build_plan_summary_panel,
     build_run_summary_panel,
     build_token_usage_panel,
+    format_duration,
     format_tool_args,
     format_tool_call,
     format_unified_diff,
@@ -978,12 +979,110 @@ def test_configure_logging_idempotent_stderr_and_repo_context(capsys: pytest.Cap
     assert formatted == "[org/other] raw message"
     assert record.msg == "raw message"
 
+    dd_logger = logging.getLogger("dependency_director")
     httpx_logger = logging.getLogger("httpx")
-    saved_httpx_level = httpx_logger.level
+    httpcore_logger = logging.getLogger("httpcore")
+    configure_logging(level=logging.DEBUG)
+    assert dd_handlers[0].level == logging.DEBUG
+    assert root_logger.level == logging.WARNING
+    assert dd_logger.level == logging.DEBUG
+    assert httpx_logger.level == logging.WARNING
+    assert httpcore_logger.level == logging.WARNING
+
+    configure_logging(level=logging.ERROR)
+    assert dd_handlers[0].level == logging.ERROR
+    assert root_logger.level == logging.WARNING
+    assert dd_logger.level == logging.ERROR
+    assert httpx_logger.level == logging.ERROR
+    assert httpcore_logger.level == logging.ERROR
+
+
+def test_configure_logging_error_level_keeps_sdk_warnings_for_collector(capsys: pytest.CaptureFixture[str]) -> None:
+    """Under --log-level error, root WARNING records stay off stderr yet reach _SdkIssueCollector."""
+    import logging
+
+    from dependency_director.logging_config import configure_logging
+    from dependency_director.main import _SdkIssueCollector
+
+    configure_logging(level=logging.ERROR)
+    collector = _SdkIssueCollector("org/demo")
+    root_logger = logging.getLogger()
+    root_logger.addHandler(collector)
     try:
-        configure_logging(level=logging.DEBUG)
-        assert httpx_logger.level == logging.WARNING
-        configure_logging(level=logging.ERROR)
-        assert httpx_logger.level == logging.ERROR
+        logging.getLogger("google.antigravity.sdk").warning("System step error: loop detected")
     finally:
-        httpx_logger.setLevel(saved_httpx_level)
+        root_logger.removeHandler(collector)
+
+    assert capsys.readouterr().err == ""
+    assert collector.messages == ["System step error: loop detected"]
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (float("nan"), "0.0s"),
+        (float("inf"), "0.0s"),
+        (float("-inf"), "0.0s"),
+        (-1.0, "0.0s"),
+        (0.0, "0.0s"),
+        (0.42, "0.4s"),
+        (12.34, "12.3s"),
+        (59.94, "59.9s"),
+        (59.96, "1m 0s"),
+        (74.2, "1m 14s"),
+        (3599.6, "1h 0m"),
+        (3720.0, "1h 2m"),
+    ],
+)
+def test_format_duration(seconds: float, expected: str) -> None:
+    """Format elapsed seconds across sub-minute, minute, hour, and rounding boundaries."""
+    assert format_duration(seconds) == expected
+
+
+def test_panels_display_duration_only_when_provided_and_fit_80_columns() -> None:
+    """Token Usage, Run Summary, and Plan Summary show Duration only when set and stay <= 80 cols."""
+    usage = TokenUsage(
+        input_tokens=123_456_789,
+        cached_tokens=98_765_432,
+        output_tokens=12_345_678,
+        thinking_tokens=9_876_543,
+        total_tokens=135_802_467,
+    )
+    tok_console = Console(width=80, record=True, no_color=True, highlight=False)
+    tok_console.print(build_token_usage_panel("kweinmeister/narrative-analyzer", usage, duration_seconds=45_240.0))
+    tok_out = tok_console.export_text()
+    assert "Duration: 12h 34m" in tok_out
+    assert len([line for line in tok_out.splitlines() if line.startswith("│")]) == 2
+    assert all(len(line) <= 80 for line in tok_out.splitlines())
+
+    run_console = Console(width=80, record=True, no_color=True, highlight=False)
+    render_run_summary(
+        run_console,
+        "org",
+        [RepoRunResult(repo="org/a", status="completed", usage=usage)],
+        duration_seconds=12.3,
+    )
+    run_out = run_console.export_text()
+    assert "Duration" in run_out
+    assert "12.3s" in run_out
+    assert all(len(line) <= 80 for line in run_out.splitlines())
+
+    run_no_dur = Console(width=80, record=True, no_color=True, highlight=False)
+    render_run_summary(run_no_dur, "org", [RepoRunResult(repo="org/a", status="completed")])
+    assert "Duration" not in run_no_dur.export_text()
+
+    report_with_dur = PlanReport(target="org", duration_seconds=0.4)
+    plan_console = Console(width=80, record=True, no_color=True, highlight=False)
+    render_plan_summary(plan_console, report_with_dur)
+    plan_out = plan_console.export_text()
+    assert "Duration" in plan_out
+    assert "0.4s" in plan_out
+    assert all(len(line) <= 80 for line in plan_out.splitlines())
+
+    plan_override = Console(width=80, record=True, no_color=True, highlight=False)
+    render_plan_summary(plan_override, report_with_dur, duration_seconds=3720.0)
+    assert "1h 2m" in plan_override.export_text()
+
+    plan_no_dur = Console(width=80, record=True, no_color=True, highlight=False)
+    render_plan_summary(plan_no_dur, PlanReport(target="org"))
+    assert "Duration" not in plan_no_dur.export_text()

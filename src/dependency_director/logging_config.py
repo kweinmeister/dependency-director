@@ -25,7 +25,8 @@ class _RepoContextFormatter(logging.Formatter):
 def configure_logging(level: int = logging.WARNING) -> None:
     """Idempotently attach a stderr RichHandler with repo context correlation."""
     root_logger = logging.getLogger()
-    if not any(getattr(handler, _DD_HANDLER_ATTR, False) for handler in root_logger.handlers):
+    handler = next((h for h in root_logger.handlers if getattr(h, _DD_HANDLER_ATTR, False)), None)
+    if handler is None:
         from rich.logging import RichHandler
 
         handler = RichHandler(
@@ -37,6 +38,11 @@ def configure_logging(level: int = logging.WARNING) -> None:
         handler.setFormatter(_RepoContextFormatter("%(message)s"))
         setattr(handler, _DD_HANDLER_ATTR, True)
         root_logger.addHandler(handler)
-    root_logger.setLevel(level)
+    # Filter stderr output on the handler rather than raising root_logger above
+    # WARNING, so SDK warning records still reach _SdkIssueCollector even under
+    # --log-level error while third-party INFO/DEBUG noise stays suppressed.
+    handler.setLevel(level)
+    root_logger.setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(max(level, logging.WARNING))
+    logging.getLogger("httpcore").setLevel(max(level, logging.WARNING))
     logging.getLogger("dependency_director").setLevel(level)

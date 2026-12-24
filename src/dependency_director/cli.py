@@ -1,20 +1,71 @@
 """Command-line entrypoint for dependency-director."""
 
 import asyncio
+import contextlib
+import logging
+import os
 import sys
+import tempfile
 from collections.abc import Coroutine
+from pathlib import Path
 from typing import Any, TypedDict
 
 import click
 from pydantic import ValidationError
+from rich.console import Console
 
 from dependency_director import main
 from dependency_director import plan as plan_mod
-from dependency_director.config import DEFAULT_MODEL, REPO_VISIBILITY_CHOICES, Settings, format_validation_error
+from dependency_director.config import (
+    DEFAULT_MODEL,
+    LOG_LEVEL_CHOICES,
+    REPO_VISIBILITY_CHOICES,
+    Settings,
+    format_validation_error,
+)
 from dependency_director.logging_config import configure_logging
-from dependency_director.render import emit_line, err_console
-from dependency_director.schemas import PlanReport, RepoVisibility
+from dependency_director.render import console, emit_line, err_console, format_error
+from dependency_director.schemas import LogLevel, PlanReport, RepoVisibility
 from dependency_director.target import require_github_token_for_visibility, resolve_target
+
+
+def _resolve_log_level(level_name: str) -> int:
+    """Resolve a case-insensitive log level name to its logging integer value."""
+    return logging.getLevelNamesMapping()[level_name.upper()]
+
+
+def _write_plan_report(report: PlanReport, output: str) -> None:
+    """Write a serialized PlanReport to stdout ('-') or atomically to a UTF-8 file path."""
+    payload = report.model_dump_json(indent=2)
+    if output == "-":
+        click.echo(payload)
+        return
+    path = Path(output)
+    tmp_path: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(f"{payload}\n")
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        emit_line(
+            err_console,
+            f"❌ Failed to write plan report to {output}: {format_error(exc)}",
+            style="bold red",
+        )
+        sys.exit(1)
+    emit_line(console, f"📝 Wrote plan report to {output}", style="cyan")
 
 
 def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -28,6 +79,13 @@ def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
             style="bold yellow",
         )
         sys.exit(130)
+
+
+class _RunPlanKwargs(TypedDict, total=False):
+    verify_all: bool
+    visibility: RepoVisibility | None
+    settings: Settings
+    console: Console
 
 
 class _RunAgentKwargs(TypedDict, total=False):
@@ -130,6 +188,19 @@ class _RunAgentKwargs(TypedDict, total=False):
     default=None,
     help="Filter repositories by visibility (defaults to DEPDIRECTOR_VISIBILITY or all).",
 )
+@click.option(
+    "--log-level",
+    type=click.Choice(LOG_LEVEL_CHOICES, case_sensitive=False),
+    default=None,
+    help="Set logging verbosity (defaults to DEPDIRECTOR_LOG_LEVEL or warning).",
+)
+@click.option(
+    "--output",
+    "-o",
+    type=str,
+    default=None,
+    help="Write --plan JSON report to PATH (or '-' for stdout).",
+)
 def cli(
     target: str | None,
     concurrency: int | None,
@@ -146,13 +217,22 @@ def cli(
     no_sandbox: bool,
     model: str | None = None,
     visibility: RepoVisibility | None = None,
+    log_level: LogLevel | None = None,
+    output: str | None = None,
 ) -> None:
     """dependency-director: Autonomous dependency triage and patching agent.
 
     TARGET is a GitHub user/org (scan all repos) or owner/repo (scan one repo).
     If omitted, uses DEPDIRECTOR_OWNER from env.
     """
-    configure_logging()
+    configure_logging(level=_resolve_log_level(log_level) if log_level is not None else logging.WARNING)
+    if output is not None:
+        if not plan:
+            msg = "--output is only supported with --plan."
+            raise click.UsageError(msg)
+        if not output.strip():
+            msg = "--output path must not be empty."
+            raise click.UsageError(msg)
     resolved = resolve_target(target, None) if target is not None else None
     if plan:
         try:
@@ -160,26 +240,38 @@ def cli(
         except ValidationError as exc:
             emit_line(err_console, format_validation_error(exc), style="bold red")
             sys.exit(1)
+        if log_level is None:
+            configure_logging(level=_resolve_log_level(settings.log_level))
         owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
         effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
         require_github_token_for_visibility(settings.github_token.get_secret_value(), effective_visibility)
-        main.print_banner()
+        if output != "-":
+            main.print_banner()
         concurrency_val = concurrency if concurrency is not None else settings.concurrency
+        plan_kwargs: _RunPlanKwargs = {
+            "verify_all": verify_all,
+            "visibility": visibility,
+            "settings": settings,
+        }
+        if output == "-":
+            plan_kwargs["console"] = Console(quiet=True)
         report = _run_async(
             plan_mod.run_plan(
                 owner,
                 concurrency_val,
                 repo,
-                verify_all=verify_all,
-                visibility=visibility,
-                settings=settings,
+                **plan_kwargs,
             ),
         )
+        if output is not None:
+            _write_plan_report(report, output)
         if isinstance(report, PlanReport) and any(r.status == "failed" for r in report.repos):
             sys.exit(1)
         return
 
     settings = main.load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
+    if log_level is None:
+        configure_logging(level=_resolve_log_level(settings.log_level))
     owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
     effective_visibility = visibility if visibility is not None else settings.visibility
     main.check_api_keys(settings)

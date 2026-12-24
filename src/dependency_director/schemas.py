@@ -67,6 +67,7 @@ DefaultBranchStr = Annotated[str, BeforeValidator(_default_main_if_blank)]
 RepoVisibility = Literal["all", "public", "private", "internal"]
 CiStatus = Literal["GREEN", "RED", "PENDING", "NONE"]
 MergeStatus = Literal["CLEAN", "CONFLICT", "BEHIND", "BLOCKED", "UNKNOWN"]
+LogLevel = Literal["debug", "info", "warning", "error"]
 
 
 class _Inbound(BaseModel):
@@ -437,6 +438,7 @@ class RepoPlan(_Outbound):
     status: Literal["planned", "no_prs", "failed"]
     prs: list[PlannedPr] = Field(default_factory=list)
     error: str = ""
+    duration_seconds: float | None = None
 
 
 class PlanReport(_Outbound):
@@ -445,6 +447,7 @@ class PlanReport(_Outbound):
     target: str
     visibility: RepoVisibility = "all"
     repos: list[RepoPlan] = Field(default_factory=list)
+    duration_seconds: float | None = None
 
 
 class DiffSection(_Outbound):

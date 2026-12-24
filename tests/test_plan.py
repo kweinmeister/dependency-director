@@ -136,6 +136,7 @@ async def test_plan_repo_no_bot_prs_quiet_vs_verbose(capsys: pytest.CaptureFixtu
     quiet = await plan_repo("owner/repo", client, DEFAULT_BOTS, quiet_no_prs=True)
     assert quiet.status == "no_prs"
     assert quiet.prs == []
+    assert quiet.duration_seconds is not None and quiet.duration_seconds >= 0.0
     assert capsys.readouterr().out == ""
 
     verbose = await plan_repo("owner/repo", client, DEFAULT_BOTS, quiet_no_prs=False)
@@ -171,6 +172,7 @@ async def test_plan_repo_classifies_mixed_prs(capsys: pytest.CaptureFixture[str]
         )
 
     assert repo_plan.status == "planned"
+    assert repo_plan.duration_seconds is not None and repo_plan.duration_seconds >= 0.0
     assert [p.number for p in repo_plan.prs] == [1, 2, 3, 4, 5]
     assert [p.action for p in repo_plan.prs] == ["merge", "fix", "rebase", "wait", "blocked"]
     assert "plan · 0 LLM tokens" in recording_console.export_text()
@@ -329,10 +331,13 @@ async def test_run_plan_single_repo_handles_plan_repo_error(
     assert len(report.repos) == 1
     assert report.repos[0].status == "failed"
     assert report.repos[0].error == "RuntimeError: rate limited"
+    assert report.repos[0].duration_seconds is not None and report.repos[0].duration_seconds >= 0.0
+    assert report.duration_seconds is not None and report.duration_seconds >= 0.0
     assert "❌ Failed planning repository: owner/repo: RuntimeError: rate limited" in capsys.readouterr().out
     rendered = recording_console.export_text()
     assert "Plan Summary — owner/repo" in rendered
     assert "1 scanned, 0 with PRs, 0 idle, 1 failed" in rendered
+    assert "Duration" in rendered
     assert "Failed" in rendered
     client.close.assert_awaited_once()
 
@@ -385,6 +390,8 @@ async def test_run_plan_owner_scan_isolates_errors_and_honors_override(
     client.get_repositories.assert_awaited_once_with("org", visibility="private")
     client.close.assert_awaited_once()
     assert [r.status for r in report.repos] == ["planned", "no_prs", "failed"]
+    assert all(r.duration_seconds is not None and r.duration_seconds >= 0.0 for r in report.repos)
+    assert report.duration_seconds is not None and report.duration_seconds >= 0.0
     stdout = capsys.readouterr().out
     assert "Fetching private repositories for owner 'org'" in stdout
     assert "⏭ [2/3] org/idle — no open bot PRs" in stdout
@@ -393,6 +400,7 @@ async def test_run_plan_owner_scan_isolates_errors_and_honors_override(
     assert "Plan Summary — org (private)" in rendered
     assert "3 scanned, 1 with PRs, 1 idle, 1 failed" in rendered
     assert "1 fix" in rendered
+    assert "Duration" in rendered
 
 
 @pytest.mark.asyncio
@@ -444,3 +452,50 @@ async def test_plan_repo_resets_current_repo_context() -> None:
     assert current_repo.get() == ""
     await plan_repo("owner/repo", client, DEFAULT_BOTS, quiet_no_prs=True)
     assert current_repo.get() == ""
+
+
+@pytest.mark.asyncio
+async def test_run_plan_failed_worker_duration_excludes_semaphore_wait() -> None:
+    """A queued repo that fails after acquiring the semaphore must not include wait time."""
+    import asyncio
+
+    clock = [10.0]
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+    client = _make_mock_client()
+    client.get_repositories = AsyncMock(return_value=["org/r1", "org/r2"])
+
+    async def fake_plan_repo(repo: str, *_args: object, **_kwargs: object) -> object:
+        from dependency_director.schemas import RepoPlan
+
+        if repo.endswith("/r1"):
+            entered_first.set()
+            await release_first.wait()
+            return RepoPlan(repo=repo, status="no_prs", duration_seconds=50.0)
+        clock[0] += 0.25
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    async def advance_clock_once_blocked() -> None:
+        await entered_first.wait()
+        clock[0] = 60.0
+        release_first.set()
+
+    with (
+        patch("dependency_director.plan.GitHubClient", return_value=client),
+        patch("dependency_director.plan.plan_repo", side_effect=fake_plan_repo),
+        patch("dependency_director.plan.time.perf_counter", side_effect=lambda: clock[0]),
+    ):
+        report, _ = await asyncio.gather(
+            run_plan(
+                "org",
+                concurrency=1,
+                settings=make_settings(gemini_api_key=""),
+                console=Console(quiet=True),
+            ),
+            advance_clock_once_blocked(),
+        )
+
+    failed = next(r for r in report.repos if r.repo == "org/r2")
+    assert failed.status == "failed"
+    assert failed.duration_seconds == pytest.approx(0.25)
