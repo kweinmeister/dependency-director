@@ -2088,3 +2088,119 @@ async def test_discover_open_bot_prs_returns_named_records_and_excludes_semaphor
     assert r2.bot_prs == []
     assert r2.error is None
     assert r2.duration_seconds == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_run_agent_isolates_discovery_error_and_reports_in_summary(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A discovery exception on one repo is isolated while sibling repos succeed and summary records it as failed."""
+    from dependency_director.schemas import PullRequest
+
+    pr_ok = PullRequest.model_validate(
+        {
+            "number": 5,
+            "title": "bump deps",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client = MagicMock(spec=GitHubClient)
+
+    async def list_prs_side_effect(_owner: str, repo_name: str) -> list[PullRequest]:
+        if repo_name == "ok-repo":
+            return [pr_ok]
+        if repo_name == "broken-repo":
+            msg = "403 forbidden"
+            raise RuntimeError(msg)
+        return []
+
+    mock_client.list_open_prs = AsyncMock(side_effect=list_prs_side_effect)
+    mock_client.close = AsyncMock()
+    settings = make_settings(github_token=github_token, gemini_api_key="")
+
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        patch(
+            "dependency_director.main.get_repositories",
+            new_callable=AsyncMock,
+            return_value=["test-owner/ok-repo", "test-owner/broken-repo", "test-owner/idle-repo"],
+        ),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", new_callable=AsyncMock, return_value=[]),
+    ):
+        results = await run_agent(
+            "test-owner",
+            concurrency=1,
+            max_attempts=3,
+            settings=settings,
+            sandbox_validated=True,
+        )
+
+    assert [r.status for r in results] == ["completed", "failed", "no_prs"]
+    assert results[1].error == "RuntimeError: 403 forbidden"
+    output = capsys.readouterr().out
+    assert "❌ Error scanning repository test-owner/broken-repo: RuntimeError: 403 forbidden" in output
+    assert "3 scanned, 1 completed, 1 idle, 1 failed" in output
+    assert "test-owner/broken-repo" in output
+    assert "(fast path only)" not in output
+
+
+@pytest.mark.asyncio
+async def test_run_agent_concurrent_lazy_srt_failure_probes_and_reports_once(
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Under concurrency > 1, lazy srt validation probes and prints its diagnostic error only once."""
+    from dependency_director.schemas import PullRequest
+
+    both_ready = asyncio.Barrier(2)
+
+    async def synchronized_fast_path(
+        _owner: str,
+        _repo: str,
+        bot_prs: list[PullRequest],
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> list[PullRequest]:
+        await both_ready.wait()
+        return list(bot_prs)
+
+    pr_red = PullRequest.model_validate(
+        {
+            "number": 9,
+            "title": "red bump",
+            "user": {"login": "dependabot[bot]"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.list_open_prs = AsyncMock(return_value=[pr_red])
+    mock_client.close = AsyncMock()
+    settings = make_settings(github_token=github_token, gemini_api_key="placeholder-key")
+
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        patch(
+            "dependency_director.main.get_repositories",
+            new_callable=AsyncMock,
+            return_value=["test-owner/red-a", "test-owner/red-b"],
+        ),
+        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=synchronized_fast_path),
+        patch("dependency_director.main.is_srt_available", return_value=False) as mock_srt,
+        patch("shutil.which", return_value=None),
+    ):
+        results = await run_agent(
+            "test-owner",
+            concurrency=2,
+            max_attempts=3,
+            settings=settings,
+            sandbox_validated=True,
+        )
+
+    assert [r.status for r in results] == ["failed", "failed"]
+    assert all("sandbox-runtime (srt) is not available" in r.error for r in results)
+    mock_srt.assert_called_once()
+    captured = capsys.readouterr()
+    assert captured.err.count("sandbox-runtime (srt) is not available") == 1
+    assert "2 scanned, 0 completed, 0 idle, 2 failed" in captured.out
