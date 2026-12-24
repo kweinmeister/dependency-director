@@ -138,7 +138,7 @@ class _GroupedCommand(click.Command):
             record = param.get_help_record(ctx)
             if record is None:
                 continue
-            entry = (id(param), record)
+            entry = (len(all_entries), record)
             all_entries.append(entry)
             for opt in param.opts:
                 entries_by_flag[opt] = entry
@@ -155,7 +155,7 @@ class _GroupedCommand(click.Command):
                 with formatter.section(section_name):
                     formatter.write_dl(rows)
 
-        ungrouped = [record for param_id, record in all_entries if param_id not in placed]
+        ungrouped = [record for entry_idx, record in all_entries if entry_idx not in placed]
         if ungrouped:
             with formatter.section("Options"):
                 formatter.write_dl(ungrouped)

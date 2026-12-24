@@ -1554,32 +1554,33 @@ def test_cli_help_groups_and_orders_options() -> None:
     assert result.exit_code == 0
     output = result.stdout
 
-    headers = ["\nRun:\n", "\nPull requests:\n", "\nAgent:\n", "\nGeneral:\n"]
-    positions = [output.index(h) for h in headers]
-    assert positions == sorted(positions)
     assert "\nOptions:\n" not in output
 
-    expected_flag_order = [
-        "--plan",
-        "-o, --output",
-        "-d, --dry-run",
-        "--visibility",
-        "-c, --concurrency",
-        "-a, --auto-merge",
-        "-v, --verify-all",
-        "--standalone-fix",
-        "--fix-base",
-        "-w, --review-wait",
-        "--model",
-        "-H, --hint",
-        "-m, --max-attempts",
-        "--no-sandbox",
-        "--log-level",
-        "--version",
-        "-h, --help",
+    expected_markers = [
+        "\nRun:\n",
+        "  --plan",
+        "  -o, --output",
+        "  -d, --dry-run",
+        "  --visibility",
+        "  -c, --concurrency",
+        "\nPull requests:\n",
+        "  -a, --auto-merge",
+        "  -v, --verify-all",
+        "  --standalone-fix",
+        "  --fix-base",
+        "  -w, --review-wait",
+        "\nAgent:\n",
+        "  --model",
+        "  -H, --hint",
+        "  -m, --max-attempts",
+        "  --no-sandbox",
+        "\nGeneral:\n",
+        "  --log-level",
+        "  --version",
+        "  -h, --help",
     ]
-    flag_positions = [output.index(f"  {flag}") for flag in expected_flag_order]
-    assert flag_positions == sorted(flag_positions)
+    positions = [output.index(marker) for marker in expected_markers]
+    assert positions == sorted(positions)
     assert "private and org-internal require GITHUB_TOKEN" in " ".join(output.split())
 
 
