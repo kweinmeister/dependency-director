@@ -51,6 +51,14 @@ def strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text)
 
 
+def safe_https_url(url: str) -> str:
+    """Return a sanitized ``https://`` URL safe for OSC-8 terminal links, or ``''``."""
+    cleaned = url.strip()
+    if not cleaned.startswith("https://") or any(ch.isspace() or not ch.isprintable() for ch in cleaned):
+        return ""
+    return cleaned
+
+
 def emit_line(target_console: Console, message: str, *, style: str | None = None) -> None:
     """Print untrusted or dynamic text literally without markup, emoji, highlight, or hard wrapping.
 

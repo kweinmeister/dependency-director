@@ -10,6 +10,7 @@ from dependency_director.render.base import (
     render_banner,
     render_no_open_prs,
     render_repo_header,
+    safe_https_url,
     status_spinner,
     strip_ansi,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "render_repo_header",
     "render_run_summary",
     "render_tool_call",
+    "safe_https_url",
     "split_policy_denial",
     "status_spinner",
     "strip_ansi",

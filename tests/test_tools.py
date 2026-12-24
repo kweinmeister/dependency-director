@@ -248,7 +248,8 @@ async def test_github_client_list_issue_comments_paginates(github_token: str) ->
     ]
     client, transport = make_client_with_responses(responses, token=github_token)
     try:
-        comments = await client.list_issue_comments("owner", "repo", 42)
+        with patch("dependency_director.github_client._LIST_PAGE_SIZE", 1):
+            comments = await client.list_issue_comments("owner", "repo", 42)
     finally:
         await client.close()
 
@@ -256,6 +257,39 @@ async def test_github_client_list_issue_comments_paginates(github_token: str) ->
     requests = [call.args[0] for call in transport.handle_async_request.call_args_list]
     assert all(req.url.path == "/repos/owner/repo/issues/42/comments" for req in requests)
     assert [req.url.params["page"] for req in requests] == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_github_client_pagination_stops_early_on_partial_page(github_token: str) -> None:
+    """Both _list_paginated and get_repositories stop without requesting a trailing empty page."""
+    client, transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json=[{"id": 1, "state": "APPROVED"}]),
+        ],
+        token=github_token,
+    )
+    try:
+        reviews = await client.get_pr_reviews("owner", "repo", 42)
+    finally:
+        await client.close()
+
+    assert len(reviews) == 1
+    assert transport.handle_async_request.await_count == 1
+
+    repo_client, repo_transport = make_client_with_responses(
+        [
+            httpx_mod.Response(200, json={"login": "owner"}),
+            httpx_mod.Response(200, json=[{"name": "r1", "fork": False}, {"name": "r2", "fork": False}]),
+        ],
+        token=github_token,
+    )
+    try:
+        repos = await repo_client.get_repositories("owner")
+    finally:
+        await repo_client.close()
+
+    assert repos == ["owner/r1", "owner/r2"]
+    assert repo_transport.handle_async_request.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -605,7 +639,8 @@ async def test_github_client_get_pr_reviews_paginates(github_token: str) -> None
     ]
     client, transport = make_client_with_responses(responses, token=github_token)
     try:
-        reviews = await client.get_pr_reviews("owner", "repo", 42)
+        with patch("dependency_director.github_client._LIST_PAGE_SIZE", 1):
+            reviews = await client.get_pr_reviews("owner", "repo", 42)
     finally:
         await client.close()
 
@@ -846,7 +881,6 @@ async def test_repository_listing_retries_a_rate_limited_page(github_token: str)
             httpx_mod.Response(200, json={"login": "somebody-else"}),
             httpx_mod.Response(429, headers={"Retry-After": "3"}),
             httpx_mod.Response(200, json=[{"name": "repo-a"}]),
-            httpx_mod.Response(200, json=[]),
         ],
         token=github_token,
     )
@@ -855,7 +889,7 @@ async def test_repository_listing_retries_a_rate_limited_page(github_token: str)
 
     assert repos == ["owner/repo-a"]
     mock_sleep.assert_awaited_once_with(3.0)
-    assert transport.handle_async_request.await_count == 4
+    assert transport.handle_async_request.await_count == 3
     await client.close()
 
 
@@ -986,7 +1020,8 @@ async def test_github_client_org_repositories_pagination_uses_type_sources(githu
         token=github_token,
     )
     try:
-        repos = await client.get_repositories("my-org")
+        with patch("dependency_director.github_client._LIST_PAGE_SIZE", 1):
+            repos = await client.get_repositories("my-org")
     finally:
         await client.close()
 
@@ -1006,7 +1041,6 @@ async def test_github_client_owner_named_orgs_uses_type_owner(github_token: str)
             httpx_mod.Response(200, json={"login": "someone-else"}),
             httpx_mod.Response(404, json={"message": "Not Found"}),
             httpx_mod.Response(200, json=[{"name": "repo-1", "fork": False}]),
-            httpx_mod.Response(200, json=[]),
         ],
         token=github_token,
     )
@@ -1020,7 +1054,6 @@ async def test_github_client_owner_named_orgs_uses_type_owner(github_token: str)
     assert [req.url.path for req in requests] == [
         "/user",
         "/orgs/orgs/repos",
-        "/users/orgs/repos",
         "/users/orgs/repos",
     ]
     user_requests = [req for req in requests if req.url.path == "/users/orgs/repos"]
@@ -1909,6 +1942,7 @@ async def test_get_pr_diff_handles_empty_diff(
         "main",
         "metrics",
         "plan",
+        "prereqs",
         "render",
         "render.base",
         "render.diff",

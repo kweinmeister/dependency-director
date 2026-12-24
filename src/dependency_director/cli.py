@@ -342,12 +342,18 @@ def cli(
             sys.exit(1)
         return
 
-    settings = main.load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
+    eager_agent_checks = verify_all or bool(hint)
+    settings = main.load_and_validate_settings(
+        verify_all=verify_all,
+        no_sandbox=no_sandbox,
+        check_runtime=eager_agent_checks,
+    )
     if log_level is None:
         configure_logging(level=_resolve_log_level(settings.log_level))
     owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
     effective_visibility = visibility if visibility is not None else settings.visibility
-    main.check_api_keys(settings)
+    if eager_agent_checks:
+        main.check_api_keys(settings)
     require_github_token_for_visibility(settings.github_token.get_secret_value(), effective_visibility)
     main.print_banner()
 

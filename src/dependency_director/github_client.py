@@ -32,6 +32,7 @@ from dependency_director.schemas import (
 logger = logging.getLogger(__name__)
 OWNER_RE = re.compile(r"^[a-zA-Z0-9-]{1,39}$")
 REPO_RE = re.compile(r"^[a-zA-Z0-9._-]{1,100}$")
+_LIST_PAGE_SIZE = 100
 
 
 class GitHubClientError(Exception):
@@ -355,7 +356,7 @@ class GitHubClient:
     ) -> AsyncGenerator[dict[str, Any]]:
         page = 1
         req_params = dict(params or {})
-        req_params["per_page"] = 100
+        req_params["per_page"] = _LIST_PAGE_SIZE
         while True:
             req_params["page"] = page
             response = await self._get(path, owner, repo, params=req_params)
@@ -367,6 +368,8 @@ class GitHubClient:
                 break
             for item in data:
                 yield item
+            if len(data) < _LIST_PAGE_SIZE:
+                break
             page += 1
 
     async def get_pr_author(self, owner: str, repo: str, pr_number: int) -> str:
@@ -854,6 +857,8 @@ class GitHubClient:
                 and not (repo.fork or repo.archived or repo.disabled)
                 and repo.matches_visibility(visibility)
             )
+            if len(repos_data) < _LIST_PAGE_SIZE:
+                break
             page += 1
 
         return repos

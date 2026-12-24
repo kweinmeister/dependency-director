@@ -50,3 +50,36 @@ def configure_logging(level: int = logging.WARNING) -> None:
     logging.getLogger("httpx").setLevel(max(level, logging.WARNING))
     logging.getLogger("httpcore").setLevel(max(level, logging.WARNING))
     logging.getLogger("dependency_director").setLevel(level)
+
+
+class _SdkIssueCollector(logging.Handler):
+    """Collect warning-or-worse log records emitted by anything but us.
+
+    The SDK reports some terminal conditions by logging rather than raising or
+    yielding a chunk — a loop detected in the model's output arrives as
+    'System step error (HTTP 0): ...' on the root logger. The turn then ends
+    quietly with truncated output, and the caller has no way to tell it apart
+    from a clean run.
+
+    The root logger is process-wide, so with concurrency > 1 several collectors
+    are attached at once. Each keeps only the records raised while its own
+    repository was the one in context.
+    """
+
+    def __init__(self, repo: str) -> None:
+        """Collect at WARNING and above, for one repository's run."""
+        super().__init__(level=logging.WARNING)
+        self.repo = repo
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Record the message unless we logged it or another repo caused it."""
+        if record.name.startswith("dependency_director"):
+            return
+        emitting_repo = current_repo.get()
+        # A record from a thread or callback that never inherited the context
+        # reaches every collector. Duplicating a warning is better than
+        # dropping one, which is the failure this handler exists to prevent.
+        if emitting_repo and emitting_repo != self.repo:
+            return
+        self.messages.append(record.getMessage())

@@ -4,7 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from pathlib import PurePosixPath
 from typing import NamedTuple
@@ -119,13 +119,22 @@ class AgentTools(NamedTuple):
 MERGE_405_MARKER = "(GitHub 405"
 
 
-def _make_merge_bot_pr(client: GitHubClient, bots: Sequence[BotConfig], *, dry_run: bool) -> ToolFn:
+def _make_merge_bot_pr(
+    client: GitHubClient,
+    bots: Sequence[BotConfig],
+    *,
+    dry_run: bool,
+    verified_authors: Mapping[int, str] | None = None,
+) -> ToolFn:
     async def merge_bot_pr(owner: str, repo: str, pr_number: int) -> str:
         """Merge a pull request authored by a configured bot.
 
         Uses squash-and-merge.
         """
-        author = await client.get_pr_author(owner, repo, pr_number)
+        if verified_authors is not None and pr_number in verified_authors:
+            author = verified_authors[pr_number]
+        else:
+            author = await client.get_pr_author(owner, repo, pr_number)
         _check_bot_author(author, bots)
 
         if dry_run:
@@ -189,7 +198,13 @@ def _has_pending_rebase_comment(
     return any(c.body.strip() == target and c.created_at >= latest_commit_at for c in comments)
 
 
-def _make_rebase_bot_pr(client: GitHubClient, bots: Sequence[BotConfig], *, dry_run: bool) -> ToolFn:
+def _make_rebase_bot_pr(
+    client: GitHubClient,
+    bots: Sequence[BotConfig],
+    *,
+    dry_run: bool,
+    verified_authors: Mapping[int, str] | None = None,
+) -> ToolFn:
     async def rebase_bot_pr(owner: str, repo: str, pr_number: int) -> str:
         """Post a rebase comment on a pull request.
 
@@ -199,7 +214,10 @@ def _make_rebase_bot_pr(client: GitHubClient, bots: Sequence[BotConfig], *, dry_
         comment if the same rebase command was already posted after the PR's
         latest commit.
         """
-        author = await client.get_pr_author(owner, repo, pr_number)
+        if verified_authors is not None and pr_number in verified_authors:
+            author = verified_authors[pr_number]
+        else:
+            author = await client.get_pr_author(owner, repo, pr_number)
         bot = _check_bot_author(author, bots)
 
         parsed_commits = [
