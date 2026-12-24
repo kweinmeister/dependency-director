@@ -401,6 +401,79 @@ async def test_fast_path_mixed_green_and_red_prechecks_shared_base_before_merge(
 
 
 @pytest.mark.asyncio
+async def test_fast_path_mixed_green_and_red_disjoint_bases_skips_base_precheck() -> None:
+    """Do not pre-check base branches when GREEN and RED PRs target different base_refs."""
+    pr_green = PullRequest.model_validate(
+        {
+            "number": 1,
+            "title": "bump pkg-1",
+            "user": {"login": "dependabot[bot]"},
+            "created_at": "2026-06-01T00:00:00Z",
+            "base": {"ref": "main"},
+            "head": {"ref": "dependabot/pkg-1", "sha": "sha-1"},
+        },
+    )
+    pr_red = PullRequest.model_validate(
+        {
+            "number": 2,
+            "title": "bump pkg-2",
+            "user": {"login": "dependabot[bot]"},
+            "created_at": "2026-06-02T00:00:00Z",
+            "base": {"ref": "release"},
+            "head": {"ref": "dependabot/pkg-2", "sha": "sha-2"},
+        },
+    )
+    client = _make_mock_client()
+    mock_branch_ci = AsyncMock()
+    red_status = _pr_status(2, ci_status="RED", merge_status="CLEAN").model_copy(update={"base_ref": "release"})
+    mock_check_ci = AsyncMock(side_effect=[_pr_status(1, ci_status="GREEN", merge_status="CLEAN"), red_status])
+
+    with patch("dependency_director.fast_path._check_ci", mock_check_ci):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            [pr_green, pr_red],
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            get_branch_ci_status=mock_branch_ci,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    mock_branch_ci.assert_not_awaited()
+    client.merge_pr.assert_awaited_once_with("owner", "repo", 1)
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mixed_green_and_red_dry_run_skips_base_precheck() -> None:
+    """In dry-run mode, no real merge advances base_ref, so base CI pre-check is skipped."""
+    prs = [_make_pr(1), _make_pr(2)]
+    client = _make_mock_client()
+    mock_branch_ci = AsyncMock()
+    mock_check_ci = AsyncMock(
+        side_effect=[
+            _pr_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status(2, ci_status="RED", merge_status="CLEAN"),
+        ],
+    )
+
+    with patch("dependency_director.fast_path._check_ci", mock_check_ci):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=True,
+            get_branch_ci_status=mock_branch_ci,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    mock_branch_ci.assert_not_awaited()
+    client.merge_pr.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_fast_path_mixed_precheck_transient_error_hands_all_prs_to_agent() -> None:
     """If pre-checking a shared RED base fails transiently, hand all PRs untouched to the agent."""
     prs = [_make_pr(1), _make_pr(2)]

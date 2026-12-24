@@ -13,7 +13,7 @@ from dependency_director.render.base import prefixed_line, strip_ansi
 
 MAX_ARGS_DISPLAY_LEN = 80
 _MAX_ENV_VALUE_DISPLAY_LEN: Final[int] = 24
-_SHELL_TOKEN_RE = re.compile(r"""(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"'])+""")
+_SHELL_TOKEN_RE = re.compile(r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|[^\s"'])+""")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 

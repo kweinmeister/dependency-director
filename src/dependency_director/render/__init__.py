@@ -27,7 +27,6 @@ from dependency_director.render.panels import (
     render_run_summary,
 )
 from dependency_director.render.stream import (
-    preserve_status_line_breaks,
     render_cleaned_text,
     render_policy_denial,
     split_policy_denial,
@@ -56,7 +55,6 @@ __all__ = [
     "format_tool_args",
     "format_tool_call",
     "format_unified_diff",
-    "preserve_status_line_breaks",
     "render_banner",
     "render_cleaned_text",
     "render_diff_preview",

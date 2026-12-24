@@ -28,27 +28,6 @@ _WORKSPACE_DENIAL_RE = re.compile(
 _FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(file://[^)]+\)")
 
 
-def preserve_status_line_breaks(text: str) -> str:
-    """End each status log line with a markdown hard break so it keeps its own line.
-
-    Markdown reads a lone newline as a soft break, so the agent's per-PR
-    outcomes ('⚠ #51 not fixed: ...') arrive as one run-on paragraph. Two
-    trailing spaces make the break hard without touching prose, tables, or the
-    contents of a fenced block, where trailing whitespace would be content.
-    """
-    lines = text.split("\n")
-    in_fence = False
-    for index, line in enumerate(lines[:-1]):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence or not stripped.startswith(STATUS_GLYPHS) or line.endswith("  "):
-            continue
-        lines[index] = line + "  "
-    return "\n".join(lines)
-
-
 def strip_ephemeral_file_links(text: str) -> str:
     """Replace ``[label](file://...)`` links with inline code outside code fences.
 

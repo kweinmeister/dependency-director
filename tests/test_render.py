@@ -43,7 +43,6 @@ from dependency_director.render import (
     format_tool_args,
     format_tool_call,
     format_unified_diff,
-    preserve_status_line_breaks,
     render_diff_preview,
     render_plan_summary,
     render_policy_denial,
@@ -201,16 +200,12 @@ async def test_denial_preserves_trailing_text(denial_text: str, expected_policy:
     assert trailing in output
 
 
-def test_code_fences_are_left_alone() -> None:
-    """Preserve code fence contents without modifying trailing whitespace."""
-    fenced = "```\n✓ example output\n```\n"
-    assert preserve_status_line_breaks(fenced) == fenced
-
-
-def test_a_status_line_that_already_hard_breaks_is_untouched() -> None:
-    """Leave status lines ending with existing hard breaks untouched."""
-    already = "✓ #51 merged  \n✓ #52 merged"
-    assert preserve_status_line_breaks(already) == "✓ #51 merged  \n✓ #52 merged"
+@pytest.mark.asyncio
+async def test_code_fences_are_left_alone() -> None:
+    """Fenced lines starting with status glyphs stay inside the markdown code block."""
+    output = await _render("```\n✓ example output\n```\n", repo_label="demo")
+    assert "✓ example output" in output
+    assert "[demo] ✓ example output" not in output
 
 
 @pytest.mark.parametrize(
@@ -1533,3 +1528,13 @@ async def test_render_tool_call_splits_compound_shell_commands_onto_indented_lin
     )
     or_lines = (await _render(or_call, console_width=80)).splitlines()
     assert or_lines == ["  $ npm test", "    || echo fallback"]
+
+    escaped_quote_call = types.ToolCall(
+        name="run_command_sandboxed",
+        args={"command_line": 'git commit -m "fix \\"a\\" && b" && git push origin main'},
+    )
+    escaped_lines = (await _render(escaped_quote_call, console_width=80)).splitlines()
+    assert escaped_lines == [
+        '  $ git commit -m "fix \\"a\\" && b"',
+        "    && git push origin main",
+    ]

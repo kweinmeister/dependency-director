@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Sequence
+from typing import Literal
 
 import httpx
 from pydantic import ValidationError
@@ -189,6 +190,9 @@ async def _precheck_shared_red_bases(
     return True
 
 
+_Conflict405Recovery = Literal["rebased", "fallback_one", "fallback_all"]
+
+
 async def _try_recover_405_conflict(
     client: GitHubClient,
     rebase_bot_pr: ToolFn,
@@ -197,7 +201,7 @@ async def _try_recover_405_conflict(
     pr_number: int,
     label_prefix: str,
     active_console: Console,
-) -> str:
+) -> _Conflict405Recovery:
     """Re-check a PR after GitHub 405 and rebase if a prior merge introduced a conflict.
 
     Returns ``'rebased'`` when handled, ``'fallback_one'`` when rebase was refused/failed
@@ -401,6 +405,8 @@ async def try_merge_green_prs_fast_path(
             return _abort_remaining_from(idx)
 
         if dry_run:
+            if outcomes is not None:
+                outcomes[pr.number] = "merged"
             emit_line(active_console, f"  {label_prefix}→ {merge_result}")
         else:
             merged_any = True
@@ -420,7 +426,7 @@ async def try_merge_green_prs_fast_path(
             dry_run=dry_run,
         )
         if handled:
-            if not dry_run and outcomes is not None:
+            if outcomes is not None:
                 outcomes[pr.number] = "rebased"
         else:
             remaining_nums.add(pr.number)

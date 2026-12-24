@@ -42,7 +42,6 @@ from dependency_director.render import (
     emit_line,
     err_console,
     format_error,
-    preserve_status_line_breaks,
     render_banner,
     render_cleaned_text,
     render_diff_preview,
@@ -214,7 +213,7 @@ async def _render_agent_response(
             render_policy_denial(console, policy, repo_label=repo_label)
         if text.strip():
             pr_outcomes.update(parse_pr_outcomes(text))
-            cleaned = strip_ephemeral_file_links(preserve_status_line_breaks(text))
+            cleaned = strip_ephemeral_file_links(text)
             render_cleaned_text(console, cleaned, repo_label=repo_label)
 
     # The Antigravity SDK streams Thought, Text, and ToolCall chunks only;
@@ -386,7 +385,7 @@ async def run_agent_for_repo(
                 progress_prefix=progress_prefix or "",
                 repo_label=repo_label,
                 console=console,
-                outcomes=None if dry_run else fast_path_outcomes,
+                outcomes=fast_path_outcomes,
                 get_branch_ci_status=getattr(tools, "get_branch_ci_status", None),
             )
             if not dry_run:
@@ -398,9 +397,14 @@ async def run_agent_for_repo(
                         pr_outcomes[pr.number] = fast_path_outcomes.get(pr.number, "merged")
             if not remaining_prs:
                 if not progress_prefix:
+                    had_rebase = "rebased" in fast_path_outcomes.values()
                     if dry_run:
-                        msg = f"[DRY-RUN] Fast-path simulated merging all green PRs for {repo} (0 LLM tokens)."
-                    elif "rebased" in pr_outcomes.values():
+                        msg = (
+                            f"[DRY-RUN] Fast-path simulated handling all PRs for {repo} (0 LLM tokens)."
+                            if had_rebase
+                            else f"[DRY-RUN] Fast-path simulated merging all green PRs for {repo} (0 LLM tokens)."
+                        )
+                    elif had_rebase:
                         msg = f"Fast-path handled all PRs for {repo} (0 LLM tokens)."
                     else:
                         msg = f"Fast-path merged all green PRs for {repo} (0 LLM tokens)."
