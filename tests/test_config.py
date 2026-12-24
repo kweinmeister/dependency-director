@@ -687,7 +687,7 @@ async def test_workspace_isolated_and_cleaned_up(
     real_mkdtemp = tempfile.mkdtemp
 
     def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
-        ws = real_mkdtemp(*args, **kwargs)
+        ws = str(real_mkdtemp(*args, **kwargs))
         created_workspaces.append(ws)
         return ws
 
@@ -1568,3 +1568,26 @@ async def test_run_agent_for_repo_prints_completion_when_stop_reason_unspecified
     captured = capsys.readouterr()
     assert "✨ Agent execution completed for test-owner/test-repo." in captured.out
     assert "stopped early" not in captured.out
+
+
+def test_resolve_skills_path_falls_back_to_bundled_wheel_skills(tmp_path: Path) -> None:
+    """When running from an installed wheel without a repo checkout, resolve bundled skills."""
+    from dependency_director import main as main_mod
+
+    missing_root = tmp_path / "site-packages"
+    bundled = tmp_path / "pkg" / "_bundled_skills"
+    bundled.mkdir(parents=True)
+
+    with (
+        patch.object(main_mod, "PROJECT_ROOT", missing_root),
+        patch.object(main_mod, "_BUNDLED_SKILLS_PATH", bundled),
+    ):
+        assert main_mod._resolve_skills_path() == bundled
+
+    checkout_skills = missing_root / ".agents" / "skills"
+    checkout_skills.mkdir(parents=True)
+    with (
+        patch.object(main_mod, "PROJECT_ROOT", missing_root),
+        patch.object(main_mod, "_BUNDLED_SKILLS_PATH", bundled),
+    ):
+        assert main_mod._resolve_skills_path() == checkout_skills

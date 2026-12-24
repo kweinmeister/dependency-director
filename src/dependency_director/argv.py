@@ -102,21 +102,21 @@ def _unwrap_env(argv: list[str], idx: int) -> tuple[int, str, list[str]]:
     assignments: list[str] = []
     j = idx + 1
     while j < len(argv):
-        token = argv[j]
-        if token == "--":
+        arg = argv[j]
+        if arg == "--":
             j += 1
             if j < len(argv):
                 return j, Path(argv[j]).name.lower(), assignments
             break
-        if token in ENV_FLAGS_WITH_ARG:
+        if arg in ENV_FLAGS_WITH_ARG:
             j += 2
-        elif token.startswith("-"):
+        elif arg.startswith("-"):
             j += 1
-        elif "=" in token:
-            assignments.append(token)
+        elif "=" in arg:
+            assignments.append(arg)
             j += 1
         else:
-            return j, Path(token).name.lower(), assignments
+            return j, Path(arg).name.lower(), assignments
     return idx, "env", assignments
 
 
@@ -144,13 +144,16 @@ def resolve_exe(argv: list[str]) -> ResolvedExe | None:
     return None
 
 
+_SHORT_CONFIG_FLAG_LEN = 2
+
+
 def extract_git_config_arg(tokens: list[str], idx: int) -> str | None:
     """Extract the config ``key=value`` expression from a ``-c`` or ``--config`` token at ``idx``."""
     tok = tokens[idx]
     if tok in ("-c", "--config") and idx + 1 < len(tokens):
         return tokens[idx + 1]
-    if tok.startswith("-c") and not tok.startswith("--") and len(tok) > 2:
-        return tok[2:]
+    if tok.startswith("-c") and not tok.startswith("--") and len(tok) > _SHORT_CONFIG_FLAG_LEN:
+        return tok[_SHORT_CONFIG_FLAG_LEN:]
     if tok.startswith("--config="):
         return tok.split("=", 1)[1]
     return None

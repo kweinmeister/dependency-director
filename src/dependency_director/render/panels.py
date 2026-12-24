@@ -13,18 +13,20 @@ from dependency_director.metrics import PrCounts, RepoRunResult, TokenUsage
 from dependency_director.render.base import strip_ansi
 from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
 
+_SECONDS_PER_MINUTE = 60
+
 
 def format_duration(seconds: float) -> str:
     """Format an elapsed duration in seconds into a compact human-readable string."""
     if not math.isfinite(seconds) or seconds <= 0.0:
         return "0.0s"
-    if round(seconds, 1) < 60:
+    if round(seconds, 1) < _SECONDS_PER_MINUTE:
         return f"{seconds:.1f}s"
     total_seconds = round(seconds)
-    minutes, secs = divmod(total_seconds, 60)
-    if minutes < 60:
+    minutes, secs = divmod(total_seconds, _SECONDS_PER_MINUTE)
+    if minutes < _SECONDS_PER_MINUTE:
         return f"{minutes}m {secs}s"
-    hours, mins = divmod(minutes, 60)
+    hours, mins = divmod(minutes, _SECONDS_PER_MINUTE)
     return f"{hours}h {mins}m"
 
 

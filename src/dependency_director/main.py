@@ -72,7 +72,20 @@ from dependency_director.target import (
 from dependency_director.tools import create_agent_tools
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-SKILLS_PATH = PROJECT_ROOT / ".agents" / "skills"
+_BUNDLED_SKILLS_PATH = Path(__file__).resolve().parent / "_bundled_skills"
+
+
+def _resolve_skills_path() -> Path:
+    """Locate agent skills in a repo checkout first, falling back to wheel-bundled skills."""
+    checkout_skills = PROJECT_ROOT / ".agents" / "skills"
+    if checkout_skills.is_dir():
+        return checkout_skills
+    if _BUNDLED_SKILLS_PATH.is_dir():
+        return _BUNDLED_SKILLS_PATH
+    return checkout_skills
+
+
+SKILLS_PATH = _resolve_skills_path()
 
 
 logger = logging.getLogger(__name__)
@@ -260,6 +273,7 @@ async def _prepare_agent_environment(
     *,
     dry_run: bool,
 ) -> tuple[str, list[Any], Any]:
+    _ = repo
     policies = get_safety_policies()
     if dry_run:
         dry_run_policies = get_dry_run_policies()
@@ -578,6 +592,7 @@ async def run_agent_for_repo(
 
 
 def check_api_keys(settings: Settings) -> None:
+    """Verify required Gemini Developer API or Vertex AI credentials are configured."""
     if settings.vertex:
         if not settings.gemini_api_key.get_secret_value() and not (
             settings.google_cloud_project and settings.google_cloud_location
@@ -711,106 +726,106 @@ async def run_agent(
             )
             sys.exit(1)
         return [result]
-    else:
-        vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
-        fetch_msg = f"Fetching {vis_label}repositories for owner '{owner}'..."
-        try:
-            with status_spinner(fetch_msg, fallback_console=console):
-                repos = await get_repositories(
-                    owner,
-                    settings.github_token.get_secret_value(),
-                    visibility=effective_visibility,
-                )
-        except Exception as e:  # noqa: BLE001
-            emit_line(
-                err_console,
-                f"❌ Failed to fetch repositories for owner '{owner}': {format_error(e)}",
-                style="error",
-            )
-            sys.exit(1)
 
-        if not repos:
-            emit_line(
-                console,
-                f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",
-                style="warning.detail",
+    vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
+    fetch_msg = f"Fetching {vis_label}repositories for owner '{owner}'..."
+    try:
+        with status_spinner(fetch_msg, fallback_console=console):
+            repos = await get_repositories(
+                owner,
+                settings.github_token.get_secret_value(),
+                visibility=effective_visibility,
             )
-            return []
+    except Exception as e:  # noqa: BLE001
+        emit_line(
+            err_console,
+            f"❌ Failed to fetch repositories for owner '{owner}': {format_error(e)}",
+            style="error",
+        )
+        sys.exit(1)
 
+    if not repos:
         emit_line(
             console,
-            f"📚 Found {len(repos)} {vis_label}repositories to process with concurrency={concurrency}.",
-            style="success",
+            f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",  # noqa: RUF001
+            style="warning.detail",
         )
+        return []
 
-        semaphore = asyncio.Semaphore(concurrency)
-        total_repos = len(repos)
-        idx_width = len(str(total_repos))
+    emit_line(
+        console,
+        f"📚 Found {len(repos)} {vis_label}repositories to process with concurrency={concurrency}.",
+        style="success",
+    )
 
-        async def worker(idx: int, r: str) -> RepoRunResult:
-            progress = f"[{idx:>{idx_width}}/{total_repos}]"
-            repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
-            async with semaphore:
-                worker_started = time.perf_counter()
-                try:
-                    result = await run_agent_for_repo(
-                        r,
-                        settings,
-                        max_attempts,
-                        quiet_no_prs=True,
-                        progress_prefix=progress,
-                        repo_label=repo_label,
-                        **repo_kwargs,
-                    )
-                except Exception as e:
-                    logger.debug("Unhandled error processing repository %s", r, exc_info=True)
-                    err_msg = format_error(e)
-                    emit_line(
-                        console,
-                        f"❌ {progress} Error processing repository {r}: {err_msg}",
-                        style="error",
-                    )
-                    return RepoRunResult(
-                        repo=r,
-                        status="failed",
-                        error=err_msg,
-                        duration_seconds=round(time.perf_counter() - worker_started, 3),
-                    )
+    semaphore = asyncio.Semaphore(concurrency)
+    total_repos = len(repos)
+    idx_width = len(str(total_repos))
 
-                if result.status == "no_prs":
-                    emit_line(console, f"⏭ {progress} {r} — no open bot PRs", style="muted")
-                elif result.status == "failed":
-                    err_suffix = f": {result.error}" if result.error else ""
-                    emit_line(
-                        console,
-                        f"❌ {progress} Failed processing repository: {r}{err_suffix}",
-                        style="error",
-                    )
-                elif result.status == "incomplete":
-                    emit_line(
-                        console,
-                        f"⚠️  {progress} Finished with warnings (incomplete): {r}",
-                        style="warning",
-                    )
-                else:
-                    emit_line(
-                        console,
-                        f"✅ {progress} Finished processing for repository: {r}",
-                        style="success",
-                    )
-                return result
+    async def worker(idx: int, r: str) -> RepoRunResult:
+        progress = f"[{idx:>{idx_width}}/{total_repos}]"
+        repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
+        async with semaphore:
+            worker_started = time.perf_counter()
+            try:
+                result = await run_agent_for_repo(
+                    r,
+                    settings,
+                    max_attempts,
+                    quiet_no_prs=True,
+                    progress_prefix=progress,
+                    repo_label=repo_label,
+                    **repo_kwargs,
+                )
+            except Exception as e:
+                logger.debug("Unhandled error processing repository %s", r, exc_info=True)
+                err_msg = format_error(e)
+                emit_line(
+                    console,
+                    f"❌ {progress} Error processing repository {r}: {err_msg}",
+                    style="error",
+                )
+                return RepoRunResult(
+                    repo=r,
+                    status="failed",
+                    error=err_msg,
+                    duration_seconds=round(time.perf_counter() - worker_started, 3),
+                )
 
-        scan_started = time.perf_counter()
-        results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
-        render_run_summary(
-            console,
-            owner,
-            list(results),
-            visibility=effective_visibility,
-            dry_run=dry_run,
-            duration_seconds=round(time.perf_counter() - scan_started, 3),
-        )
-        return list(results)
+            if result.status == "no_prs":
+                emit_line(console, f"⏭ {progress} {r} — no open bot PRs", style="muted")
+            elif result.status == "failed":
+                err_suffix = f": {result.error}" if result.error else ""
+                emit_line(
+                    console,
+                    f"❌ {progress} Failed processing repository: {r}{err_suffix}",
+                    style="error",
+                )
+            elif result.status == "incomplete":
+                emit_line(
+                    console,
+                    f"⚠️  {progress} Finished with warnings (incomplete): {r}",
+                    style="warning",
+                )
+            else:
+                emit_line(
+                    console,
+                    f"✅ {progress} Finished processing for repository: {r}",
+                    style="success",
+                )
+            return result
+
+    scan_started = time.perf_counter()
+    results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
+    render_run_summary(
+        console,
+        owner,
+        list(results),
+        visibility=effective_visibility,
+        dry_run=dry_run,
+        duration_seconds=round(time.perf_counter() - scan_started, 3),
+    )
+    return list(results)
 
 
 def print_banner() -> None:

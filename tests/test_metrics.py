@@ -140,12 +140,14 @@ def test_metrics_has_zero_terminal_ui_imports() -> None:
     offenders: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                for pkg in forbidden:
-                    if alias.name == pkg or alias.name.startswith(f"{pkg}."):
-                        offenders.append(alias.name)
+            offenders.extend(
+                alias.name
+                for alias in node.names
+                for pkg in forbidden
+                if alias.name == pkg or alias.name.startswith(f"{pkg}.")
+            )
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            for pkg in forbidden:
-                if node.module == pkg or node.module.startswith(f"{pkg}."):
-                    offenders.append(node.module)
+            offenders.extend(
+                node.module for pkg in forbidden if node.module == pkg or node.module.startswith(f"{pkg}.")
+            )
     assert offenders == []

@@ -1161,7 +1161,7 @@ def test_workflow_instructs_co_upgrade_dry_run_for_dependency_conflict(
 def test_workflow_instructs_fast_fail_when_constraining_package_at_latest(
     instructions: types.TemplatedSystemInstructions,
 ) -> None:
-    """Verify instructions tell the agent to halt immediately without testing downgrades if dry-run fails or package is latest."""
+    """Verify instructions tell the agent to halt without downgrades if dry-run fails or package is latest."""
     workflow = _section_content(instructions, "workflow")
     assert "halt immediately" in workflow
     assert "do NOT test downgrades" in workflow
@@ -1249,7 +1249,7 @@ def test_workflow_limits_skip_without_logs_to_systemic_non_code_failures(
 
 
 def test_default_fix_strategy_merges_base_conditionally() -> None:
-    """Default fix mode should only merge origin/<base_ref> when behind or conflicting, and reconcile origin/<head_ref> on non-ff."""
+    """Default fix mode merges origin/<base_ref> only when behind/conflicting and reconciles on non-ff."""
     workflow = _section_content(_get_instructions(standalone_fix=False), "workflow")
     push_idx = workflow.index("git push origin pr-<pr-number>:<head_ref>")
     window = workflow[push_idx : push_idx + 320].lower()
@@ -1281,7 +1281,7 @@ def test_post_action_checks_forbids_redundant_get_pr_status_after_wait_for_ci(
 def test_co_upgrade_dry_run_example_includes_system_flag(
     instructions: types.TemplatedSystemInstructions,
 ) -> None:
-    """uv pip install --dry-run needs --system when run before a local .venv exists."""
+    """Verify ``uv pip install --dry-run`` includes ``--system`` before a local .venv exists."""
     workflow = _section_content(instructions, "workflow")
     assert "uv pip install --dry-run --system" in workflow
 

@@ -9,17 +9,20 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 
 from dependency_director import main as dd_main
 from dependency_director.config import Settings
-from tests.live.fake_github import FakeGitHub
 from tests.live.repo_builder import BuiltRepo, build_scenario_repo, seed_workspace_clone
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from tests.live.fake_github import FakeGitHub
 
 REPO = "acme/widget"
 REPO_NAME = "widget"
@@ -55,10 +58,10 @@ def run_live(
     scenario_repo: BuiltRepo,
     live_settings: Settings,
     tmp_path: Path,
-) -> Iterator[Callable[..., Any]]:
+) -> Callable[..., Any]:
     """Run the real agent against the scripted GitHub and the local remote.
 
-    Yields a callable taking the FakeGitHub to serve and any run_agent_for_repo
+    Returns a callable taking the FakeGitHub to serve and any run_agent_for_repo
     keyword overrides; it returns the fake once the run has completed, with the
     pushed-to remote attached for inspection.
     """
@@ -121,4 +124,4 @@ def run_live(
         fake.bare = preserved if preserved.exists() else seeded.get("bare")
         return fake
 
-    yield _run
+    return _run

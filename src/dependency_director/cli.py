@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import logging
-import os
 import sys
 import tempfile
 from collections.abc import Coroutine
@@ -54,7 +53,7 @@ def _write_plan_report(report: PlanReport, output: str) -> None:
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
             tmp_file.write(f"{payload}\n")
-        os.replace(tmp_path, path)
+        tmp_path.replace(path)
     except OSError as exc:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
@@ -169,7 +168,9 @@ class _GroupedCommand(click.Command):
 @click.option(
     "--plan",
     is_flag=True,
-    help="Preview matched repositories, open bot PRs, and planned actions without cloning, writing, or calling the LLM.",
+    help=(
+        "Preview matched repositories, open bot PRs, and planned actions without cloning, writing, or calling the LLM."
+    ),
 )
 @click.option(
     "--output",
@@ -203,7 +204,10 @@ class _GroupedCommand(click.Command):
     "--auto-merge",
     "-a",
     is_flag=True,
-    help="Also squash-merge agent-fixed PRs once CI is green (untouched green PRs merge by default unless --dry-run is set).",
+    help=(
+        "Also squash-merge agent-fixed PRs once CI is green "
+        "(untouched green PRs merge by default unless --dry-run is set)."
+    ),
 )
 @click.option(
     "--verify-all",

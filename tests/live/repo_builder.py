@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Split so this module and the linter itself do not trip the check.
 BANNED_API = "legacy_" + "call("

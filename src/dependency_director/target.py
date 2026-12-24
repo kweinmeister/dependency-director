@@ -15,7 +15,7 @@ from dependency_director.schemas import RepositoryPayload, RepoVisibility
 # The hosts a target may name. Everything we do runs against api.github.com,
 # so a target pointing anywhere else is a mistake, not a destination.
 GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
-_GITHUB_TOKEN_HELP = "   Get a token: run 'gh auth token' or visit https://github.com/settings/tokens"
+_GITHUB_TOKEN_HELP = "   Get a token: run 'gh auth token' or visit https://github.com/settings/tokens"  # noqa: S105
 
 
 def _require_github_host(host: str, target: str) -> None:

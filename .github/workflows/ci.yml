@@ -41,7 +41,7 @@ jobs:
       - name: Run ruff format check
         run: uv run ruff format --check src tests
       - name: Run ty check
-        run: uv run ty check src
+        run: uv run ty check src tests
       - name: Install sandboxing system dependencies
         run: |
           sudo apt-get update -qq

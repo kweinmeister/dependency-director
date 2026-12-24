@@ -7,10 +7,12 @@ model, the sandbox, and the git repository underneath are all real.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dependency_director.schemas import PullRequest
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def check_runs(*names_and_conclusions: tuple[str, str]) -> dict[str, Any]:
@@ -132,7 +134,7 @@ class FakeGitHub:
         head again gets the answer the real API would give.
         """
         self._record("find_open_pr_for_head", owner, repo, head_branch)
-        branch = head_branch.split(":")[-1]
+        branch = head_branch.rsplit(":", 1)[-1]
 
         for pr in self._prs:
             if pr["head_ref"] == branch:
@@ -202,7 +204,7 @@ class FakeGitHub:
         self._record("list_pr_commits", owner, repo, pr_number)
         return []
 
-    async def list_commits(self, owner: str, repo: str, **kwargs: Any) -> list[dict[str, Any]]:
+    async def list_commits(self, owner: str, repo: str, **_kwargs: Any) -> list[dict[str, Any]]:
         """Report no commits."""
         self._record("list_commits", owner, repo)
         return []
@@ -212,7 +214,7 @@ class FakeGitHub:
         self._record("get_commit", owner, repo, sha)
         return {}
 
-    async def get_file_contents(self, owner: str, repo: str, path: str, **kwargs: Any) -> str:
+    async def get_file_contents(self, owner: str, repo: str, path: str, **_kwargs: Any) -> str:
         """Report an empty file; the agent has the real clone on disk."""
         self._record("get_file_contents", owner, repo, path)
         return ""

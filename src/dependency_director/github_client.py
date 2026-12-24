@@ -153,6 +153,7 @@ def _raise_for_status(response: httpx.Response) -> None:
 
 
 def validate_repo_params(owner: str, repo: str) -> None:
+    """Validate GitHub owner and repository names against allowed identifier patterns."""
     if not OWNER_RE.match(owner):
         msg = f"Invalid owner name: {owner!r}"
         raise ValueError(msg)
@@ -437,7 +438,7 @@ class GitHubClient:
         'owner:branch'; a git ref cannot contain a colon, so the last segment
         is the branch either way.
         """
-        branch = head_branch.split(":")[-1]
+        branch = head_branch.rsplit(":", 1)[-1]
         response = await self._get(
             "pulls",
             owner,
@@ -798,7 +799,6 @@ class GitHubClient:
             if not isinstance(data, list):
                 msg = f"GitHub API returned unexpected payload on {response.url}: expected list"
                 raise GitHubClientError(msg)
-            return is_authenticated_user, endpoint_prefix, data
         except (httpx.HTTPStatusError, GitHubNotFoundError) as e:
             is_404 = isinstance(e, GitHubNotFoundError) or (
                 isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.NOT_FOUND
@@ -813,6 +813,8 @@ class GitHubClient:
                 endpoint_prefix = f"https://api.github.com/users/{owner}/repos"
                 return await self._fetch_repos_page(owner, endpoint_prefix, page, is_authenticated_user=False)
             raise
+        else:
+            return is_authenticated_user, endpoint_prefix, data
 
     async def get_repositories(self, owner: str, *, visibility: RepoVisibility = "all") -> list[str]:
         """Fetch active, non-forked repositories from GitHub API.

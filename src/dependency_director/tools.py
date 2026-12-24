@@ -4,10 +4,10 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from http import HTTPStatus
 from pathlib import PurePosixPath
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -68,7 +68,7 @@ def _check_bot_author(author: str, bots: Sequence[BotConfig]) -> BotConfig:
     return next(b for b in bots if b.author == author)
 
 
-ToolFn = Callable[..., Awaitable[str]]
+ToolFn = Callable[..., Coroutine[Any, Any, str]]
 
 
 class LegacyTools(NamedTuple):
@@ -677,10 +677,13 @@ def _make_get_pr_body(
     return get_pr_body
 
 
+_MIN_DIFF_HEADER_PARTS = 4
+
+
 def _is_lockfile_diff_header(header_line: str) -> bool:
     """Return True if a ``diff --git a/... b/...`` header targets a lockfile."""
     parts = header_line.split()
-    if len(parts) < 4:
+    if len(parts) < _MIN_DIFF_HEADER_PARTS:
         return False
     target = parts[-1].strip('"')
     return PurePosixPath(target).name in LOCKFILE_NAMES

@@ -844,7 +844,7 @@ async def test_prepare_agent_environment_cleans_up_workspace_on_setup_failure(
     real_mkdtemp = tempfile.mkdtemp
 
     def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
-        ws = real_mkdtemp(*args, **kwargs)
+        ws = str(real_mkdtemp(*args, **kwargs))
         created.append(ws)
         return ws
 
@@ -1614,10 +1614,10 @@ async def test_run_agent_for_repo_preserves_partial_agent_outcomes_on_stream_err
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("extra_kwargs",),
+    "extra_kwargs",
     [
-        ({"verify_all": True},),
-        ({"hint": "skip PR #5"},),
+        {"verify_all": True},
+        {"hint": "skip PR #5"},
     ],
 )
 async def test_run_agent_for_repo_bypasses_fast_path_for_verify_all_and_hint(
