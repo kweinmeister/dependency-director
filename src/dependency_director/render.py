@@ -5,16 +5,25 @@ from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, Self, get_args
 
-from rich.console import Console
+from rich.cells import cell_len
+from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
 from rich.markup import escape as escape_markup
 from rich.panel import Panel
+from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
 from dependency_director.argv import COMPOUND_OPERATORS, ENV_FLAGS_WITH_ARG
-from dependency_director.schemas import PlannedAction, PlanReport, RepoVisibility
+from dependency_director.schemas import (
+    BranchDiffPreview,
+    DiffSection,
+    PlannedAction,
+    PlanReport,
+    RepoVisibility,
+    WorkspaceDiffPreview,
+)
 
 console = Console(
     theme=Theme(
@@ -26,6 +35,12 @@ console = Console(
             "tool.fail": "bold red",
             "banner": "bold cyan",
             "status": "cyan",
+            "diff.header": "bold cyan",
+            "diff.meta": "dim",
+            "diff.hunk": "cyan",
+            "diff.add": "green",
+            "diff.del": "red",
+            "diff.note": "dim italic",
         },
     ),
     highlight=False,
@@ -579,6 +594,170 @@ def render_plan_summary(target_console: Console, report: PlanReport) -> None:
     target_console.print(build_plan_summary_panel(report))
 
 
+_DIFF_META_PREFIXES: Final[tuple[str, ...]] = (
+    "+++ ",
+    "--- ",
+    "index ",
+    "old mode ",
+    "new mode ",
+    "new file mode ",
+    "deleted file mode ",
+    "rename from ",
+    "rename to ",
+    "similarity index ",
+    "Binary files ",
+)
+_MAX_COMMIT_SUBJECTS_DISPLAYED: Final[int] = 5
+_MAX_UNTRACKED_FILES_DISPLAYED: Final[int] = 20
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]"
+)
+
+
+def _strip_ansi(text: str) -> str:
+    """Strip ANSI/OSC/C1 terminal control sequences from untrusted diff text."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def format_unified_diff(patch: str, *, max_line_chars: int = 500) -> Text:
+    """Style a unified git diff as a Rich ``Text`` object without Pygments theme quirks."""
+    text = Text(overflow="fold")
+    lines = _strip_ansi(patch).splitlines()
+    for idx, raw_line in enumerate(lines):
+        line = f"{raw_line[:max_line_chars]} … [line truncated]" if len(raw_line) > max_line_chars else raw_line
+        if line.startswith(("diff --git ", "diff --cc ")):
+            style = "diff.header"
+        elif line.startswith("@@"):
+            style = "diff.hunk"
+        elif line.startswith(_DIFF_META_PREFIXES):
+            style = "diff.meta"
+        elif line.startswith("+"):
+            style = "diff.add"
+        elif line.startswith("-"):
+            style = "diff.del"
+        else:
+            style = ""
+        text.append(line, style=style)
+        if idx < len(lines) - 1:
+            text.append("\n")
+    return text
+
+
+def _append_patch_section(parts: list[RenderableType], section: DiffSection) -> None:
+    """Append stat, unified patch, lockfile omission note, and truncation footer."""
+    if section.stat.strip():
+        parts.append(Text(_strip_ansi(section.stat), overflow="fold"))
+    if section.patch:
+        parts.append(format_unified_diff(section.patch))
+    if section.omitted_lockfiles:
+        names = ", ".join(_strip_ansi(name) for name in section.omitted_lockfiles)
+        note = (
+            f"(only lockfile changes — shown in stat above: {names})"
+            if not section.patch and not section.truncated
+            else f"(lockfile patch omitted: {names})"
+        )
+        parts.append(Text(note, style="diff.note", overflow="fold"))
+    if section.truncated:
+        shown = len(section.patch.splitlines()) if section.patch else 0
+        parts.append(
+            Text(
+                f"… (truncated: showing {shown} of {section.total_patch_lines} lines; "
+                "all changed files listed in stat above)",
+                style="diff.note",
+                overflow="fold",
+            ),
+        )
+
+
+def _append_capped_lines(
+    parts: list[RenderableType],
+    items: Sequence[str],
+    *,
+    max_items: int,
+    prefix: str,
+    style: str,
+    header: str | None = None,
+) -> None:
+    """Append a capped bulleted/prefixed list of lines with an overflow count."""
+    if not items:
+        return
+    block = Text(overflow="fold")
+    if header is not None:
+        block.append(f"{header}\n", style=style)
+    shown = items[:max_items]
+    for idx, item in enumerate(shown):
+        if idx > 0:
+            block.append("\n")
+        block.append(f"{prefix}{_strip_ansi(item)}", style=style)
+    extra = len(items) - len(shown)
+    if extra > 0:
+        block.append(f"\n  … (+{extra} more)", style="diff.note")
+    parts.append(block)
+
+
+def _branch_header_text(branch: BranchDiffPreview) -> Text:
+    """Build the styled header line for one branch inside a dry-run diff panel."""
+    header = Text(overflow="fold")
+    header.append(f"Branch {_strip_ansi(branch.branch)}", style="bold")
+    if branch.extra_branches:
+        safe_extra = ", ".join(_strip_ansi(name) for name in branch.extra_branches)
+        header.append(f" (also: {safe_extra})", style="dim")
+    if branch.pr_number is not None:
+        title_suffix = f": {_strip_ansi(branch.pr_title)}" if branch.pr_title else ""
+        header.append(f" — PR #{branch.pr_number}{title_suffix}", style="bold")
+    commit_count = len(branch.commit_subjects)
+    if commit_count:
+        noun = "commit" if commit_count == 1 else "commits"
+        header.append(f" ({commit_count} {noun})", style="dim")
+    if branch.has_merge_commits:
+        header.append(" [includes merge]", style="yellow")
+    return header
+
+
+def build_diff_preview_panel(preview: WorkspaceDiffPreview) -> Panel:
+    """Build an atomic, 80-col-safe panel showing simulated ``--dry-run`` diffs."""
+    parts: list[RenderableType] = []
+
+    for idx, branch in enumerate(preview.branches):
+        if idx > 0:
+            parts.append(Text(""))
+        parts.append(_branch_header_text(branch))
+        _append_capped_lines(
+            parts,
+            branch.commit_subjects,
+            max_items=_MAX_COMMIT_SUBJECTS_DISPLAYED,
+            prefix="  • ",
+            style="dim",
+        )
+        _append_patch_section(parts, branch)
+
+    if preview.uncommitted is not None:
+        if parts:
+            parts.append(Text(""))
+        parts.append(Text("Uncommitted working tree changes", style="bold yellow", overflow="fold"))
+        _append_patch_section(parts, preview.uncommitted)
+        _append_capped_lines(
+            parts,
+            preview.uncommitted.untracked_files,
+            max_items=_MAX_UNTRACKED_FILES_DISPLAYED,
+            prefix="  ? ",
+            style="diff.meta",
+            header="Untracked files:",
+        )
+
+    return Panel(
+        Group(*parts),
+        title=f"Dry-Run Diff Preview — {escape_markup(_strip_ansi(preview.repo))}",
+        border_style="cyan",
+        expand=True,
+    )
+
+
+def render_diff_preview(target_console: Console, preview: WorkspaceDiffPreview) -> None:
+    """Print the dry-run diff preview panel atomically for concurrency safety."""
+    target_console.print(build_diff_preview_panel(preview))
+
+
 _BANNER_ART = r"""
     ____                            __                      ____  _                __
    / __ \___  ____  ___  ____  ____/ /__  ____  _______  __/ __ \(_)_______  _____/ /_____  _____
@@ -602,6 +781,9 @@ def render_banner(target_console: Console) -> None:
     target_console.rule(style="dim")
 
 
+_RULE_LEFT_PADDING: Final[int] = 2
+
+
 def render_repo_header(
     target_console: Console,
     repo: str,
@@ -612,12 +794,13 @@ def render_repo_header(
 ) -> None:
     """Render the opening rule header for an active repository run."""
     prefix = f"{progress_prefix} " if progress_prefix else ""
-    target_console.rule(
-        f"[bold cyan]{escape_markup(prefix)}{escape_markup(repo)}[/bold cyan]  "
-        f"[dim]({escape_markup(model)} · {mode_str})[/dim]",
-        align="left",
-        style="dim cyan",
-    )
+    title_text = Text(f"{prefix}{repo}", style="bold cyan")
+    meta_text = Text(f"({model} · {mode_str})", style="dim")
+    single_line_width = cell_len(title_text.plain) + 2 + cell_len(meta_text.plain) + _RULE_LEFT_PADDING
+    if single_line_width <= target_console.width:
+        target_console.print(Rule(Text.assemble(title_text, "  ", meta_text), align="left", style="dim cyan"))
+        return
+    target_console.print(Group(Rule(title_text, align="left", style="dim cyan"), Text.assemble("  ", meta_text)))
 
 
 def _prefixed_line(repo_label: str | None = None) -> Text:

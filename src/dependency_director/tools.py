@@ -14,6 +14,7 @@ import httpx
 from dependency_director.config import (
     DEFAULT_LOG_LIMITS,
     DEFAULT_OUTPUT_LIMITS,
+    LOCKFILE_NAMES,
     BotConfig,
     LogLimits,
     OutputLimits,
@@ -658,26 +659,6 @@ def _make_get_pr_body(
         return truncate_middle(body, output_limits)
 
     return get_pr_body
-
-
-LOCKFILE_NAMES = frozenset(
-    {
-        "Cargo.lock",
-        "Gemfile.lock",
-        "Pipfile.lock",
-        "bun.lock",
-        "bun.lockb",
-        "composer.lock",
-        "flake.lock",
-        "go.sum",
-        "package-lock.json",
-        "pdm.lock",
-        "pnpm-lock.yaml",
-        "poetry.lock",
-        "uv.lock",
-        "yarn.lock",
-    },
-)
 
 
 def _is_lockfile_diff_header(header_line: str) -> bool:

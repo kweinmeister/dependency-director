@@ -25,15 +25,27 @@ from dependency_director.render import (
     _preserve_status_line_breaks,
     _print_run_summary,
     _strip_ephemeral_file_links,
+    build_diff_preview_panel,
     build_plan_summary_panel,
     build_run_summary_panel,
     build_token_usage_panel,
     extract_pr_outcome,
     format_tool_call,
+    format_unified_diff,
     parse_pr_outcomes,
+    render_diff_preview,
     render_plan_summary,
+    render_repo_header,
 )
-from dependency_director.schemas import PlannedPr, PlanReport, RepoPlan, RepoVisibility
+from dependency_director.schemas import (
+    BranchDiffPreview,
+    PlannedPr,
+    PlanReport,
+    RepoPlan,
+    RepoVisibility,
+    UncommittedDiffPreview,
+    WorkspaceDiffPreview,
+)
 
 STATUS_LINES = (
     "⚠ #51 not fixed: blocked on base fix PR #58\n"
@@ -827,3 +839,105 @@ def test_build_plan_summary_panel_and_render_plan_summary() -> None:
     assert "Planned PRs" not in empty_rendered
     assert "Failed" not in empty_rendered
     assert build_plan_summary_panel(empty_report).style == "bold cyan"
+
+
+def test_format_unified_diff_styles_and_preserves_markup_literals() -> None:
+    """Style unified diff prefixes, combined diffs, long lines, and literal Rich markup."""
+    long_line = "+" + ("x" * 520)
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " context [bold red]literal[/bold red]\n"
+        "-old = 1\n"
+        "+new = 2 \x1b[31mred\x1b[0m \x1b]52;c;YWJj\x07\n"
+        "--combined_del = 1\n"
+        "++combined_add = 2\n"
+        f"{long_line}"
+    )
+    rendered = format_unified_diff(patch)
+    styles = [span.style for span in rendered.spans]
+    assert "diff.header" in styles
+    assert "diff.meta" in styles
+    assert "diff.hunk" in styles
+    assert "diff.del" in styles
+    assert "diff.add" in styles
+    assert "[bold red]literal[/bold red]" in rendered.plain
+    assert "\x1b" not in rendered.plain
+    assert "… [line truncated]" in rendered.plain
+
+
+def test_build_diff_preview_panel_and_render_diff_preview() -> None:
+    """Render branch + uncommitted dry-run diffs, lockfile notes, and truncation within 80 cols."""
+    preview = WorkspaceDiffPreview(
+        repo="org/demo",
+        branches=[
+            BranchDiffPreview(
+                branch="pr-12",
+                extra_branches=["dependency-director/fix-12"],
+                pr_number=12,
+                pr_title="bump pkg",
+                commit_subjects=["fix test failure"],
+                stat=" app.py | 2 +-\n uv.lock | 100 ++++----",
+                patch="diff --git a/app.py b/app.py\n-old = 1\n+new = 2",
+                omitted_lockfiles=["\x1b[31muv.lock\x1b[0m"],
+                total_patch_lines=20,
+                truncated=True,
+                has_merge_commits=True,
+            ),
+        ],
+        uncommitted=UncommittedDiffPreview(
+            stat=" README.md | 1 +",
+            patch="diff --git a/README.md b/README.md\n+note",
+            untracked_files=[".env"],
+        ),
+    )
+    console = Console(width=80, record=True, no_color=True, highlight=False)
+    render_diff_preview(console, preview)
+    output = console.export_text()
+
+    assert "Dry-Run Diff Preview — org/demo" in output
+    assert "Branch pr-12 (also: dependency-director/fix-12)" in output
+    assert "PR #12: bump pkg" in output
+    assert "[includes merge]" in output
+    assert "fix test failure" in output
+    assert "(lockfile patch omitted: uv.lock)" in output
+    assert "truncated: showing 3 of 20 lines" in output
+    assert "Uncommitted working tree changes" in output
+    assert "? .env" in output
+    assert all(len(line) <= 80 for line in output.splitlines())
+    assert build_diff_preview_panel(preview).border_style == "cyan"
+
+
+def test_render_repo_header_wraps_long_dry_run_metadata_at_80_cols() -> None:
+    """Wrap model/mode metadata below the rule when it would truncate at 80 cols."""
+    narrow = Console(width=80, record=True, no_color=True, highlight=False)
+    render_repo_header(
+        narrow,
+        "kweinmeister/markdown-table-to-image-mcp",
+        "gemini-helium",
+        "Developer API · dry-run",
+    )
+    narrow_text = narrow.export_text()
+    narrow_lines = [line for line in narrow_text.splitlines() if line.strip()]
+    assert len(narrow_lines) == 2
+    assert "kweinmeister/markdown-table-to-image-mcp" in narrow_lines[0]
+    assert "(gemini-helium · Developer API · dry-run)" in narrow_lines[1]
+    assert all(len(line) <= 80 for line in narrow_lines)
+
+    wide = Console(width=120, record=True, no_color=True, highlight=False)
+    render_repo_header(
+        wide,
+        "kweinmeister/markdown-table-to-image-mcp",
+        "gemini-helium",
+        "Developer API · dry-run",
+    )
+    wide_lines = [line for line in wide.export_text().splitlines() if line.strip()]
+    assert len(wide_lines) == 1
+    assert "dry-run" in wide_lines[0]
+
+    literal_console = Console(width=120, record=True, no_color=True, highlight=False)
+    render_repo_header(literal_console, "org/repo", "gemini-helium", "[dry-run]")
+    assert "(gemini-helium · [dry-run])" in literal_console.export_text()

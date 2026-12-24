@@ -427,7 +427,7 @@ depdirector --help
 | Flag                 | Description                                                                                                  |
 | :------------------- | :----------------------------------------------------------------------------------------------------------- |
 | `--plan`             | Read-only triage preview (0 LLM tokens, 0 clones, 0 writes); does not require `GEMINI_API_KEY` or `srt`.     |
-| `-d, --dry-run`      | Simulate execution without merging or pushing fixes.                                                         |
+| `-d, --dry-run`      | Simulate execution without merging or pushing fixes; prints a git diff preview of local changes before cleanup. |
 | `-a, --auto-merge`   | Squash-merge fix PRs via the GitHub API once CI is green, instead of leaving them for manual review.         |
 | `-v, --verify-all`   | Force local test verification of all PRs (including green ones) before merging.                               |
 | `--standalone-fix`   | Create fixes on a new branch with a separate PR instead of pushing to the original dependency update branch.  |

@@ -115,6 +115,25 @@ RATE_LIMIT_MAX_DELAY_SECONDS = 60.0
 # filter and an extra API call is cheaper than a missed failure.
 PASSING_RUN_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 
+LOCKFILE_NAMES: frozenset[str] = frozenset(
+    {
+        "Cargo.lock",
+        "Gemfile.lock",
+        "Pipfile.lock",
+        "bun.lock",
+        "bun.lockb",
+        "composer.lock",
+        "flake.lock",
+        "go.sum",
+        "package-lock.json",
+        "pdm.lock",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "uv.lock",
+        "yarn.lock",
+    },
+)
+
 # Shared package cache for every sandboxed command. It deliberately sits outside
 # the per-repo workspace, which is deleted before and after each repository —
 # a cache inside it would make every repo re-download every dependency.
