@@ -132,7 +132,10 @@ async def run_plan(
     settings: Settings | None = None,
     console: Console | None = None,
 ) -> PlanReport:
-    """Run a read-only GitHub-only triage preview (0 LLM tokens, 0 clones, 0 writes)."""
+    """Run a read-only GitHub-only triage preview (0 LLM tokens, 0 clones, 0 writes).
+
+    Custom ``console`` instances should be configured with ``dependency_director.render.THEME``.
+    """
     if concurrency < 1:
         msg = f"concurrency must be at least 1, got {concurrency}"
         raise ValueError(msg)
@@ -186,9 +189,8 @@ async def run_plan(
 
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
         fetch_msg = f"Fetching {vis_label}repositories for owner '{owner}'..."
-        emit_line(active_console, f"🔍 {fetch_msg}", style="info")
         try:
-            with status_spinner(fetch_msg):
+            with status_spinner(fetch_msg, fallback_console=active_console):
                 repos = await client.get_repositories(owner, visibility=effective_visibility)
         except Exception as e:  # noqa: BLE001
             emit_line(

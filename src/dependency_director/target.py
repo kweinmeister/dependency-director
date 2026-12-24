@@ -147,7 +147,10 @@ def check_repo_visibility(
     *,
     console: Console | None = None,
 ) -> bool:
-    """Return True if ``repo_info`` matches ``visibility``, else print a skip line."""
+    """Return True if ``repo_info`` matches ``visibility``, else print a skip line.
+
+    Custom ``console`` instances should be configured with ``dependency_director.render.THEME``.
+    """
     if not repo_info.matches_visibility(visibility):
         active_console = console or default_console
         emit_line(

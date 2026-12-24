@@ -15,6 +15,7 @@ from dependency_director.github_client import (
     GitHubNotFoundError,
     GitHubRateLimitError,
 )
+from dependency_director.render import THEME
 from dependency_director.render import console as default_render_console
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest, json_payload
 
@@ -238,7 +239,7 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
     """--dry-run simulates merges without calling wait_for_ci or mutating GitHub."""
     prs = [_make_pr(1), _make_pr(2)]
     client = _make_mock_client()
-    recording_console = Console(width=120, record=True, no_color=True, highlight=False)
+    recording_console = Console(width=120, record=True, no_color=True, highlight=False, theme=THEME)
 
     mock_check_ci = AsyncMock(side_effect=[_pr_status(1), _pr_status(2)])
     mock_wait_for_ci = AsyncMock()
@@ -848,7 +849,7 @@ async def test_fast_path_merge_request_error_uses_format_error_and_hands_off() -
     prs = [_make_pr(1)]
     client = _make_mock_client()
     client.merge_pr = AsyncMock(side_effect=httpx.ReadTimeout(""))
-    buf_console = Console(width=120, record=True, no_color=True, highlight=False)
+    buf_console = Console(width=120, record=True, no_color=True, highlight=False, theme=THEME)
 
     with patch("dependency_director.fast_path._check_ci", AsyncMock(return_value=_pr_status(1))):
         remaining = await try_merge_green_prs_fast_path(

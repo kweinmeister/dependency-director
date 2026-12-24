@@ -28,6 +28,7 @@ THEME = Theme(
         "info": "cyan",
         "accent": "bold magenta",
         "muted": "dim",
+        "border.muted": "dim cyan",
         "diff.header": "bold cyan",
         "diff.meta": "dim",
         "diff.hunk": "cyan",
@@ -51,7 +52,10 @@ def strip_ansi(text: str) -> str:
 
 
 def emit_line(target_console: Console, message: str, *, style: str | None = None) -> None:
-    """Print untrusted or dynamic text literally without markup, emoji, highlight, or hard wrapping."""
+    """Print untrusted or dynamic text literally without markup, emoji, highlight, or hard wrapping.
+
+    Custom ``target_console`` instances passing semantic styles should be created with ``theme=THEME``.
+    """
     target_console.print(
         strip_ansi(message),
         style=style,
@@ -76,19 +80,26 @@ def format_error(exc: Exception) -> str:
 
 
 @contextmanager
-def status_spinner(message: str) -> Generator[None]:
-    """Show a transient TTY-only spinner on ``err_console`` for sequential setup calls."""
-    if not err_console.is_terminal:
-        yield
+def status_spinner(message: str, *, fallback_console: Console | None = None) -> Generator[None]:
+    """Show a transient TTY-only spinner on ``err_console`` for sequential setup calls.
+
+    When either ``err_console`` or ``fallback_console`` is not a terminal, emits the
+    message once to ``fallback_console`` instead of rendering a spinner, avoiding
+    duplicate status lines on interactive TTYs while preserving non-TTY log output.
+    """
+    if err_console.is_terminal and (fallback_console is None or fallback_console.is_terminal):
+        with Live(
+            Spinner("dots", text=Text(strip_ansi(message), style="status")),
+            console=err_console,
+            transient=True,
+            redirect_stdout=False,
+            redirect_stderr=False,
+        ):
+            yield
         return
-    with Live(
-        Spinner("dots", text=Text(strip_ansi(message), style="status")),
-        console=err_console,
-        transient=True,
-        redirect_stdout=False,
-        redirect_stderr=False,
-    ):
-        yield
+    if fallback_console is not None:
+        emit_line(fallback_console, f"🔍 {message}", style="info")
+    yield
 
 
 def prefixed_line(repo_label: str | None = None) -> Text:
@@ -143,6 +154,6 @@ def render_repo_header(
     meta_text = Text(f"({strip_ansi(model)} · {strip_ansi(mode_str)})", style="muted")
     single_line_width = cell_len(title_text.plain) + 2 + cell_len(meta_text.plain) + _RULE_RIGHT_PADDING
     if single_line_width <= target_console.width:
-        target_console.print(Rule(Text.assemble(title_text, "  ", meta_text), align="left", style="dim cyan"))
+        target_console.print(Rule(Text.assemble(title_text, "  ", meta_text), align="left", style="border.muted"))
         return
-    target_console.print(Group(Rule(title_text, align="left", style="dim cyan"), Text.assemble("  ", meta_text)))
+    target_console.print(Group(Rule(title_text, align="left", style="border.muted"), Text.assemble("  ", meta_text)))

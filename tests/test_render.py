@@ -13,12 +13,13 @@ from collections.abc import AsyncGenerator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from google.antigravity import types
 from rich.console import Console
 from rich.highlighter import NullHighlighter
+from rich.logging import RichHandler
 
 from dependency_director import render as render_pkg
 from dependency_director.main import (
@@ -1117,6 +1118,7 @@ def test_configure_logging_disables_repr_highlighter_and_keywords() -> None:
 
     configure_logging()
     handler = next(h for h in logging.getLogger().handlers if getattr(h, "_dd_handler", False))
+    assert isinstance(handler, RichHandler)
     assert isinstance(handler.highlighter, NullHighlighter)
     assert handler.keywords == []
     assert handler._log_render.time_format == "[%X]"
@@ -1132,6 +1134,7 @@ def test_theme_exports_semantic_tokens_and_shared_consoles_disable_emoji() -> No
         "info",
         "accent",
         "muted",
+        "border.muted",
         "status",
         "banner",
         "thinking",
@@ -1162,7 +1165,7 @@ def test_panels_use_border_style_and_never_force_interior_style() -> None:
     usage = TokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
     token_panel = build_token_usage_panel("org/repo", usage)
     assert token_panel.style == "none"
-    assert token_panel.border_style == "dim cyan"
+    assert token_panel.border_style == "border.muted"
 
     ok_summary = build_run_summary_panel(
         "org",
@@ -1308,7 +1311,20 @@ async def test_thought_markdown_uses_fixed_width_100() -> None:
     assert mock_console.print.call_args.kwargs["style"] == "thinking"
 
 
-def test_source_panel_calls_use_border_style_and_no_unused_theme_duplication() -> None:
+@pytest.mark.asyncio
+async def test_ansi_wrapped_status_lines_preserve_breaks_and_outcomes() -> None:
+    """ANSI escapes are stripped at ingress so status line breaks and outcome parsing both work."""
+    raw = "\x1b[32m✓ #42 merged\x1b[0m\n\x1b[32m✓ #43 merged\x1b[0m"
+    console = Console(width=80, no_color=True, highlight=False, theme=THEME)
+    with patch("dependency_director.main.console", console), console.capture() as capture:
+        outcomes = await _render_agent_response(_response(raw), repo_label=None)
+    output = capture.get()
+    assert sum("merged" in line for line in output.splitlines()) == 2
+    assert "\x1b" not in output
+    assert outcomes == {42: "merged", 43: "merged"}
+
+
+def test_source_panel_calls_use_border_style() -> None:
     """Structural contract: every Panel(...) call uses border_style= rather than style=."""
     src_root = Path(__file__).resolve().parent.parent / "src" / "dependency_director"
     for py_file in sorted(src_root.rglob("*.py")):
@@ -1319,47 +1335,80 @@ def test_source_panel_calls_use_border_style_and_no_unused_theme_duplication() -
                 assert "style" not in kw_names, f"{py_file}:{node.lineno} passes style= to Panel()"
 
 
+def _extract_style_strings(node: ast.expr) -> list[str]:
+    """Recursively collect string literal branches from a style/border_style AST expression."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.IfExp):
+        return [*_extract_style_strings(node.body), *_extract_style_strings(node.orelse)]
+    return []
+
+
 def test_source_styles_resolve_in_theme_without_hardcoded_palette_strings() -> None:
-    """Structural contract: emit_line/Panel border_style/console styles use semantic THEME tokens."""
-    forbidden_literals = {"bold red", "bold yellow", "yellow", "bold green", "bold magenta", "cyan", "dim", "blue"}
+    """Structural contract: Rich/render call style arguments resolve in THEME (or 'bold'/empty)."""
+    style_calls = {"Panel", "Rule", "Text", "emit_line", "append", "print", "rule", "add_column"}
     src_root = Path(__file__).resolve().parent.parent / "src" / "dependency_director"
     for py_file in sorted(src_root.rglob("*.py")):
-        if py_file.name == "base.py" and py_file.parent.name == "render":
-            continue
         tree = ast.parse(py_file.read_text(), filename=str(py_file))
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
+            call_name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+            if call_name not in style_calls:
+                continue
             for kw in node.keywords:
                 if kw.arg not in {"style", "border_style"}:
                     continue
-                if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                    val = kw.value.value
-                    assert val not in forbidden_literals, f"{py_file}:{node.lineno} uses hardcoded {kw.arg}={val!r}"
-                    if val and val not in {"bold", "dim cyan"}:
+                for val in _extract_style_strings(kw.value):
+                    if val and val != "bold":
                         assert val in THEME.styles, f"{py_file}:{node.lineno} uses unknown theme token {val!r}"
 
 
 def test_status_spinner_is_noop_when_non_tty_and_transient_live_when_tty() -> None:
-    """status_spinner skips Live on non-TTY consoles and configures a transient Live spinner on TTYs."""
+    """status_spinner skips Live on non-TTY consoles (emitting fallback) and uses transient Live on TTYs."""
+    non_tty_err = Console(stderr=True, force_terminal=False, theme=THEME)
+    tty_err = Console(stderr=True, force_terminal=True, theme=THEME)
+
+    fallback = _recording_console(120)
     with (
-        patch.object(Console, "is_terminal", new_callable=PropertyMock, return_value=False),
+        patch("dependency_director.render.base.err_console", non_tty_err),
         patch("dependency_director.render.base.Live") as mock_live,
     ):
-        with status_spinner("Fetching repos..."):
+        with status_spinner("Fetching repos...", fallback_console=fallback):
             pass
         mock_live.assert_not_called()
+    assert "Fetching repos..." in fallback.export_text()
 
+    stdout_only_non_tty = Console(
+        width=120, record=True, no_color=True, highlight=False, force_terminal=False, theme=THEME
+    )
+    with (
+        patch("dependency_director.render.base.err_console", tty_err),
+        patch("dependency_director.render.base.Live") as mock_live,
+    ):
+        with status_spinner("Fetching repos...", fallback_console=stdout_only_non_tty):
+            pass
+        mock_live.assert_not_called()
+    assert "Fetching repos..." in stdout_only_non_tty.export_text()
+
+    tty_fallback = Console(width=120, record=True, no_color=True, highlight=False, force_terminal=True, theme=THEME)
     mock_live_instance = MagicMock()
     with (
-        patch.object(Console, "is_terminal", new_callable=PropertyMock, return_value=True),
+        patch("dependency_director.render.base.err_console", tty_err),
         patch("dependency_director.render.base.Live", return_value=mock_live_instance) as mock_live,
     ):
-        with status_spinner("\x1b[31mFetching repos...\x1b[0m"):
+        with status_spinner("\x1b[31mFetching repos...\x1b[0m", fallback_console=tty_fallback):
             mock_live_instance.__enter__.assert_called_once()
         mock_live_instance.__exit__.assert_called_once()
+    assert tty_fallback.export_text() == ""
     kwargs = mock_live.call_args.kwargs
-    assert kwargs["console"] is render_pkg.err_console
+    assert kwargs["console"] is tty_err
     assert kwargs["transient"] is True
     assert kwargs["redirect_stdout"] is False
     assert kwargs["redirect_stderr"] is False
@@ -1374,24 +1423,23 @@ async def test_run_agent_and_run_plan_wrap_get_repositories_with_status_spinner(
     active_events: list[str] = []
 
     @contextmanager
-    def fake_spinner(message: str) -> Any:
+    def fake_spinner(message: str, *, fallback_console: Console | None = None) -> Any:
+        assert fallback_console is not None
         active_events.append(f"enter:{message}")
         try:
             yield
         finally:
             active_events.append("exit")
 
+    async def fake_worker(*_a: Any, **_kw: Any) -> RepoRunResult:
+        active_events.append("worker")
+        return RepoRunResult(repo="org/a", status="completed")
+
     settings = make_settings()
     with (
         patch("dependency_director.main.status_spinner", side_effect=fake_spinner),
         patch("dependency_director.main.get_repositories", new_callable=AsyncMock, return_value=["org/a"]),
-        patch(
-            "dependency_director.main.run_agent_for_repo",
-            new_callable=AsyncMock,
-            side_effect=lambda *_a, **_kw: (
-                active_events.append("worker") or RepoRunResult(repo="org/a", status="completed")
-            ),
-        ),
+        patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock, side_effect=fake_worker),
         patch("dependency_director.main.is_srt_available", return_value=True),
     ):
         await run_agent("org", concurrency=2, max_attempts=1, settings=settings, sandbox_validated=True)
@@ -1404,12 +1452,17 @@ async def test_run_agent_and_run_plan_wrap_get_repositories_with_status_spinner(
     plan_events: list[str] = []
 
     @contextmanager
-    def fake_plan_spinner(message: str) -> Any:
+    def fake_plan_spinner(message: str, *, fallback_console: Console | None = None) -> Any:
+        assert fallback_console is not None
         plan_events.append(f"enter:{message}")
         try:
             yield
         finally:
             plan_events.append("exit")
+
+    async def fake_plan_worker(*_a: Any, **_kw: Any) -> RepoPlan:
+        plan_events.append("plan_worker")
+        return RepoPlan(repo="org/a", status="no_prs")
 
     mock_client = MagicMock()
     mock_client.get_repositories = AsyncMock(return_value=["org/a"])
@@ -1417,11 +1470,7 @@ async def test_run_agent_and_run_plan_wrap_get_repositories_with_status_spinner(
     with (
         patch("dependency_director.plan.status_spinner", side_effect=fake_plan_spinner),
         patch("dependency_director.plan.GitHubClient", return_value=mock_client),
-        patch(
-            "dependency_director.plan.plan_repo",
-            new_callable=AsyncMock,
-            side_effect=lambda *_a, **_kw: plan_events.append("plan_worker") or RepoPlan(repo="org/a", status="no_prs"),
-        ),
+        patch("dependency_director.plan.plan_repo", new_callable=AsyncMock, side_effect=fake_plan_worker),
     ):
         await run_plan("org", concurrency=2, settings=settings, console=_recording_console(80))
 

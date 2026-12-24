@@ -49,7 +49,7 @@ def build_token_usage_panel(
     return Panel(
         grid,
         title=Text(f"Token Usage — {strip_ansi(repo)}"),
-        border_style="dim cyan",
+        border_style="border.muted",
     )
 
 

@@ -205,7 +205,7 @@ async def _render_agent_response(
     def _flush_text() -> None:
         if not text_buffer:
             return
-        text = "".join(text_buffer)
+        text = strip_ansi("".join(text_buffer))
         text_buffer.clear()
         # A refusal is an outcome of the tool call above it, so it reads as one
         # of those lines rather than as the model having said something.
@@ -706,9 +706,8 @@ async def run_agent(
     else:
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
         fetch_msg = f"Fetching {vis_label}repositories for owner '{owner}'..."
-        emit_line(console, f"🔍 {fetch_msg}", style="info")
         try:
-            with status_spinner(fetch_msg):
+            with status_spinner(fetch_msg, fallback_console=console):
                 repos = await get_repositories(
                     owner,
                     settings.github_token.get_secret_value(),
