@@ -5,6 +5,7 @@ import logging
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -339,6 +340,7 @@ async def run_agent_for_repo(
     repo_label: str | None = None,
 ) -> RepoRunResult:
     """Run the triage agent for a single GitHub repository."""
+    started = time.perf_counter()
     # Claims the root-logger records raised by this run; see _SdkIssueCollector.
     repo_ctx_token = current_repo.set(repo)
     client: GitHubClient | None = None
@@ -363,7 +365,11 @@ async def run_agent_for_repo(
         if not bot_prs:
             if not quiet_no_prs:
                 render_no_open_prs(console, repo)
-            return RepoRunResult(repo=repo, status="no_prs")
+            return RepoRunResult(
+                repo=repo,
+                status="no_prs",
+                duration_seconds=round(time.perf_counter() - started, 3),
+            )
 
         remaining_prs = bot_prs
         pr_outcomes: dict[int, PrOutcome] = {}
@@ -398,6 +404,7 @@ async def run_agent_for_repo(
                     repo=repo,
                     status="completed",
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
+                    duration_seconds=round(time.perf_counter() - started, 3),
                 )
 
         workspace_tmp, policies, run_command = await _prepare_agent_environment(
@@ -516,7 +523,8 @@ async def run_agent_for_repo(
                     )
 
                 token_usage = extract_token_usage(agent)
-                console.print(build_token_usage_panel(repo, token_usage))
+                elapsed = round(time.perf_counter() - started, 3)
+                console.print(build_token_usage_panel(repo, token_usage, duration_seconds=elapsed))
                 run_status: Literal["completed", "incomplete"] = (
                     "incomplete" if (stopped_early or issues.messages) else "completed"
                 )
@@ -525,6 +533,7 @@ async def run_agent_for_repo(
                     status=run_status,
                     usage=token_usage,
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
+                    duration_seconds=elapsed,
                 )
         except Exception as e:
             logger.exception("Agent execution failed for %s", repo)
@@ -540,6 +549,7 @@ async def run_agent_for_repo(
                 usage=extract_token_usage(agent) if agent is not None else TokenUsage(),
                 error=err_text,
                 pr_counts=PrCounts.from_outcomes(pr_outcomes),
+                duration_seconds=round(time.perf_counter() - started, 3),
             )
     finally:
         try:
@@ -730,6 +740,7 @@ async def run_agent(
         async def worker(idx: int, r: str) -> RepoRunResult:
             progress = f"[{idx:>{idx_width}}/{total_repos}]"
             repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
+            worker_started = time.perf_counter()
             async with semaphore:
                 try:
                     result = await run_agent_for_repo(
@@ -749,7 +760,12 @@ async def run_agent(
                         f"❌ {progress} Error processing repository {r}: {err_msg}",
                         style="bold red",
                     )
-                    return RepoRunResult(repo=r, status="failed", error=err_msg)
+                    return RepoRunResult(
+                        repo=r,
+                        status="failed",
+                        error=err_msg,
+                        duration_seconds=round(time.perf_counter() - worker_started, 3),
+                    )
 
                 if result.status == "no_prs":
                     emit_line(console, f"⏭ {progress} {r} — no open bot PRs", style="dim")
@@ -774,6 +790,7 @@ async def run_agent(
                     )
                 return result
 
+        scan_started = time.perf_counter()
         results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
         render_run_summary(
             console,
@@ -781,6 +798,7 @@ async def run_agent(
             list(results),
             visibility=effective_visibility,
             dry_run=dry_run,
+            duration_seconds=round(time.perf_counter() - scan_started, 3),
         )
         return list(results)
 

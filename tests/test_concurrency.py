@@ -1055,7 +1055,14 @@ async def test_run_agent_multi_repo_progress_compact_skip_and_summary_panel(
     assert "Input: 1,300 (Cached: 500)" in output
     assert "Output: 325 (Thinking: 125)" in output
     assert "Total: 1,625" in output
+    assert "Duration" in output
     assert "test-owner/repo-partial-fail, test-owner/repo-timeout" in output
+
+
+def _assert_repo_result_matches(actual: RepoRunResult, expected: RepoRunResult) -> None:
+    """Assert RepoRunResult matches expected fields and carries a non-negative duration."""
+    assert actual.duration_seconds is not None and actual.duration_seconds >= 0.0
+    assert actual._replace(duration_seconds=None) == expected
 
 
 @pytest.mark.asyncio
@@ -1079,7 +1086,7 @@ async def test_run_agent_for_repo_returns_structured_results(
             max_attempts=3,
             quiet_no_prs=True,
         )
-    assert res_idle == RepoRunResult(repo="test-owner/idle", status="no_prs")
+    _assert_repo_result_matches(res_idle, RepoRunResult(repo="test-owner/idle", status="no_prs"))
     assert "Open Pull Requests (Initial List)" not in capsys.readouterr().out
 
     # 2. failed when agent.chat raises (preserving partial token spend)
@@ -1096,17 +1103,20 @@ async def test_run_agent_for_repo_returns_structured_results(
         max_attempts=3,
         dry_run=True,
     )
-    assert res_failed == RepoRunResult(
-        repo="test-owner/fail",
-        status="failed",
-        usage=TokenUsage(
-            input_tokens=120,
-            cached_tokens=40,
-            output_tokens=30,
-            thinking_tokens=10,
-            total_tokens=150,
+    _assert_repo_result_matches(
+        res_failed,
+        RepoRunResult(
+            repo="test-owner/fail",
+            status="failed",
+            usage=TokenUsage(
+                input_tokens=120,
+                cached_tokens=40,
+                output_tokens=30,
+                thinking_tokens=10,
+                total_tokens=150,
+            ),
+            error="ReadTimeout",
         ),
-        error="ReadTimeout",
     )
 
     # 3. completed with token counts
@@ -1125,15 +1135,18 @@ async def test_run_agent_for_repo_returns_structured_results(
         max_attempts=3,
         dry_run=True,
     )
-    assert res_ok == RepoRunResult(
-        repo="test-owner/ok",
-        status="completed",
-        usage=TokenUsage(
-            input_tokens=500,
-            cached_tokens=200,
-            output_tokens=150,
-            thinking_tokens=50,
-            total_tokens=650,
+    _assert_repo_result_matches(
+        res_ok,
+        RepoRunResult(
+            repo="test-owner/ok",
+            status="completed",
+            usage=TokenUsage(
+                input_tokens=500,
+                cached_tokens=200,
+                output_tokens=150,
+                thinking_tokens=50,
+                total_tokens=650,
+            ),
         ),
     )
 
@@ -1242,11 +1255,14 @@ async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
             dry_run=False,
         )
 
-    assert result == RepoRunResult(
-        repo="test-owner/green-repo",
-        status="completed",
-        usage=TokenUsage(),
-        pr_counts=PrCounts(merged=len(settings.bots)),
+    _assert_repo_result_matches(
+        result,
+        RepoRunResult(
+            repo="test-owner/green-repo",
+            status="completed",
+            usage=TokenUsage(),
+            pr_counts=PrCounts(merged=len(settings.bots)),
+        ),
     )
     mock_agent_class.assert_not_called()
     mock_prepare.assert_not_awaited()
@@ -1274,11 +1290,14 @@ async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
             dry_run=True,
         )
 
-    assert result == RepoRunResult(
-        repo="test-owner/green-repo",
-        status="completed",
-        usage=TokenUsage(),
-        pr_counts=PrCounts(),
+    _assert_repo_result_matches(
+        result,
+        RepoRunResult(
+            repo="test-owner/green-repo",
+            status="completed",
+            usage=TokenUsage(),
+            pr_counts=PrCounts(),
+        ),
     )
     mock_agent_class.assert_not_called()
     output = capsys.readouterr().out

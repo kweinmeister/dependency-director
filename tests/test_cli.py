@@ -1,6 +1,7 @@
 """Tests for the dependency-director command-line interface."""
 
 import json
+import logging
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,7 +14,7 @@ from rich.theme import Theme
 
 from dependency_director.cli import cli
 from dependency_director.config import Settings
-from dependency_director.github_client import GitHubNotFoundError
+from dependency_director.github_client import GitHubClient, GitHubNotFoundError
 from dependency_director.main import (
     GITHUB_HOSTS,
     _build_agent_prompt,
@@ -23,7 +24,7 @@ from dependency_director.main import (
 )
 from dependency_director.metrics import RepoRunResult
 from dependency_director.render import BANNER_MIN_WIDTH, format_error
-from dependency_director.schemas import PullRequest, RepositoryPayload
+from dependency_director.schemas import PlannedPr, PlanReport, PullRequest, RepoPlan, RepositoryPayload
 
 from .conftest import make_settings
 
@@ -1211,3 +1212,218 @@ async def test_run_agent_for_repo_agent_aenter_failure_returns_failed_result(git
     assert result.status == "failed"
     assert "RuntimeError: startup failed" in result.error
     mock_client.close.assert_awaited_once()
+
+
+def _make_sample_plan_report(*, duration_seconds: float | None = 0.5) -> PlanReport:
+    """Build a representative PlanReport for CLI export tests."""
+    return PlanReport(
+        target="my-org",
+        visibility="public",
+        repos=[
+            RepoPlan(
+                repo="my-org/app",
+                status="planned",
+                duration_seconds=0.42,
+                prs=[
+                    PlannedPr(
+                        number=7,
+                        title="bump ruff",
+                        author="dependabot[bot]",
+                        head_sha="abc123",
+                        base_ref="main",
+                        ci_status="GREEN",
+                        merge_status="CLEAN",
+                        action="merge",
+                    ),
+                ],
+            ),
+        ],
+        duration_seconds=duration_seconds,
+    )
+
+
+def _make_bot_pr(number: int, title: str = "bump httpx") -> PullRequest:
+    """Build a minimal open dependency-bot PullRequest for CLI plan tests."""
+    return PullRequest.model_validate(
+        {
+            "number": number,
+            "title": title,
+            "user": {"login": "dependabot[bot]"},
+            "created_at": "2026-06-08T00:00:00Z",
+            "base": {"ref": "main"},
+            "head": {"ref": f"dependabot/pkg-{number}", "sha": f"sha-{number}"},
+        },
+    )
+
+
+def test_cli_exposes_log_level_and_output_flags() -> None:
+    """--log-level and --output/-o must appear in --help with concise descriptions."""
+    result = CliRunner().invoke(cli, ["--help"])
+    assert result.exit_code == 0
+    assert "--log-level" in result.output
+    assert "DEPDIRECTOR_LOG_LEVEL" in result.output
+    assert "-o, --output" in result.output
+    assert "--plan" in result.output
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "env_log_level", "expected_level"),
+    [
+        (["--log-level", "DEBUG"], "error", "DEBUG"),
+        ([], "info", "INFO"),
+        (["--plan", "--log-level", "ERROR"], "debug", "ERROR"),
+        (["--plan"], "debug", "DEBUG"),
+    ],
+)
+def test_cli_log_level_configures_logging(
+    extra_args: list[str],
+    env_log_level: str,
+    expected_level: str,
+) -> None:
+    """--log-level overrides DEPDIRECTOR_LOG_LEVEL on both default and --plan paths."""
+    settings = make_settings(log_level=env_log_level)
+    httpx_logger = logging.getLogger("httpx")
+    saved_httpx_level = httpx_logger.level
+    try:
+        with (
+            patch("dependency_director.cli.Settings", return_value=settings),
+            patch("dependency_director.main.Settings", return_value=settings),
+            patch("dependency_director.main.run_agent", new_callable=AsyncMock),
+            patch("dependency_director.plan.run_plan", new_callable=AsyncMock),
+        ):
+            result = CliRunner().invoke(cli, ["owner", *extra_args])
+
+        assert result.exit_code == 0
+        expected_num = logging.getLevelNamesMapping()[expected_level]
+        assert logging.getLogger("dependency_director").level == expected_num
+        assert logging.getLogger().level == expected_num
+        assert httpx_logger.level == max(expected_num, logging.WARNING)
+    finally:
+        httpx_logger.setLevel(saved_httpx_level)
+
+
+def test_cli_log_level_rejects_invalid_choice() -> None:
+    """Invalid --log-level exits 2 with empty stdout."""
+    with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(cli, ["owner", "--log-level", "verbose"])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    mock_run.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_error"),
+    [
+        (["owner", "--output", "plan.json"], "--output is only supported with --plan."),
+        (["owner", "-o", "-"], "--output is only supported with --plan."),
+        (["owner", "--plan", "--output", ""], "--output path must not be empty."),
+        (["owner", "--plan", "-o", "   "], "--output path must not be empty."),
+    ],
+    ids=["long-without-plan", "stdout-without-plan", "empty-path", "whitespace-path"],
+)
+def test_cli_output_validation_errors(args: list[str], expected_error: str) -> None:
+    """Invalid --output invocations exit 2 on stderr with empty stdout."""
+    with (
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run,
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock) as mock_plan,
+    ):
+        result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert expected_error in result.stderr
+    mock_run.assert_not_awaited()
+    mock_plan.assert_not_awaited()
+
+
+def test_cli_plan_output_to_file_writes_json_and_keeps_transcript(tmp_path: Path) -> None:
+    """--plan -o PATH prints human transcript + confirmation and writes indented UTF-8 JSON."""
+    out_file = tmp_path / "nested" / "report.json"
+    sample_report = _make_sample_plan_report()
+    settings = make_settings(gemini_api_key="", github_token="placeholder")
+    with (
+        patch("dependency_director.cli.Settings", return_value=settings),
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock, return_value=sample_report),
+    ):
+        result = CliRunner().invoke(cli, ["my-org", "--plan", "-o", str(out_file)])
+
+    assert result.exit_code == 0
+    assert "Autonomous Dependency Triage Agent" in result.stdout
+    assert f"Wrote plan report to {out_file}" in result.stdout
+    raw = out_file.read_text(encoding="utf-8")
+    assert raw.endswith("\n")
+    assert PlanReport.model_validate_json(raw) == sample_report
+
+
+def test_cli_plan_output_to_file_handles_os_error(tmp_path: Path) -> None:
+    """OSError while writing --plan JSON prints a concise error on stderr and exits 1."""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    bad_path = blocker / "plan.json"
+    settings = make_settings(gemini_api_key="", github_token="placeholder")
+    sample_report = PlanReport(target="my-org")
+    with (
+        patch("dependency_director.cli.Settings", return_value=settings),
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock, return_value=sample_report),
+    ):
+        result = CliRunner().invoke(cli, ["my-org", "--plan", "--output", str(bad_path)])
+
+    assert result.exit_code == 1
+    assert "Failed to write plan report" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("target", "extra_args", "repos", "fail_repo", "expected_statuses"),
+    [
+        ("my-org", [], ["my-org/app"], None, ["planned"]),
+        ("my-org/app", [], ["my-org/app"], None, ["planned"]),
+        ("my-org", ["--log-level", "debug"], ["my-org/app", "my-org/boom"], "my-org/boom", ["planned", "failed"]),
+        ("my-org", [], [], None, []),
+    ],
+    ids=["org-scan", "single-repo", "org-partial-failure-with-debug-logs", "empty-org"],
+)
+def test_cli_plan_output_to_stdout_emits_only_valid_json(
+    target: str,
+    extra_args: list[str],
+    repos: list[str],
+    fail_repo: str | None,
+    expected_statuses: list[str],
+) -> None:
+    """--plan -o - emits strictly valid PlanReport JSON on stdout even with failures and debug logs."""
+    mock_client = MagicMock(spec=GitHubClient)
+    mock_client.close = AsyncMock()
+    mock_client.get_repositories = AsyncMock(return_value=repos)
+    mock_client.check_repo_accessible = AsyncMock(
+        return_value=RepositoryPayload.model_validate({"name": "app", "visibility": "public"}),
+    )
+
+    async def list_prs_side_effect(owner: str, repo_name: str) -> list[PullRequest]:
+        if fail_repo == f"{owner}/{repo_name}":
+            msg = "rate limited"
+            raise RuntimeError(msg)
+        return [_make_bot_pr(12)]
+
+    mock_client.list_open_prs = AsyncMock(side_effect=list_prs_side_effect)
+    settings = make_settings(gemini_api_key="", github_token="")
+    httpx_logger = logging.getLogger("httpx")
+    saved_httpx_level = httpx_logger.level
+    try:
+        with (
+            patch("dependency_director.cli.Settings", return_value=settings),
+            patch("dependency_director.plan.GitHubClient", return_value=mock_client),
+            patch("dependency_director.plan.check_prs_ci", AsyncMock(return_value=[("GREEN", "CLEAN", "{}")])),
+        ):
+            result = CliRunner().invoke(cli, [target, "--plan", "-o", "-", *extra_args])
+    finally:
+        httpx_logger.setLevel(saved_httpx_level)
+
+    assert result.exit_code == (1 if "failed" in expected_statuses else 0)
+    assert "Autonomous Dependency Triage Agent" not in result.stdout
+    assert "Plan Summary" not in result.stdout
+    assert "Failed planning repository" not in result.stdout
+    assert "GITHUB_TOKEN is not set" in result.stderr
+    report = PlanReport.model_validate(json.loads(result.stdout))
+    assert report.target == target
+    assert [r.status for r in report.repos] == expected_statuses
+    if expected_statuses:
+        assert report.duration_seconds is not None and report.duration_seconds >= 0.0
+        assert all(r.duration_seconds is not None and r.duration_seconds >= 0.0 for r in report.repos)

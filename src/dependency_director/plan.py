@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sys
+import time
 from collections.abc import Sequence
 
 from rich.console import Console
@@ -72,6 +73,7 @@ async def plan_repo(
     console: Console | None = None,
 ) -> RepoPlan:
     """Inspect a single repository read-only and classify its open dependency-bot PRs."""
+    started = time.perf_counter()
     active_console = console or default_console
     repo_ctx_token = current_repo.set(repo)
     try:
@@ -81,7 +83,11 @@ async def plan_repo(
         if not bot_prs:
             if not quiet_no_prs:
                 render_no_open_prs(active_console, repo)
-            return RepoPlan(repo=repo, status="no_prs")
+            return RepoPlan(
+                repo=repo,
+                status="no_prs",
+                duration_seconds=round(time.perf_counter() - started, 3),
+            )
 
         statuses = await check_prs_ci(client, owner, repo_name, [pr.number for pr in bot_prs])
 
@@ -105,7 +111,12 @@ async def plan_repo(
         for item in planned_prs:
             emit_line(active_console, format_planned_pr_line(item, label_prefix=label_prefix))
 
-        return RepoPlan(repo=repo, status="planned", prs=planned_prs)
+        return RepoPlan(
+            repo=repo,
+            status="planned",
+            prs=planned_prs,
+            duration_seconds=round(time.perf_counter() - started, 3),
+        )
     finally:
         current_repo.reset(repo_ctx_token)
 
@@ -138,6 +149,7 @@ async def run_plan(
             if not check_repo_visibility(repo, repo_info, effective_visibility, console=active_console):
                 return PlanReport(target=repo, visibility=effective_visibility)
 
+            scan_started = time.perf_counter()
             try:
                 repo_plan = await plan_repo(
                     repo,
@@ -154,10 +166,21 @@ async def run_plan(
                     f"❌ Failed planning repository: {repo}: {err_msg}",
                     style="bold red",
                 )
-                repo_plan = RepoPlan(repo=repo, status="failed", error=err_msg)
+                repo_plan = RepoPlan(
+                    repo=repo,
+                    status="failed",
+                    error=err_msg,
+                    duration_seconds=round(time.perf_counter() - scan_started, 3),
+                )
 
-            report = PlanReport(target=repo, visibility=effective_visibility, repos=[repo_plan])
-            render_plan_summary(active_console, report)
+            total_duration = round(time.perf_counter() - scan_started, 3)
+            report = PlanReport(
+                target=repo,
+                visibility=effective_visibility,
+                repos=[repo_plan],
+                duration_seconds=total_duration,
+            )
+            render_plan_summary(active_console, report, duration_seconds=total_duration)
             return report
 
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
@@ -193,6 +216,7 @@ async def run_plan(
         async def worker(idx: int, r: str) -> RepoPlan:
             progress = f"[{idx:>{idx_width}}/{total_repos}]"
             repo_label = r.rsplit("/", 1)[-1] if concurrency > 1 else None
+            worker_started = time.perf_counter()
             async with semaphore:
                 try:
                     repo_plan = await plan_repo(
@@ -213,15 +237,27 @@ async def run_plan(
                         f"❌ {progress} Failed planning repository: {r}: {err_msg}",
                         style="bold red",
                     )
-                    return RepoPlan(repo=r, status="failed", error=err_msg)
+                    return RepoPlan(
+                        repo=r,
+                        status="failed",
+                        error=err_msg,
+                        duration_seconds=round(time.perf_counter() - worker_started, 3),
+                    )
 
                 if repo_plan.status == "no_prs":
                     emit_line(active_console, f"⏭ {progress} {r} — no open bot PRs", style="dim")
                 return repo_plan
 
+        scan_started = time.perf_counter()
         results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
-        report = PlanReport(target=owner, visibility=effective_visibility, repos=list(results))
-        render_plan_summary(active_console, report)
+        total_duration = round(time.perf_counter() - scan_started, 3)
+        report = PlanReport(
+            target=owner,
+            visibility=effective_visibility,
+            repos=list(results),
+            duration_seconds=total_duration,
+        )
+        render_plan_summary(active_console, report, duration_seconds=total_duration)
         return report
     finally:
         await client.close()

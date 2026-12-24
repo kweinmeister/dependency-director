@@ -377,6 +377,42 @@ def test_settings_visibility_rejects_invalid_values(
         _load_settings()
 
 
+def test_settings_log_level_defaults_to_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify DEPDIRECTOR_LOG_LEVEL defaults to 'warning' when unset."""
+    monkeypatch.delenv("DEPDIRECTOR_LOG_LEVEL", raising=False)
+    assert Settings(_env_file=None).log_level == "warning"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("debug", "debug"),
+        (" INFO ", "info"),
+        ("Warning", "warning"),
+        ("ERROR", "error"),
+    ],
+)
+def test_settings_log_level_normalizes_env_value(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+    expected: str,
+) -> None:
+    """Verify DEPDIRECTOR_LOG_LEVEL strips whitespace and lowercases values."""
+    monkeypatch.setenv("DEPDIRECTOR_LOG_LEVEL", raw)
+    assert Settings(_env_file=None).log_level == expected
+
+
+@pytest.mark.parametrize("invalid_value", ["", "   ", "verbose"])
+def test_settings_log_level_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_value: str,
+) -> None:
+    """Verify blank and unknown DEPDIRECTOR_LOG_LEVEL values fail loudly."""
+    monkeypatch.setenv("DEPDIRECTOR_LOG_LEVEL", invalid_value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
 @pytest.mark.asyncio
 async def test_repo_without_bot_prs_skips_workspace_and_sandbox_setup(
     mock_agent_class: MagicMock,

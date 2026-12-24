@@ -120,6 +120,7 @@ class RepoRunResult(NamedTuple):
     usage: TokenUsage = TokenUsage()
     error: str = ""
     pr_counts: PrCounts = PrCounts()
+    duration_seconds: float | None = None
 
 
 def extract_token_usage(agent: Any) -> TokenUsage:
