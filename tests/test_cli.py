@@ -1581,7 +1581,9 @@ def test_cli_help_groups_and_orders_options() -> None:
     ]
     positions = [output.index(marker) for marker in expected_markers]
     assert positions == sorted(positions)
-    assert "private and org-internal require GITHUB_TOKEN" in " ".join(output.split())
+    normalized = " ".join(output.split())
+    assert "private and org-internal require GITHUB_TOKEN" in normalized
+    assert "untouched green PRs merge by default unless --dry-run is set" in normalized
 
 
 def test_cli_all_options_assigned_to_help_group() -> None:

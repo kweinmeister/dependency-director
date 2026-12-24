@@ -375,6 +375,7 @@ async def run_agent_for_repo(
         remaining_prs = bot_prs
         pr_outcomes: dict[int, PrOutcome] = {}
         if not verify_all and not hint:
+            fast_path_outcomes: dict[int, PrOutcome] = {}
             remaining_prs = await try_merge_green_prs_fast_path(
                 owner,
                 repo_name,
@@ -385,21 +386,24 @@ async def run_agent_for_repo(
                 progress_prefix=progress_prefix or "",
                 repo_label=repo_label,
                 console=console,
+                outcomes=None if dry_run else fast_path_outcomes,
+                get_branch_ci_status=getattr(tools, "get_branch_ci_status", None),
             )
             if not dry_run:
-                # Set-diff by PR number instead of a positional slice so this stays
-                # accurate even if the fast path skips a non-leading PR.
+                # Prefer the exact outcome reported by fast path (merged vs rebased);
+                # fall back to "merged" only if a mock omits populating outcomes.
                 remaining_nums = {pr.number for pr in remaining_prs}
                 for pr in bot_prs:
                     if pr.number not in remaining_nums:
-                        pr_outcomes[pr.number] = "merged"
+                        pr_outcomes[pr.number] = fast_path_outcomes.get(pr.number, "merged")
             if not remaining_prs:
                 if not progress_prefix:
-                    msg = (
-                        f"[DRY-RUN] Fast-path simulated merging all green PRs for {repo} (0 LLM tokens)."
-                        if dry_run
-                        else f"Fast-path merged all green PRs for {repo} (0 LLM tokens)."
-                    )
+                    if dry_run:
+                        msg = f"[DRY-RUN] Fast-path simulated merging all green PRs for {repo} (0 LLM tokens)."
+                    elif "rebased" in pr_outcomes.values():
+                        msg = f"Fast-path handled all PRs for {repo} (0 LLM tokens)."
+                    else:
+                        msg = f"Fast-path merged all green PRs for {repo} (0 LLM tokens)."
                     emit_line(console, f"\n✨ {msg}", style="success")
                 return RepoRunResult(
                     repo=repo,

@@ -112,11 +112,8 @@ def render_policy_denial(
 
 
 def render_cleaned_text(target_console: Console, cleaned: str, *, repo_label: str | None = None) -> None:
-    """Render cleaned agent output, prefixing status lines when ``repo_label`` is set."""
+    """Render cleaned agent output with uniform 2-space status-line indentation."""
     cleaned = strip_ansi(cleaned)
-    if not repo_label:
-        target_console.print(Markdown(cleaned))
-        return
     md_lines: list[str] = []
     in_fence = False
 
@@ -135,8 +132,7 @@ def render_cleaned_text(target_console: Console, cleaned: str, *, repo_label: st
             continue
         if not in_fence and stripped.startswith(STATUS_GLYPHS):
             _flush_md()
-            status_line = Text()
-            status_line.append(f"[{strip_ansi(repo_label)}] ", style="muted")
+            status_line = prefixed_line(repo_label)
             status_line.append(stripped)
             target_console.print(status_line)
         else:

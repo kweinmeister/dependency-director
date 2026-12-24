@@ -1318,6 +1318,51 @@ async def test_run_agent_for_repo_fast_path_skips_agent_and_workspace(
 
 
 @pytest.mark.asyncio
+async def test_run_agent_for_repo_fast_path_counts_rebased_prs_separately_from_merged(
+    mock_agent_class: MagicMock,
+    github_token: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fast-path rebased PRs must be tallied in pr_counts.rebased, not pr_counts.merged."""
+    from dependency_director.schemas import PullRequest
+
+    settings = make_settings(
+        github_token=github_token,
+        gemini_api_key="placeholder-key",
+    )
+    pr1 = PullRequest.model_validate(
+        {"number": 1, "title": "bump a", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+    pr2 = PullRequest.model_validate(
+        {"number": 2, "title": "bump b", "user": {"login": "dependabot[bot]"}, "base": {"ref": "main"}},
+    )
+
+    async def fake_fast_path(*_args: Any, outcomes: dict[int, Any] | None = None, **_kwargs: Any) -> list[Any]:
+        if outcomes is not None:
+            outcomes[1] = "merged"
+            outcomes[2] = "rebased"
+        return []
+
+    with (
+        patch("dependency_director.github_client.GitHubClient.list_open_prs", new_callable=AsyncMock) as mock_list,
+        patch("dependency_director.main.try_merge_green_prs_fast_path", side_effect=fake_fast_path),
+    ):
+        mock_list.return_value = [pr1, pr2]
+        result = await run_agent_for_repo(
+            repo="test-owner/rebased-repo",
+            settings=settings,
+            max_attempts=3,
+            dry_run=False,
+        )
+
+    assert result.status == "completed"
+    assert result.pr_counts == PrCounts(merged=1, rebased=1)
+    mock_agent_class.assert_not_called()
+    output = capsys.readouterr().out
+    assert "Fast-path handled all PRs for test-owner/rebased-repo (0 LLM tokens)." in output
+
+
+@pytest.mark.asyncio
 async def test_run_agent_for_repo_fast_path_dry_run_completion_message(
     mock_agent_class: MagicMock,
     github_token: str,

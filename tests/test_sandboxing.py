@@ -1933,3 +1933,21 @@ def test_load_srt_settings_rejects_non_utf8(tmp_path: Path) -> None:
     assert loaded is None
     assert err is not None
     assert "not valid UTF-8" in err
+
+
+@pytest.mark.asyncio
+async def test_sandbox_allows_unix_sockets_scoped_to_workspace(
+    tmp_path: Path,
+    async_fs: type[AsyncFSHelper],
+) -> None:
+    """create_run_command_tool grants workspace-scoped allowUnixSockets without exposing host /tmp."""
+    workspace = str(tmp_path / "workspace")
+    await async_fs.mkdir(workspace)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text('{"network": {}, "filesystem": {}}')
+    run_command = create_run_command_tool(workspace, srt_settings_path=str(settings_file))
+    args = (await _capture_sandbox_exec(run_command)).args
+    config_path = args[args.index("--settings") + 1]
+    network = json.loads(await async_fs.read_text(config_path))["network"]
+    assert network["allowUnixSockets"] == [workspace]
+    assert "/tmp" not in network["allowUnixSockets"]

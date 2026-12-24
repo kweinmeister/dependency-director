@@ -275,20 +275,23 @@ async def test_fast_path_dry_run_skips_wait_and_mutations(capsys: pytest.Capture
     [
         ("RED", "CLEAN"),
         ("PENDING", "CLEAN"),
-        ("GREEN", "CONFLICT"),
-        ("GREEN", "BEHIND"),
         ("GREEN", "BLOCKED"),
         ("GREEN", "UNKNOWN"),
+        ("RED", "CONFLICT"),
     ],
 )
-async def test_fast_path_mixed_repo_returns_all_prs_untouched(bad_ci: CiStatus, bad_merge: MergeStatus) -> None:
-    """If ANY PR is not immediately green & clean, return all PRs untouched to the LLM agent."""
+async def test_fast_path_no_fast_pathable_prs_returns_all_untouched(
+    bad_ci: CiStatus,
+    bad_merge: MergeStatus,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When no PR is green/clean or bot-rebaseable, return all PRs untouched without printing a fast-path header."""
     prs = [_make_pr(1), _make_pr(2)]
     client = _make_mock_client()
 
     mock_check_ci = AsyncMock(
         side_effect=[
-            _pr_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status(1, ci_status=bad_ci, merge_status=bad_merge),
             _pr_status(2, ci_status=bad_ci, merge_status=bad_merge),
         ],
     )
@@ -305,6 +308,181 @@ async def test_fast_path_mixed_repo_returns_all_prs_untouched(bad_ci: CiStatus, 
 
     assert remaining == prs
     client.merge_pr.assert_not_awaited()
+    client.comment_on_pr.assert_not_awaited()
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_ci", "bad_merge"),
+    [
+        ("RED", "CLEAN"),
+        ("PENDING", "CLEAN"),
+        ("GREEN", "BLOCKED"),
+        ("GREEN", "UNKNOWN"),
+    ],
+)
+async def test_fast_path_mixed_green_and_other_drains_green_and_hands_off_rest(
+    bad_ci: CiStatus,
+    bad_merge: MergeStatus,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In mixed repos, merge GREEN PRs on the fast path and hand only non-fast-path PRs to the agent."""
+    prs = [_make_pr(1), _make_pr(2)]
+    client = _make_mock_client()
+    outcomes: dict[int, Any] = {}
+
+    mock_check_ci = AsyncMock(
+        side_effect=[
+            _pr_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status(2, ci_status=bad_ci, merge_status=bad_merge),
+        ],
+    )
+
+    with patch("dependency_director.fast_path._check_ci", mock_check_ci):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            outcomes=outcomes,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert outcomes == {1: "merged"}
+    client.merge_pr.assert_awaited_once_with("owner", "repo", 1)
+    assert "Handing 1 remaining PR(s) to agent." in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mixed_green_and_red_prechecks_shared_base_before_merge() -> None:
+    """Pre-warm get_branch_ci_status on shared RED base_refs before merging any GREEN PR into them."""
+    prs = [_make_pr(1), _make_pr(2)]
+    client = _make_mock_client()
+    call_order: list[str] = []
+
+    async def fake_branch_ci(_owner: str, _repo: str, branch: str) -> str:
+        call_order.append(f"branch_ci:{branch}")
+        return '{"branch":"main","ci_status":"GREEN","checks":[]}'
+
+    async def fake_merge(_owner: str, _repo: str, pr_number: int) -> dict[str, Any]:
+        call_order.append(f"merge:{pr_number}")
+        return {"message": "merged"}
+
+    client.merge_pr = AsyncMock(side_effect=fake_merge)
+    mock_check_ci = AsyncMock(
+        side_effect=[
+            _pr_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status(2, ci_status="RED", merge_status="CLEAN"),
+        ],
+    )
+
+    with patch("dependency_director.fast_path._check_ci", mock_check_ci):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            get_branch_ci_status=fake_branch_ci,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert call_order == ["branch_ci:main", "merge:1"]
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mixed_precheck_transient_error_hands_all_prs_to_agent() -> None:
+    """If pre-checking a shared RED base fails transiently, hand all PRs untouched to the agent."""
+    prs = [_make_pr(1), _make_pr(2)]
+    client = _make_mock_client()
+    failing_branch_ci = AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
+    mock_check_ci = AsyncMock(
+        side_effect=[
+            _pr_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status(2, ci_status="RED", merge_status="CLEAN"),
+        ],
+    )
+
+    with patch("dependency_director.fast_path._check_ci", mock_check_ci):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            get_branch_ci_status=failing_branch_ci,
+        )
+
+    assert remaining == prs
+    client.merge_pr.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("merge_status", ["CONFLICT", "BEHIND"])
+async def test_fast_path_mixed_green_and_conflict_merges_then_rebases_at_zero_tokens(
+    merge_status: MergeStatus,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """GREEN + initial CONFLICT/BEHIND (bot-only) merges GREEN first, then rebases with 0 LLM tokens."""
+    prs = [_make_pr(1), _make_pr(2)]
+    client = _make_mock_client()
+    outcomes: dict[int, Any] = {}
+
+    mock_check_ci = AsyncMock(
+        side_effect=[
+            _pr_status(1, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status(2, ci_status="GREEN", merge_status=merge_status),
+        ],
+    )
+
+    with patch("dependency_director.fast_path._check_ci", mock_check_ci):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            outcomes=outcomes,
+        )
+
+    assert remaining == []
+    assert outcomes == {1: "merged", 2: "rebased"}
+    client.merge_pr.assert_awaited_once_with("owner", "repo", 1)
+    client.comment_on_pr.assert_awaited_once_with("owner", "repo", 2, "@dependabot rebase")
+    stdout = capsys.readouterr().out
+    assert f"• #2 bump pkg-2 — {merge_status}" in stdout
+    assert f"→ Rebasing #2 ({merge_status.lower()})" in stdout
+    assert "⏭ #2 skipped (rebase requested)" in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_initial_conflict_dry_run_simulates_rebase(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Dry-run simulates bot-only rebase without commenting on GitHub."""
+    prs = [_make_pr(1)]
+    client = _make_mock_client()
+    mock_check_ci = AsyncMock(return_value=_pr_status(1, ci_status="GREEN", merge_status="CONFLICT"))
+
+    with patch("dependency_director.fast_path._check_ci", mock_check_ci):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=True,
+        )
+
+    assert remaining == []
+    client.comment_on_pr.assert_not_awaited()
+    assert "[DRY-RUN] Would have commented '@dependabot rebase'" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio
@@ -669,8 +847,72 @@ async def test_fast_path_mid_sequence_wait_timeout_hands_off_remaining() -> None
 
 
 @pytest.mark.asyncio
-async def test_fast_path_mid_sequence_405_on_merge_hands_off_remaining() -> None:
-    """When merging PR #2 hits GitHub 405, stop fast-path and hand [#2, #3] to the agent."""
+async def test_fast_path_mid_sequence_405_conflict_rebases_and_merges_later_prs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When merging PR #2 hits GitHub 405 from a stale-mergeability conflict race, rebase #2 and still merge #3."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+    outcomes: dict[int, Any] = {}
+
+    request = httpx.Request("PUT", "https://api.github.com/repos/owner/repo/pulls/2/merge")
+    response_405 = httpx.Response(405, request=request)
+    http_405 = httpx.HTTPStatusError("405 Method Not Allowed", request=request, response=response_405)
+
+    async def merge_side_effect(_owner: str, _repo: str, pr_number: int) -> dict[str, Any]:
+        if pr_number == 2:
+            raise http_405
+        return {"message": "Pull Request successfully merged"}
+
+    client.merge_pr = AsyncMock(side_effect=merge_side_effect)
+
+    mock_check_ci = AsyncMock(
+        side_effect=[
+            _pr_status(1),
+            _pr_status(2),
+            _pr_status(3),
+            # Re-check after 405 reveals PR #2 is now CONFLICT.
+            _pr_status(2, ci_status="GREEN", merge_status="CONFLICT"),
+        ],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _pr_status_json(2, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+            outcomes=outcomes,
+        )
+
+    assert remaining == []
+    assert outcomes == {1: "merged", 2: "rebased", 3: "merged"}
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 2),
+        ("owner", "repo", 3),
+    ]
+    client.comment_on_pr.assert_awaited_once_with("owner", "repo", 2, "@dependabot rebase")
+    stdout = capsys.readouterr().out
+    assert "→ Rebasing #2 (conflict)" in stdout
+    assert "⏭ #2 skipped (rebase requested)" in stdout
+    assert "✓ #3 merged" in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_405_non_conflict_hands_off_remaining() -> None:
+    """When merging PR #2 hits GitHub 405 and re-check is not CONFLICT/BEHIND, hand [#2, #3] to the agent."""
     prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
     client = _make_mock_client()
 
@@ -686,7 +928,13 @@ async def test_fast_path_mid_sequence_405_on_merge_hands_off_remaining() -> None
     client.merge_pr = AsyncMock(side_effect=merge_side_effect)
 
     mock_check_ci = AsyncMock(
-        side_effect=[_pr_status(1), _pr_status(2), _pr_status(3)],
+        side_effect=[
+            _pr_status(1),
+            _pr_status(2),
+            _pr_status(3),
+            # Re-check after 405 shows BLOCKED (not rebaseable).
+            _pr_status(2, ci_status="GREEN", merge_status="BLOCKED"),
+        ],
     )
     mock_wait_for_ci = AsyncMock(return_value=_pr_status_json(2))
 
@@ -708,6 +956,69 @@ async def test_fast_path_mid_sequence_405_on_merge_hands_off_remaining() -> None
         ("owner", "repo", 1),
         ("owner", "repo", 2),
     ]
+    client.comment_on_pr.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fast_path_mid_sequence_405_human_commit_hands_off_only_conflicting_pr() -> None:
+    """When 405 re-check shows CONFLICT on a human-edited branch, hand #2 to the agent and still merge #3."""
+    prs = [_make_pr(1), _make_pr(2), _make_pr(3)]
+    client = _make_mock_client()
+    client.list_pr_commits = AsyncMock(
+        return_value=[
+            {
+                "sha": "human-sha",
+                "author": {"login": "human-dev"},
+                "commit": {"author": {"date": "2026-06-02T00:00:00Z"}, "committer": {"date": "2026-06-02T00:00:00Z"}},
+            },
+        ],
+    )
+
+    request = httpx.Request("PUT", "https://api.github.com/repos/owner/repo/pulls/2/merge")
+    response_405 = httpx.Response(405, request=request)
+    http_405 = httpx.HTTPStatusError("405 Method Not Allowed", request=request, response=response_405)
+
+    async def merge_side_effect(_owner: str, _repo: str, pr_number: int) -> dict[str, Any]:
+        if pr_number == 2:
+            raise http_405
+        return {"message": "Pull Request successfully merged"}
+
+    client.merge_pr = AsyncMock(side_effect=merge_side_effect)
+    mock_check_ci = AsyncMock(
+        side_effect=[
+            _pr_status(1),
+            _pr_status(2),
+            _pr_status(3),
+            _pr_status(2, ci_status="GREEN", merge_status="CONFLICT"),
+        ],
+    )
+    mock_wait_for_ci = AsyncMock(
+        side_effect=[
+            _pr_status_json(2, ci_status="GREEN", merge_status="CLEAN"),
+            _pr_status_json(3, ci_status="GREEN", merge_status="CLEAN"),
+        ],
+    )
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path._make_wait_for_ci", return_value=mock_wait_for_ci),
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=False,
+        )
+
+    assert [pr.number for pr in remaining] == [2]
+    assert [call.args for call in client.merge_pr.await_args_list] == [
+        ("owner", "repo", 1),
+        ("owner", "repo", 2),
+        ("owner", "repo", 3),
+    ]
+    client.comment_on_pr.assert_not_awaited()
 
 
 @pytest.mark.asyncio

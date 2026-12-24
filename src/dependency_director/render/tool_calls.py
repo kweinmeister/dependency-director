@@ -194,6 +194,35 @@ def build_tool_call_line(name: str, args_str: str, *, repo_label: str | None = N
     return tool_line
 
 
+def _split_compound_command(cmd: str) -> list[tuple[str | None, str]]:
+    """Split a shell command string into ``(operator, segment)`` pairs on unquoted ``&&``/``||``."""
+    segments: list[tuple[str | None, str]] = []
+    current_op: str | None = None
+    segment_start = 0
+
+    for match in _SHELL_TOKEN_RE.finditer(cmd):
+        token = match.group(0)
+        if token in COMPOUND_OPERATORS:
+            part = cmd[segment_start : match.start()].strip()
+            if part:
+                segments.append((current_op, part))
+            current_op = token
+            segment_start = match.end()
+
+    tail = cmd[segment_start:].strip()
+    if tail:
+        segments.append((current_op, tail))
+    return segments
+
+
+def _prepare_command_display(cmd: str, path_prefixes: Sequence[tuple[str, str]]) -> str:
+    """Normalize whitespace, shorten embedded workspace/skill paths, and compact env values."""
+    single_line_cmd = " ".join(part.strip() for part in strip_ansi(cmd).splitlines() if part.strip())
+    if path_prefixes:
+        single_line_cmd = _shorten_embedded_paths(single_line_cmd, path_prefixes)
+    return _compact_env_assignments(single_line_cmd)
+
+
 def format_tool_call(
     name: str,
     args: dict[str, Any],
@@ -206,12 +235,8 @@ def format_tool_call(
     if name == "run_command_sandboxed":
         cmd = args.get("command_line")
         if isinstance(cmd, str):
-            clean_cmd = strip_ansi(cmd)
-            if clean_cmd.strip():
-                single_line_cmd = " ".join(part.strip() for part in clean_cmd.splitlines() if part.strip())
-                if path_prefixes:
-                    single_line_cmd = _shorten_embedded_paths(single_line_cmd, path_prefixes)
-                single_line_cmd = _compact_env_assignments(single_line_cmd)
+            single_line_cmd = _prepare_command_display(cmd, path_prefixes)
+            if single_line_cmd:
                 tool_line = prefixed_line(repo_label)
                 tool_line.append("$", style="tool.name")
                 tool_line.append(" ")
@@ -233,6 +258,51 @@ def format_tool_call(
     return build_tool_call_line(name, args_str, repo_label=repo_label)
 
 
+def format_tool_call_lines(
+    name: str,
+    args: dict[str, Any],
+    *,
+    path_prefixes: Sequence[tuple[str, str]] = (),
+    omit_keys: Collection[str] = (),
+    repo_label: str | None = None,
+) -> list[Text]:
+    """Build one or more Rich Text lines for a tool invocation.
+
+    Compound ``run_command_sandboxed`` commands joined by ``&&``/``||`` are split
+    across indented continuation lines so trailing steps like ``git push`` are
+    not hidden by single-line terminal truncation.
+    """
+    if name == "run_command_sandboxed":
+        cmd = args.get("command_line")
+        if isinstance(cmd, str):
+            single_line_cmd = _prepare_command_display(cmd, path_prefixes)
+            if single_line_cmd:
+                segments = _split_compound_command(single_line_cmd)
+                if len(segments) > 1:
+                    lines: list[Text] = []
+                    for op, segment in segments:
+                        line = prefixed_line(repo_label)
+                        if op is None:
+                            line.append("$", style="tool.name")
+                            line.append(" ")
+                        else:
+                            line.append("  ")
+                            line.append(op, style="tool.name")
+                            line.append(" ")
+                        line.append(segment, style="tool.args")
+                        lines.append(line)
+                    return lines
+    return [
+        format_tool_call(
+            name,
+            args,
+            path_prefixes=path_prefixes,
+            omit_keys=omit_keys,
+            repo_label=repo_label,
+        ),
+    ]
+
+
 def render_tool_call(
     target_console: Console,
     name: str,
@@ -242,15 +312,16 @@ def render_tool_call(
     omit_keys: Collection[str] = (),
     repo_label: str | None = None,
 ) -> None:
-    """Print a single-line tool call with ellipsis truncation."""
-    target_console.print(
-        format_tool_call(
-            name,
-            args,
-            path_prefixes=path_prefixes,
-            omit_keys=omit_keys,
-            repo_label=repo_label,
-        ),
-        overflow="ellipsis",
-        no_wrap=True,
-    )
+    """Print tool call line(s) with per-line ellipsis truncation."""
+    for line in format_tool_call_lines(
+        name,
+        args,
+        path_prefixes=path_prefixes,
+        omit_keys=omit_keys,
+        repo_label=repo_label,
+    ):
+        target_console.print(
+            line,
+            overflow="ellipsis",
+            no_wrap=True,
+        )

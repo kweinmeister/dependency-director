@@ -1487,3 +1487,42 @@ async def test_run_agent_and_run_plan_wrap_get_repositories_with_status_spinner(
     assert plan_events[0].startswith("enter:Fetching repositories for owner 'org'")
     assert plan_events[1] == "exit"
     assert plan_events[2] == "plan_worker"
+
+
+@pytest.mark.asyncio
+async def test_agent_status_lines_align_with_two_space_indent_without_repo_label() -> None:
+    """Agent-path status lines without repo_label align on the same 2-space indent as fast path."""
+    output = await _render("• #8 bump go-deps — RED\n\n→ Fixing #8 (failing CI)\n✓ #8 fixed and pushed\n")
+    lines = output.splitlines()
+    assert lines == [
+        "  • #8 bump go-deps — RED",
+        "  → Fixing #8 (failing CI)",
+        "  ✓ #8 fixed and pushed",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_render_tool_call_splits_compound_shell_commands_onto_indented_lines() -> None:
+    """Compound run_command_sandboxed calls render one segment per line so git push stays visible."""
+    call = types.ToolCall(
+        name="run_command_sandboxed",
+        args={
+            "command_line": (
+                "git add database/factories/ticket.go tests/feature/tickets_test.go "
+                '&& git commit -m "fix: update For && preserve API" '
+                "&& git push origin pr-8:dependabot/go"
+            ),
+        },
+    )
+    output = await _render(call, console_width=80)
+    lines = output.splitlines()
+    assert len(lines) == 3
+    assert lines[0] == "  $ git add database/factories/ticket.go tests/feature/tickets_test.go"
+    assert lines[1] == '    && git commit -m "fix: update For && preserve API"'
+    assert lines[2] == "    && git push origin pr-8:dependabot/go"
+
+    labeled = await _render(call, console_width=90, repo_label="demo")
+    labeled_lines = labeled.splitlines()
+    assert labeled_lines[0].startswith("  [demo] $ git add ")
+    assert labeled_lines[1].startswith("  [demo]   && git commit ")
+    assert labeled_lines[2] == "  [demo]   && git push origin pr-8:dependabot/go"

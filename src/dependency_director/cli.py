@@ -203,7 +203,7 @@ class _GroupedCommand(click.Command):
     "--auto-merge",
     "-a",
     is_flag=True,
-    help="Automatically merge successful PRs (if verified and all status checks pass).",
+    help="Also squash-merge agent-fixed PRs once CI is green (untouched green PRs merge by default unless --dry-run is set).",
 )
 @click.option(
     "--verify-all",

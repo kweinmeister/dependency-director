@@ -331,6 +331,7 @@ class SrtNetworkConfig(BaseModel):
     allowedDomains: list[str] = Field(default_factory=list)
     deniedDomains: list[str] = Field(default_factory=list)
     deniedDomainReasons: dict[str, str] = Field(default_factory=dict)
+    allowUnixSockets: list[str] = Field(default_factory=list)
 
 
 class SrtFilesystemConfig(BaseModel):
