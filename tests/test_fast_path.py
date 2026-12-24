@@ -862,3 +862,50 @@ async def test_fast_path_merge_request_error_uses_format_error_and_hands_off() -
 
     assert remaining == prs
     assert "merge failed (ReadTimeout)" in buf_console.export_text()
+
+
+@pytest.mark.asyncio
+async def test_check_prs_ci_isolates_single_pr_failure_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failure on one PR returns ('NONE', 'UNKNOWN', '') without aborting sibling PR checks."""
+    import logging
+
+    from dependency_director.fast_path import check_prs_ci
+
+    client = _make_mock_client()
+
+    async def _side_effect(_client: Any, _owner: str, _repo: str, pr_number: int) -> tuple[str, str, str]:
+        if pr_number == 2:
+            raise httpx.ReadTimeout("")
+        return _status_tuple(pr_number)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="dependency_director.fast_path"),
+        patch("dependency_director.fast_path._check_ci", side_effect=_side_effect),
+    ):
+        statuses = await check_prs_ci(client, "owner", "repo", [1, 2, 3])
+
+    assert statuses[0][0] == "GREEN"
+    assert statuses[1] == ("NONE", "UNKNOWN", "")
+    assert statuses[2][0] == "GREEN"
+    assert any("owner/repo#2" in rec.message and "ReadTimeout" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_check_prs_ci_propagates_auth_error() -> None:
+    """GitHubAuthenticationError inside check_prs_ci propagates instead of degrading."""
+    from dependency_director.fast_path import check_prs_ci
+
+    client = _make_mock_client()
+
+    async def _side_effect(_client: Any, _owner: str, _repo: str, pr_number: int) -> tuple[str, str, str]:
+        if pr_number == 2:
+            raise GitHubAuthenticationError("401 Unauthorized")
+        return _status_tuple(pr_number)
+
+    with (
+        patch("dependency_director.fast_path._check_ci", side_effect=_side_effect),
+        pytest.raises(GitHubAuthenticationError, match="401 Unauthorized"),
+    ):
+        await check_prs_ci(client, "owner", "repo", [1, 2, 3])

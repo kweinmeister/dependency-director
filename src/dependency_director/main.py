@@ -31,6 +31,7 @@ from dependency_director.metrics import (
     PrCounts,
     PrOutcome,
     RepoRunResult,
+    TokenUsage,
     extract_token_usage,
     parse_pr_outcomes,
 )
@@ -58,6 +59,7 @@ from dependency_director.sandbox import (
     create_run_command_tool,
     is_ripgrep_available,
     is_srt_available,
+    load_srt_settings,
 )
 from dependency_director.schemas import BotPrList, PullRequest, RepositoryPayload, RepoVisibility, json_payload
 from dependency_director.target import GITHUB_HOSTS as GITHUB_HOSTS  # noqa: PLC0414
@@ -459,80 +461,84 @@ async def run_agent_for_repo(
         render_repo_header(console, repo, effective_model, mode_str, progress_prefix=progress_prefix)
         if hint:
             emit_line(console, f"💡 Hint: {hint}", style="blue")
-        async with Agent(config=config) as agent:
-            prompt = _build_agent_prompt(
-                owner,
-                repo_name,
-                settings,
-                workspace_tmp,
-                dry_run=dry_run,
-                hint=hint,
-                bot_prs=remaining_prs,
-            )
-
-            issues = _SdkIssueCollector(repo)
-            root_logger = logging.getLogger()
-            root_logger.addHandler(issues)
-            try:
-                response = await agent.chat(prompt)
-                await _render_agent_response(
-                    response,
-                    workspace_tmp=workspace_tmp,
-                    repo_label=repo_label,
-                    outcomes=None if dry_run else pr_outcomes,
+        agent: Agent | None = None
+        issues = _SdkIssueCollector(repo)
+        root_logger = logging.getLogger()
+        try:
+            async with Agent(config=config) as active_agent:
+                agent = active_agent
+                prompt = _build_agent_prompt(
+                    owner,
+                    repo_name,
+                    settings,
+                    workspace_tmp,
+                    dry_run=dry_run,
+                    hint=hint,
+                    bot_prs=remaining_prs,
                 )
-            except Exception as e:
-                logger.exception("Agent execution failed for %s", repo)
-                err_text = format_error(e)
-                emit_line(
-                    console,
-                    f"\n❌ Agent execution failed for {repo}: {err_text} (see stderr for traceback).",
-                    style="bold red",
+
+                root_logger.addHandler(issues)
+                try:
+                    response = await agent.chat(prompt)
+                    await _render_agent_response(
+                        response,
+                        workspace_tmp=workspace_tmp,
+                        repo_label=repo_label,
+                        outcomes=None if dry_run else pr_outcomes,
+                    )
+                finally:
+                    root_logger.removeHandler(issues)
+
+                stop_reason = getattr(response, "stop_reason", None)
+                stopped_early = False
+                if isinstance(stop_reason, types.StopReason) and stop_reason is not types.StopReason.UNSPECIFIED:
+                    stopped_early = True
+                    emit_line(
+                        console,
+                        f"\n⚠ Agent execution for {repo} stopped early ({stop_reason.value}); "
+                        "the run may be incomplete.",
+                        style="bold yellow",
+                    )
+                if issues.messages:
+                    emit_line(
+                        console,
+                        f"\n⚠ Agent execution for {repo} ended with {len(issues.messages)} error(s) "
+                        "the SDK only logged; the run may be incomplete.",
+                        style="bold yellow",
+                    )
+                    for message in issues.messages:
+                        emit_line(console, f"  {message}", style="yellow")
+                elif not stopped_early:
+                    emit_line(
+                        console,
+                        f"\n✨ Agent execution completed for {repo}.",
+                        style="bold green",
+                    )
+
+                token_usage = extract_token_usage(agent)
+                console.print(build_token_usage_panel(repo, token_usage))
+                run_status: Literal["completed", "incomplete"] = (
+                    "incomplete" if (stopped_early or issues.messages) else "completed"
                 )
                 return RepoRunResult(
                     repo=repo,
-                    status="failed",
-                    usage=extract_token_usage(agent),
-                    error=err_text,
+                    status=run_status,
+                    usage=token_usage,
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
                 )
-            finally:
-                root_logger.removeHandler(issues)
-
-            stop_reason = getattr(response, "stop_reason", None)
-            stopped_early = False
-            if isinstance(stop_reason, types.StopReason) and stop_reason is not types.StopReason.UNSPECIFIED:
-                stopped_early = True
-                emit_line(
-                    console,
-                    f"\n⚠ Agent execution for {repo} stopped early ({stop_reason.value}); the run may be incomplete.",
-                    style="bold yellow",
-                )
-            if issues.messages:
-                emit_line(
-                    console,
-                    f"\n⚠ Agent execution for {repo} ended with {len(issues.messages)} error(s) "
-                    "the SDK only logged; the run may be incomplete.",
-                    style="bold yellow",
-                )
-                for message in issues.messages:
-                    emit_line(console, f"  {message}", style="yellow")
-            elif not stopped_early:
-                emit_line(
-                    console,
-                    f"\n✨ Agent execution completed for {repo}.",
-                    style="bold green",
-                )
-
-            token_usage = extract_token_usage(agent)
-            console.print(build_token_usage_panel(repo, token_usage))
-            run_status: Literal["completed", "incomplete"] = (
-                "incomplete" if (stopped_early or issues.messages) else "completed"
+        except Exception as e:
+            logger.exception("Agent execution failed for %s", repo)
+            err_text = format_error(e)
+            emit_line(
+                console,
+                f"\n❌ Agent execution failed for {repo}: {err_text} (see stderr for traceback).",
+                style="bold red",
             )
             return RepoRunResult(
                 repo=repo,
-                status=run_status,
-                usage=token_usage,
+                status="failed",
+                usage=extract_token_usage(agent) if agent is not None else TokenUsage(),
+                error=err_text,
                 pr_counts=PrCounts.from_outcomes(pr_outcomes),
             )
     finally:
@@ -593,7 +599,11 @@ def load_and_validate_settings(*, verify_all: bool, no_sandbox: bool) -> Setting
         sys.exit(1)
     if no_sandbox:
         settings.no_sandbox = True
-    _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
+    _check_sandbox_requirements(
+        verify_all=verify_all,
+        no_sandbox=settings.no_sandbox,
+        srt_settings=settings.srt_settings,
+    )
     return settings
 
 
@@ -615,7 +625,7 @@ async def run_agent(
     visibility: RepoVisibility | None = None,
     settings: Settings | None = None,
     sandbox_validated: bool = False,
-) -> None:
+) -> list[RepoRunResult]:
     """Run dependency-director triage and patch execution across repositories."""
     if concurrency < 1:
         msg = f"concurrency must be >= 1, got {concurrency}"
@@ -628,7 +638,11 @@ async def run_agent(
             settings = settings.model_copy(update={"no_sandbox": True})
             sandbox_validated = False
         if not sandbox_validated:
-            _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
+            _check_sandbox_requirements(
+                verify_all=verify_all,
+                no_sandbox=settings.no_sandbox,
+                srt_settings=settings.srt_settings,
+            )
 
     check_api_keys(settings)
 
@@ -660,10 +674,10 @@ async def run_agent(
         )
         repo_info = await _validate_repo_accessibility(repo, settings.github_token.get_secret_value())
         if not check_repo_visibility(repo, repo_info, effective_visibility, console=console):
-            return
+            return []
 
         try:
-            await run_agent_for_repo(
+            result = await run_agent_for_repo(
                 repo,
                 settings,
                 max_attempts,
@@ -677,6 +691,7 @@ async def run_agent(
                 style="bold red",
             )
             sys.exit(1)
+        return [result]
     else:
         vis_label = f"{effective_visibility} " if effective_visibility != "all" else ""
         emit_line(console, f"🔍 Fetching {vis_label}repositories for owner '{owner}'...", style="cyan")
@@ -700,7 +715,7 @@ async def run_agent(
                 f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",
                 style="yellow",
             )
-            return
+            return []
 
         emit_line(
             console,
@@ -767,6 +782,7 @@ async def run_agent(
             visibility=effective_visibility,
             dry_run=dry_run,
         )
+        return list(results)
 
 
 def print_banner() -> None:
@@ -774,7 +790,12 @@ def print_banner() -> None:
     render_banner(console)
 
 
-def _check_sandbox_requirements(*, verify_all: bool, no_sandbox: bool) -> None:
+def _check_sandbox_requirements(
+    *,
+    verify_all: bool,
+    no_sandbox: bool,
+    srt_settings: str = "",
+) -> None:
     if verify_all and no_sandbox:
         emit_line(
             err_console,
@@ -784,6 +805,12 @@ def _check_sandbox_requirements(*, verify_all: bool, no_sandbox: bool) -> None:
             style="bold red",
         )
         sys.exit(1)
+
+    if not no_sandbox and srt_settings:
+        _, srt_err = load_srt_settings(srt_settings)
+        if srt_err is not None:
+            emit_line(err_console, f"❌ {srt_err}", style="bold red")
+            sys.exit(1)
 
     if not no_sandbox and not is_srt_available():
         srt_installed = shutil.which("srt") is not None

@@ -611,7 +611,7 @@ async def test_tool_get_pr_workflow_run_logs_api_error_on_logs(
     mock_client.get_job_logs = AsyncMock(side_effect=GitHubNotFoundError("GitHub API error 404"))
     result = await get_pr_workflow_run_logs("owner", "repo", 22)
     assert "--- FAILED JOB: CI / build (ID: 111) ---" in result
-    assert "Failed to retrieve log: GitHub API error 404" in result
+    assert "Failed to retrieve log: GitHubNotFoundError: GitHub API error 404" in result
 
 
 def _run(run_id: int, name: str, conclusion: str = "failure", created_at: str = "") -> dict[str, object]:
@@ -1358,3 +1358,70 @@ async def test_pr_status_reports_the_branch_the_pr_targets(
     result = json.loads(await get_pr_status("owner", "repo", 42))
     assert result["base_ref"] == "release/2.0"
     assert result["head_ref"] == "dependabot/npm_and_yarn/byam-b929d93a17"
+
+
+@pytest.mark.asyncio
+async def test_workflow_run_logs_isolates_failing_get_workflow_run_jobs(
+    mock_client: MagicMock,
+    get_pr_workflow_run_logs: ToolFn,
+) -> None:
+    """A failing get_workflow_run_jobs call does not abort log retrieval for other runs or skew cap math."""
+    mock_client.get_pr_details = AsyncMock(return_value={"number": 22, "head": {"sha": "sha123"}})
+    mock_client.get_workflow_runs_for_commit = AsyncMock(
+        return_value={
+            "total_count": 2,
+            "workflow_runs": [
+                _run(101, "Expired"),
+                _run(102, "CI"),
+            ],
+        },
+    )
+
+    async def _jobs_side_effect(_owner: str, _repo: str, run_id: int) -> dict[str, object]:
+        if run_id == 101:
+            raise GitHubNotFoundError("404 expired")
+        return {"jobs": [_job(202, "test")]}
+
+    mock_client.get_workflow_run_jobs = AsyncMock(side_effect=_jobs_side_effect)
+    mock_client.get_job_logs = AsyncMock(return_value="pytest failed\n")
+
+    result = await get_pr_workflow_run_logs("owner", "repo", 22)
+    assert "--- FAILED JOB: CI / test (ID: 202) ---" in result
+    assert "pytest failed" in result
+    assert "Failed to retrieve jobs: GitHubNotFoundError: 404 expired" in result
+    assert "omitted" not in result
+
+
+@pytest.mark.parametrize("cancel_waiter", ["creator", "joiner"])
+@pytest.mark.asyncio
+async def test_tool_get_branch_ci_status_shields_in_flight_poll_from_cancellation(
+    mock_client: MagicMock,
+    cancel_waiter: str,
+) -> None:
+    """Cancelling either waiter on a shared in-flight branch poll does not cancel the other."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _check_runs(_owner: str, _repo: str, _ref: str) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}
+
+    mock_client.get_commit_status = AsyncMock(return_value={"statuses": []})
+    mock_client.get_commit_check_runs = AsyncMock(side_effect=_check_runs)
+    tool = _make_get_branch_ci_status(mock_client, delays=[0.0])
+
+    task1 = asyncio.create_task(tool("owner", "repo", "main"))
+    await started.wait()
+    task2 = asyncio.create_task(tool("owner", "repo", "main"))
+    await asyncio.sleep(0)
+
+    cancelled, survivor = (task1, task2) if cancel_waiter == "creator" else (task2, task1)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    release.set()
+    res = json.loads(await survivor)
+    assert res["ci_status"] == "GREEN"
+    assert mock_client.get_commit_check_runs.await_count == 1

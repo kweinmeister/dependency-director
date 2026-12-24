@@ -485,11 +485,12 @@ def _make_get_branch_ci_status(
         if key in cache:
             return cache[key]
         if key in in_flight:
-            return await in_flight[key]
+            return await asyncio.shield(in_flight[key])
 
         task = asyncio.create_task(_fetch_and_poll(owner, repo, target, key))
         in_flight[key] = task
-        return await task
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        return await asyncio.shield(task)
 
     return get_branch_ci_status
 
@@ -754,6 +755,20 @@ def _make_legacy_tools(
 
         """
         data = await client.get_file_contents(owner, repo, path, ref)
+        if isinstance(data, list):
+            entries = [
+                name
+                for entry in data
+                if isinstance(entry, dict) and isinstance(name := entry.get("name"), str) and name
+            ]
+            return json.dumps(
+                {
+                    "type": "directory",
+                    "path": path,
+                    "entries": entries,
+                    "message": f"'{path}' is a directory, not a file. Specify a file path to read its contents.",
+                },
+            )
         return json_payload(_decode_file_contents(FileContents.model_validate(data)))
 
     async def list_commits(

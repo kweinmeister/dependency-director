@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Generator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -20,6 +21,7 @@ from dependency_director.main import (
     _validate_repo_accessibility,
     print_banner,
 )
+from dependency_director.metrics import RepoRunResult
 from dependency_director.render import BANNER_MIN_WIDTH, format_error
 from dependency_director.schemas import PullRequest, RepositoryPayload
 
@@ -1036,3 +1038,176 @@ def test_resolve_target_validates_identifiers_and_strips_default_owner() -> None
     with pytest.raises(click.UsageError, match="Invalid target") as exc_info_owner:
         resolve_target(None, "bad owner")
     assert isinstance(exc_info_owner.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize(
+    ("results", "expected_exit"),
+    [
+        ([], 0),
+        ([RepoRunResult(repo="o/r", status="no_prs")], 0),
+        ([RepoRunResult(repo="o/r", status="completed")], 0),
+        ([RepoRunResult(repo="o/r", status="failed", error="boom")], 1),
+        ([RepoRunResult(repo="o/r", status="incomplete")], 1),
+        (
+            [
+                RepoRunResult(repo="o/ok", status="completed"),
+                RepoRunResult(repo="o/bad", status="failed", error="boom"),
+            ],
+            1,
+        ),
+    ],
+    ids=["empty", "no-prs", "completed", "failed", "incomplete", "mixed-with-failed"],
+)
+def test_cli_run_agent_exit_codes(
+    github_token: str,
+    results: list[RepoRunResult],
+    expected_exit: int,
+) -> None:
+    """CLI exits 1 when any repo run is failed or incomplete, and 0 otherwise."""
+    settings = make_settings(gemini_api_key="placeholder-key", github_token=github_token, no_sandbox=True)
+    with (
+        patch("dependency_director.main.Settings", return_value=settings),
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock, return_value=results),
+    ):
+        result = CliRunner().invoke(cli, ["owner"])
+    assert result.exit_code == expected_exit
+
+
+@pytest.mark.parametrize(
+    ("repo_plans", "expected_exit"),
+    [
+        ([], 0),
+        ([{"repo": "o/r", "status": "no_prs"}], 0),
+        ([{"repo": "o/r", "status": "planned"}], 0),
+        ([{"repo": "o/r", "status": "failed", "error": "boom"}], 1),
+    ],
+    ids=["empty", "no-prs", "planned", "failed"],
+)
+def test_cli_plan_exit_codes(
+    github_token: str,
+    repo_plans: list[dict[str, str]],
+    expected_exit: int,
+) -> None:
+    """CLI --plan exits 1 when any repo plan failed, and 0 otherwise."""
+    from dependency_director.schemas import PlanReport, RepoPlan
+
+    settings = make_settings(gemini_api_key="", github_token=github_token)
+    report = PlanReport(
+        target="owner",
+        repos=[RepoPlan.model_validate(item) for item in repo_plans],
+    )
+    with (
+        patch("dependency_director.cli.Settings", return_value=settings),
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock, return_value=report),
+    ):
+        result = CliRunner().invoke(cli, ["owner", "--plan"])
+    assert result.exit_code == expected_exit
+
+
+@pytest.mark.asyncio
+async def test_run_agent_returns_structured_results_single_and_multi(github_token: str) -> None:
+    """run_agent returns list[RepoRunResult] across single-repo, visibility-skip, empty, and multi-repo paths."""
+    from dependency_director.main import run_agent
+
+    settings = make_settings(gemini_api_key="placeholder-key", github_token=github_token, no_sandbox=True)
+    single_res = RepoRunResult(repo="owner/repo", status="failed", error="agent boom")
+
+    with (
+        patch(
+            "dependency_director.main._validate_repo_accessibility",
+            new_callable=AsyncMock,
+            return_value=RepositoryPayload.model_validate({"name": "repo", "private": False}),
+        ),
+        patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock, return_value=single_res),
+    ):
+        assert await run_agent("owner", 1, 1, "owner/repo", settings=settings, sandbox_validated=True) == [single_res]
+
+    with (
+        patch(
+            "dependency_director.main._validate_repo_accessibility",
+            new_callable=AsyncMock,
+            return_value=RepositoryPayload.model_validate({"name": "repo", "private": True}),
+        ),
+        patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock) as mock_single,
+    ):
+        assert (
+            await run_agent(
+                "owner",
+                1,
+                1,
+                "owner/repo",
+                visibility="public",
+                settings=settings,
+                sandbox_validated=True,
+            )
+            == []
+        )
+        mock_single.assert_not_awaited()
+
+    with patch("dependency_director.main.get_repositories", new_callable=AsyncMock, return_value=[]):
+        assert await run_agent("owner", 1, 1, settings=settings, sandbox_validated=True) == []
+
+    multi_res = RepoRunResult(repo="owner/repo-a", status="completed")
+    with (
+        patch("dependency_director.main.get_repositories", new_callable=AsyncMock, return_value=["owner/repo-a"]),
+        patch("dependency_director.main.run_agent_for_repo", new_callable=AsyncMock, return_value=multi_res),
+    ):
+        assert await run_agent("owner", 1, 1, settings=settings, sandbox_validated=True) == [multi_res]
+
+
+def test_check_sandbox_requirements_validates_custom_srt_settings(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """_check_sandbox_requirements rejects missing or malformed custom srt_settings eagerly."""
+    missing = tmp_path / "missing.json"
+    with pytest.raises(SystemExit) as exc_info:
+        _check_sandbox_requirements(verify_all=False, no_sandbox=False, srt_settings=str(missing))
+    assert exc_info.value.code == 1
+    assert "not found" in capsys.readouterr().err
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{\n  bad\n}", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        _check_sandbox_requirements(verify_all=False, no_sandbox=False, srt_settings=str(bad_json))
+    assert exc_info.value.code == 1
+    err_out = capsys.readouterr().err
+    assert "not valid JSON" in err_out
+    assert "line 2" in err_out
+
+    # --no-sandbox bypasses custom srt_settings validation.
+    _check_sandbox_requirements(verify_all=False, no_sandbox=True, srt_settings=str(missing))
+
+
+@pytest.mark.asyncio
+async def test_run_agent_for_repo_agent_aenter_failure_returns_failed_result(github_token: str) -> None:
+    """Startup errors raised by Agent.__aenter__ return RepoRunResult(status='failed')."""
+    from dependency_director.main import run_agent_for_repo
+
+    settings = make_settings(gemini_api_key="placeholder-key", github_token=github_token, no_sandbox=True)
+    pr = PullRequest.model_validate(
+        {
+            "number": 1,
+            "title": "Bump foo",
+            "user": {"login": "dependabot[bot]"},
+            "head": {"ref": "dependabot/foo", "sha": "abc123"},
+            "base": {"ref": "main"},
+        },
+    )
+    mock_client = MagicMock()
+    mock_client.close = AsyncMock()
+    mock_agent = MagicMock()
+    mock_agent.__aenter__ = AsyncMock(side_effect=RuntimeError("startup failed"))
+    mock_agent.__aexit__ = AsyncMock(return_value=False)
+
+    with (
+        patch("dependency_director.main.GitHubClient", return_value=mock_client),
+        patch("dependency_director.main._check_open_bot_prs", new_callable=AsyncMock, return_value=[pr]),
+        patch("dependency_director.main.Agent", return_value=mock_agent),
+    ):
+        result = await run_agent_for_repo("owner/repo", settings, 1, hint="force agent")
+
+    assert result.repo == "owner/repo"
+    assert result.status == "failed"
+    assert "RuntimeError: startup failed" in result.error
+    mock_client.close.assert_awaited_once()

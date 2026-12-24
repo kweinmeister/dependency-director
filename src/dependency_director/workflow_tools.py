@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 
 import httpx
+from pydantic import ValidationError
 
 from dependency_director.config import (
     PASSING_RUN_CONCLUSIONS,
@@ -17,6 +18,7 @@ from dependency_director.github_client import (
     GitHubForbiddenError,
     GitHubNotFoundError,
 )
+from dependency_director.render import format_error
 from dependency_director.schemas import (
     FAILING_CONCLUSIONS,
     PullRequest,
@@ -95,7 +97,7 @@ async def _format_failed_job(
     try:
         log_text = await client.get_job_logs(owner, repo, job.id)
     except (httpx.HTTPError, GitHubClientError) as e:
-        return f"{header}\nFailed to retrieve log: {e}\n"
+        return f"{header}\nFailed to retrieve log: {format_error(e)}\n"
     snippet = _extract_failure_log(log_text, tail_lines)
     return f"{header}\n{snippet}\n"
 
@@ -106,16 +108,23 @@ async def _fetch_failed_logs(
     repo: str,
     runs: list[WorkflowRun],
     log_limits: LogLimits,
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, list[str]]:
     """Fetch formatted log tails for failed jobs across candidate workflow runs."""
     failed_jobs_logs: list[str] = []
+    run_errors: list[str] = []
     total_failed = 0
 
     for run in _select_candidate_runs(runs):
         workflow = run.name or f"run {run.id}"
-        jobs_data = WorkflowJobsResponse.model_validate(
-            await client.get_workflow_run_jobs(owner, repo, run.id),
-        )
+        try:
+            jobs_data = WorkflowJobsResponse.model_validate(
+                await client.get_workflow_run_jobs(owner, repo, run.id),
+            )
+        except (httpx.HTTPError, GitHubClientError, ValidationError) as e:
+            run_errors.append(
+                f"--- WORKFLOW RUN: {workflow} (ID: {run.id}) ---\nFailed to retrieve jobs: {format_error(e)}\n",
+            )
+            continue
         for job in jobs_data.jobs:
             if job.conclusion not in FAILING_CONCLUSIONS:
                 continue
@@ -126,7 +135,7 @@ async def _fetch_failed_logs(
                 await _format_failed_job(client, owner, repo, workflow, job, log_limits.tail_lines),
             )
 
-    return failed_jobs_logs, total_failed
+    return failed_jobs_logs, total_failed, run_errors
 
 
 def _make_get_pr_workflow_run_logs(client: GitHubClient, log_limits: LogLimits) -> ToolFn:
@@ -149,14 +158,14 @@ def _make_get_pr_workflow_run_logs(client: GitHubClient, log_limits: LogLimits) 
         if not runs:
             return f"No workflow runs found for commit {head_sha}."
 
-        failed_jobs_logs, total_failed = await _fetch_failed_logs(client, owner, repo, runs, log_limits)
+        failed_jobs_logs, total_failed, run_errors = await _fetch_failed_logs(client, owner, repo, runs, log_limits)
 
-        if not failed_jobs_logs:
+        if not failed_jobs_logs and not run_errors:
             return f"No failed jobs found across {len(runs)} workflow run(s) for commit {head_sha}."
 
-        output = "\n".join(failed_jobs_logs)
+        output = "\n".join([*failed_jobs_logs, *run_errors])
         omitted = total_failed - len(failed_jobs_logs)
-        if omitted:
+        if omitted > 0:
             output += f"\n--- {omitted} more failed job(s) omitted (cap: {log_limits.max_failed_jobs}) ---\n"
         return output
 

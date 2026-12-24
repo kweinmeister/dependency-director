@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from dependency_director.config import BotConfig
-from dependency_director.github_client import GitHubClient, GitHubNotFoundError
+from dependency_director.github_client import GitHubAuthenticationError, GitHubClient, GitHubNotFoundError
 from dependency_director.render import console as default_console
 from dependency_director.render import emit_line, format_error, render_repo_header
 from dependency_director.schemas import CiStatus, MergeStatus, PrStatus, PullRequest
@@ -62,7 +62,26 @@ async def check_prs_ci(
         async with semaphore:
             return await _check_ci(client, owner, repo_name, pr_number)
 
-    return list(await asyncio.gather(*(_bounded_check_ci(pr_number) for pr_number in pr_numbers)))
+    results = await asyncio.gather(
+        *(_bounded_check_ci(pr_number) for pr_number in pr_numbers),
+        return_exceptions=True,
+    )
+    statuses: list[tuple[str, str, str]] = []
+    for pr_number, result in zip(pr_numbers, results, strict=True):
+        if isinstance(result, BaseException):
+            if isinstance(result, GitHubAuthenticationError) or not isinstance(result, Exception):
+                raise result
+            logger.warning(
+                "Failed to check CI status for %s/%s#%d: %s",
+                owner,
+                repo_name,
+                pr_number,
+                format_error(result),
+            )
+            statuses.append(("NONE", "UNKNOWN", ""))
+        else:
+            statuses.append(result)
+    return statuses
 
 
 async def _try_rebase_pr(
