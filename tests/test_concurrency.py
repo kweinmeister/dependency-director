@@ -16,13 +16,12 @@ from google.antigravity import types
 from dependency_director.config import Settings
 from dependency_director.github_client import GitHubAuthenticationError, GitHubClient
 from dependency_director.main import (
-    RepoRunResult,
     _prepare_agent_environment,
     get_repositories,
     run_agent,
     run_agent_for_repo,
 )
-from dependency_director.render import PrCounts, TokenUsage
+from dependency_director.metrics import PrCounts, RepoRunResult, TokenUsage
 from dependency_director.schemas import RepositoryPayload, RepoVisibility
 
 from .conftest import make_settings

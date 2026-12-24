@@ -25,25 +25,27 @@ from dependency_director.diff_preview import extract_workspace_diff_preview
 from dependency_director.fast_path import list_open_bot_prs, try_merge_green_prs_fast_path
 from dependency_director.github_client import GitHubClient
 from dependency_director.instructions import get_system_instructions
-from dependency_director.render import (
+from dependency_director.metrics import (
     PrCounts,
     PrOutcome,
     RepoRunResult,
-    _build_display_path_prefixes,
-    _extract_token_usage,
-    _format_error,
-    _preserve_status_line_breaks,
-    _print_run_summary,
-    _split_policy_denial,
-    _strip_ephemeral_file_links,
-    build_token_usage_panel,
+    extract_token_usage,
     parse_pr_outcomes,
+)
+from dependency_director.render import (
+    build_display_path_prefixes,
+    build_token_usage_panel,
+    format_error,
+    preserve_status_line_breaks,
     render_banner,
     render_cleaned_text,
     render_diff_preview,
     render_policy_denial,
     render_repo_header,
+    render_run_summary,
     render_tool_call,
+    split_policy_denial,
+    strip_ephemeral_file_links,
 )
 from dependency_director.render import console as console  # noqa: PLC0414
 from dependency_director.sandbox import (
@@ -194,7 +196,7 @@ async def _render_agent_response(
 ) -> dict[int, PrOutcome]:
     text_buffer: list[str] = []
     pr_outcomes = outcomes if outcomes is not None else {}
-    path_prefixes = _build_display_path_prefixes(workspace_tmp, SKILLS_PATH)
+    path_prefixes = build_display_path_prefixes(workspace_tmp, SKILLS_PATH)
 
     def _flush_text() -> None:
         if not text_buffer:
@@ -203,12 +205,12 @@ async def _render_agent_response(
         text_buffer.clear()
         # A refusal is an outcome of the tool call above it, so it reads as one
         # of those lines rather than as the model having said something.
-        policy, text = _split_policy_denial(text)
+        policy, text = split_policy_denial(text)
         if policy:
             render_policy_denial(console, policy, repo_label=repo_label)
         if text.strip():
             pr_outcomes.update(parse_pr_outcomes(text))
-            cleaned = _strip_ephemeral_file_links(_preserve_status_line_breaks(text))
+            cleaned = strip_ephemeral_file_links(preserve_status_line_breaks(text))
             render_cleaned_text(console, cleaned, repo_label=repo_label)
 
     # The Antigravity SDK streams Thought, Text, and ToolCall chunks only;
@@ -488,8 +490,8 @@ async def run_agent_for_repo(
                 return RepoRunResult(
                     repo=repo,
                     status="failed",
-                    usage=_extract_token_usage(agent),
-                    error=_format_error(e),
+                    usage=extract_token_usage(agent),
+                    error=format_error(e),
                     pr_counts=PrCounts.from_outcomes(pr_outcomes),
                 )
             finally:
@@ -516,7 +518,7 @@ async def run_agent_for_repo(
                     f"\n[bold green]✨ Agent execution completed for {repo}.[/bold green]",
                 )
 
-            token_usage = _extract_token_usage(agent)
+            token_usage = extract_token_usage(agent)
             console.print(build_token_usage_panel(repo, token_usage))
             run_status: Literal["completed", "incomplete"] = (
                 "incomplete" if (stopped_early or issues.messages) else "completed"
@@ -653,7 +655,7 @@ async def run_agent(
             repos = await get_repositories(owner, settings.github_token, visibility=effective_visibility)
         except Exception as e:  # noqa: BLE001
             click.secho(
-                f"❌ Failed to fetch repositories for owner '{owner}': {_format_error(e)}",
+                f"❌ Failed to fetch repositories for owner '{owner}': {format_error(e)}",
                 fg="red",
                 bold=True,
             )
@@ -690,7 +692,7 @@ async def run_agent(
                         **repo_kwargs,
                     )
                 except Exception as e:  # noqa: BLE001
-                    err_msg = _format_error(e)
+                    err_msg = format_error(e)
                     click.secho(
                         f"❌ {progress} Error processing repository {r}: {err_msg}",
                         fg="red",
@@ -722,7 +724,7 @@ async def run_agent(
                 return result
 
         results = await asyncio.gather(*(worker(i, r) for i, r in enumerate(repos, start=1)))
-        _print_run_summary(
+        render_run_summary(
             console,
             owner,
             list(results),

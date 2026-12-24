@@ -6,6 +6,8 @@ those lines verbatim folds five separate outcomes into one run-on paragraph
 and the reader has to parse the glyphs apart by eye.
 """
 
+import importlib
+import inspect
 from collections.abc import AsyncGenerator
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -14,28 +16,30 @@ import pytest
 from google.antigravity import types
 from rich.console import Console
 
+from dependency_director import render as render_pkg
 from dependency_director.main import (
     SKILLS_PATH,
     _render_agent_response,
 )
-from dependency_director.render import (
+from dependency_director.metrics import (
     PrCounts,
+    RepoRunResult,
     TokenUsage,
-    _format_tool_args,
-    _preserve_status_line_breaks,
-    _print_run_summary,
-    _strip_ephemeral_file_links,
+)
+from dependency_director.render import (
     build_diff_preview_panel,
     build_plan_summary_panel,
     build_run_summary_panel,
     build_token_usage_panel,
-    extract_pr_outcome,
+    format_tool_args,
     format_tool_call,
     format_unified_diff,
-    parse_pr_outcomes,
+    preserve_status_line_breaks,
     render_diff_preview,
     render_plan_summary,
     render_repo_header,
+    render_run_summary,
+    strip_ephemeral_file_links,
 )
 from dependency_director.schemas import (
     BranchDiffPreview,
@@ -181,13 +185,13 @@ async def test_denial_preserves_trailing_text(denial_text: str, expected_policy:
 def test_code_fences_are_left_alone() -> None:
     """Preserve code fence contents without modifying trailing whitespace."""
     fenced = "```\n✓ example output\n```\n"
-    assert _preserve_status_line_breaks(fenced) == fenced
+    assert preserve_status_line_breaks(fenced) == fenced
 
 
 def test_a_status_line_that_already_hard_breaks_is_untouched() -> None:
     """Leave status lines ending with existing hard breaks untouched."""
     already = "✓ #51 merged  \n✓ #52 merged"
-    assert _preserve_status_line_breaks(already) == "✓ #51 merged  \n✓ #52 merged"
+    assert preserve_status_line_breaks(already) == "✓ #51 merged  \n✓ #52 merged"
 
 
 @pytest.mark.parametrize(
@@ -209,13 +213,13 @@ def test_format_tool_args_normalizes_floats(
     expected_str: str,
 ) -> None:
     """Format whole-number floats from protobuf structs as ints."""
-    assert _format_tool_args(raw_args) == expected_str
+    assert format_tool_args(raw_args) == expected_str
 
 
 def test_format_tool_args_truncates_long_strings() -> None:
     """Truncate long argument strings with an ellipsis."""
     args = {"data": "x" * 200}
-    formatted = _format_tool_args(args, max_len=30)
+    formatted = format_tool_args(args, max_len=30)
     assert len(formatted) == 30
     assert formatted.endswith("...")
 
@@ -335,13 +339,13 @@ async def test_ephemeral_file_links_are_stripped_from_summary() -> None:
     assert "file://" not in output
     assert "/var/folders/" not in output
     assert "PR #121" in output
-    assert "[PR #121](https://github.com/owner/repo/pull/121)" in _strip_ephemeral_file_links(summary)
+    assert "[PR #121](https://github.com/owner/repo/pull/121)" in strip_ephemeral_file_links(summary)
 
 
 def test_strip_ephemeral_file_links_leaves_code_fences_alone() -> None:
     """Leave markdown inside fenced code blocks untouched."""
     fenced = "```\n[example](file:///tmp/example.py)\n```\n"
-    assert _strip_ephemeral_file_links(fenced) == fenced
+    assert strip_ephemeral_file_links(fenced) == fenced
 
 
 @pytest.mark.asyncio
@@ -357,8 +361,8 @@ async def test_bullet_status_lines_each_get_their_own_line() -> None:
 def test_format_tool_args_omits_requested_keys() -> None:
     """Omit specified keys while leaving default behavior unchanged."""
     args = {"owner": "kweinmeister", "repo": "demo", "pr_number": 155.0}
-    assert _format_tool_args(args, omit_keys=("owner", "repo")) == "pr_number=155"
-    assert "owner='kweinmeister'" in _format_tool_args(args)
+    assert format_tool_args(args, omit_keys=("owner", "repo")) == "pr_number=155"
+    assert "owner='kweinmeister'" in format_tool_args(args)
 
 
 @pytest.mark.asyncio
@@ -525,66 +529,6 @@ def test_format_tool_call_shortens_embedded_paths_in_run_command() -> None:
     assert skill_cmd.plain == "  $ cat skills/code-review-and-quality/SKILL.md"
 
 
-def test_pr_counts_sum_and_from_outcomes() -> None:
-    """Sum PrCounts across repos and compute counts from a deduplicated outcomes dict."""
-    total = PrCounts.sum(
-        [
-            PrCounts(merged=3, fixed=1),
-            PrCounts(merged=2, rebased=4, skipped=1),
-            PrCounts(),
-        ],
-    )
-    assert total == PrCounts(merged=5, fixed=1, rebased=4, skipped=1)
-    assert total.total == 11
-    assert PrCounts.from_outcomes({1: "merged", 2: "fixed", 3: "rebased", 4: "skipped", 5: "merged"}) == PrCounts(
-        merged=2,
-        fixed=1,
-        rebased=1,
-        skipped=1,
-    )
-
-
-@pytest.mark.parametrize(
-    ("line", "expected"),
-    [
-        ("✓ #12 merged", (12, "merged")),
-        ("✓ #12 fixed (not merged)", (12, "fixed")),
-        ("✓ #12 not merged", (12, "skipped")),
-        ("✓ #13 fixed and pushed", (13, "fixed")),
-        ("✓ #14 fix pushed", (14, "fixed")),
-        ("⏭ #23 skipped (rebase requested)", (23, "rebased")),
-        ("⏭ #24 skipped (CI re-run requested)", (24, "skipped")),
-        ("⚠ #15 not fixed: base branch main is red", (15, "skipped")),
-        ("✗ #16 skipped: dependency registry unavailable in sandbox", (16, "skipped")),
-        ("✗ #17 failed after 3 attempts", (17, "skipped")),
-        ("• #18 bump foo — GREEN", None),
-        ("Plain prose mentioning #19 merged", None),
-    ],
-)
-def test_extract_pr_outcome(line: str, expected: tuple[int, str] | None) -> None:
-    """Recognize per-PR completion status lines and ignore non-status text."""
-    assert extract_pr_outcome(line) == expected
-
-
-def test_parse_pr_outcomes_deduplicates_updates_and_ignores_fences() -> None:
-    """Deduplicate repeated PR lines, let later outcomes win, and skip fenced code blocks."""
-    text = (
-        "⏭ #10 skipped (rebase requested)\n"
-        "✓ #11 fixed and pushed\n"
-        "⚠ #12 not fixed: upstream constraint\n"
-        "```\n"
-        "✓ #99 merged\n"
-        "```\n"
-        "✓ #10 merged\n"
-        "✓ #11 fixed and pushed\n"
-    )
-    assert parse_pr_outcomes(text) == {
-        10: "merged",
-        11: "fixed",
-        12: "skipped",
-    }
-
-
 def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None:
     """Show the PRs row with non-zero buckets only, and omit it when all counts are zero."""
     usage = TokenUsage(input_tokens=100, output_tokens=50, total_tokens=150)
@@ -642,12 +586,10 @@ def test_build_run_summary_panel_renders_prs_row_omitting_zero_buckets() -> None
     assert "PRs" not in empty_rendered
 
 
-def test_print_run_summary_rolls_up_pr_counts() -> None:
-    """_print_run_summary sums PrCounts from every RepoRunResult into the PRs row."""
-    from dependency_director.render import RepoRunResult
-
+def test_render_run_summary_rolls_up_pr_counts() -> None:
+    """render_run_summary sums PrCounts from every RepoRunResult into the PRs row."""
     console = Console(width=80, record=True, no_color=True, highlight=False)
-    _print_run_summary(
+    render_run_summary(
         console,
         "my-org",
         [
@@ -941,3 +883,25 @@ def test_render_repo_header_wraps_long_dry_run_metadata_at_80_cols() -> None:
     literal_console = Console(width=120, record=True, no_color=True, highlight=False)
     render_repo_header(literal_console, "org/repo", "gemini-helium", "[dry-run]")
     assert "(gemini-helium · [dry-run])" in literal_console.export_text()
+
+
+def test_render_facade_all_and_no_metrics_reexports() -> None:
+    """Ensure render.__all__ is complete, unshadowed, and excludes metrics symbols."""
+    assert render_pkg.__all__ == sorted(render_pkg.__all__)
+    for name in render_pkg.__all__:
+        assert hasattr(render_pkg, name), f"Missing exported symbol {name!r} on dependency_director.render"
+
+    assert isinstance(render_pkg.console, Console)
+    base_mod = importlib.import_module("dependency_director.render.base")
+    assert inspect.ismodule(base_mod)
+
+    metrics_symbols = {
+        "TokenUsage",
+        "PrCounts",
+        "RepoRunResult",
+        "PrOutcome",
+        "extract_pr_outcome",
+        "parse_pr_outcomes",
+        "extract_token_usage",
+    }
+    assert metrics_symbols.isdisjoint(dir(render_pkg))

@@ -1906,8 +1906,14 @@ async def test_get_pr_diff_handles_empty_diff(
         "github_client",
         "instructions",
         "main",
+        "metrics",
         "plan",
         "render",
+        "render.base",
+        "render.diff",
+        "render.panels",
+        "render.stream",
+        "render.tool_calls",
         "sandbox",
         "schemas",
         "target",
@@ -1922,8 +1928,10 @@ def test_decomposed_modules_exist_and_stay_under_1000_lines(mod_name: str) -> No
 
     mod = importlib.import_module(f"dependency_director.{mod_name}")
     assert mod.__file__ is not None
-    line_count = len(Path(mod.__file__).read_text(encoding="utf-8").splitlines())
-    assert line_count < 1000, f"{mod_name}.py has {line_count} lines (must be < 1,000)"
+    mod_path = Path(mod.__file__)
+    line_count = len(mod_path.read_text(encoding="utf-8").splitlines())
+    rel_path = mod_path.relative_to(Path(__file__).resolve().parent.parent)
+    assert line_count < 1000, f"{rel_path} has {line_count} lines (must be < 1,000)"
 
 
 def test_validate_repo_params_rejects_invalid_identifiers() -> None:

@@ -20,7 +20,7 @@ from dependency_director.main import (
     _validate_repo_accessibility,
     print_banner,
 )
-from dependency_director.render import _BANNER_MIN_WIDTH, _format_error
+from dependency_director.render import BANNER_MIN_WIDTH, format_error
 from dependency_director.schemas import PullRequest, RepositoryPayload
 
 from .conftest import make_settings
@@ -726,14 +726,14 @@ def test_build_agent_prompt_omits_bot_prs_when_none() -> None:
     ids=["empty-read-timeout", "whitespace-only", "non-empty-timeout", "runtime-error"],
 )
 def test_format_error(exc: Exception, expected: str) -> None:
-    """Verify _format_error includes the exception class and avoids blank trailing colons."""
-    assert _format_error(exc) == expected
+    """Verify format_error includes the exception class and avoids blank trailing colons."""
+    assert format_error(exc) == expected
 
 
 def test_print_banner_responsive_width() -> None:
-    """Use compact header below _BANNER_MIN_WIDTH and full ASCII art at or above it."""
+    """Use compact header below BANNER_MIN_WIDTH and full ASCII art at or above it."""
     theme = Theme({"banner": "bold cyan", "status": "cyan"})
-    for width in (80, _BANNER_MIN_WIDTH - 1):
+    for width in (80, BANNER_MIN_WIDTH - 1):
         narrow = Console(width=width, record=True, no_color=True, highlight=False, theme=theme)
         with patch("dependency_director.main.console", narrow):
             print_banner()
@@ -742,7 +742,7 @@ def test_print_banner_responsive_width() -> None:
         assert "/_____/" not in narrow_out
         assert all(len(line) <= width for line in narrow_out.splitlines())
 
-    for width in (_BANNER_MIN_WIDTH, 120):
+    for width in (BANNER_MIN_WIDTH, 120):
         wide = Console(width=width, record=True, no_color=True, highlight=False, theme=theme)
         with patch("dependency_director.main.console", wide):
             print_banner()

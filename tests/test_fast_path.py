@@ -14,6 +14,7 @@ from dependency_director.github_client import (
     GitHubClient,
     GitHubNotFoundError,
 )
+from dependency_director.render import console as default_render_console
 from dependency_director.schemas import PrStatus, PullRequest, json_payload
 
 
@@ -127,6 +128,32 @@ async def test_fast_path_merges_all_green_prs_in_order(capsys: pytest.CaptureFix
     assert "→ Merging #1 (green)" in stdout
     assert "✓ #1 merged" in stdout
     assert "✓ #3 merged" in stdout
+
+
+@pytest.mark.asyncio
+async def test_fast_path_uses_themed_default_console_when_console_omitted() -> None:
+    """Pass dependency_director.render.console to render_repo_header when console=None."""
+    prs = [_make_pr(1)]
+    client = _make_mock_client()
+    mock_check_ci = AsyncMock(return_value=_status_tuple(1))
+
+    with (
+        patch("dependency_director.fast_path._check_ci", mock_check_ci),
+        patch("dependency_director.fast_path.render_repo_header") as mock_header,
+    ):
+        remaining = await try_merge_green_prs_fast_path(
+            "owner",
+            "repo",
+            prs,
+            client,
+            DEFAULT_BOTS,
+            dry_run=True,
+            console=None,
+        )
+
+    assert remaining == []
+    mock_header.assert_called_once()
+    assert mock_header.call_args.args[0] is default_render_console
 
 
 @pytest.mark.asyncio
