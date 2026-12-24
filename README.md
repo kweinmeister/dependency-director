@@ -23,21 +23,16 @@ Renovate and Dependabot) across your repositories.
 
 ## Quick Start
 
-Get up and running in a few commands:
+Install as a global CLI tool with [`uv`](https://docs.astral.sh/uv/):
 
-1. **Clone the repository:**
-
-   ```bash
-   git clone https://github.com/kweinmeister/dependency-director.git && cd dependency-director
-   ```
-
-1. **Install dependencies:**
+1. **Install `depdirector` and `sandbox-runtime`:**
 
    ```bash
-   uv sync
+   uv tool install git+https://github.com/kweinmeister/dependency-director.git
+   npm install -g @anthropic-ai/sandbox-runtime
    ```
 
-1. **Configure environment variables (optional):**
+1. **Configure environment variables:**
 
    ```bash
    export GEMINI_API_KEY="your_key"
@@ -45,10 +40,17 @@ Get up and running in a few commands:
    export GITHUB_TOKEN="your_token"
    ```
 
-1. **Run a dry-run simulation:**
+1. **Preview planned actions (0 LLM tokens) or run a dry-run simulation:**
 
    ```bash
-   uv run depdirector your-org/your-repo --dry-run
+   depdirector your-org/your-repo --plan
+   depdirector your-org/your-repo --dry-run
+   ```
+
+   Or run without installing via `uvx`:
+
+   ```bash
+   uvx --from git+https://github.com/kweinmeister/dependency-director.git depdirector your-org/your-repo --plan
    ```
 
 ---
@@ -60,13 +62,16 @@ maintainers. It handles the repetitive process of managing dependency
 updates by separating successful upgrades from those requiring
 adjustments:
 
-1. **Auto-Merging Green Upgrades:** When a dependency update PR
-   passes all CI checks and has no merge conflicts, the agent
-   squash-and-merges the PR immediately.
-2. **Conflict Resolution:** For PRs with merge conflicts, the agent
-   requests a rebase from the update tool or manually resolves the
-   conflict depending on whether the branch has been previously
-   edited.
+1. **Deterministic Fast Path (0 LLM tokens):** Untouched green
+   upgrades and bot-only conflicting/behind PRs are squash-merged or
+   rebased directly via the GitHub API without spawning the LLM or
+   cloning — including draining green and bot-only rebase PRs first on
+   mixed repos while preserving pre-merge base CI status for any red
+   PRs.
+2. **Conflict Resolution:** When a branch has human commits (where a
+   bot rebase would discard work), the agent clones the repository,
+   merges the target base branch, resolves conflicts, re-tests, and
+   pushes.
 3. **Local Diagnosis and Patching:** If an upgrade causes CI to fail
    (e.g., due to breaking API changes in the dependency), the agent
    clones the repository into an isolated workspace, reproduces the
@@ -147,9 +152,15 @@ The agent operates under two modes of programmatic safety:
    on macOS and Linux. This enforces:
    - **Filesystem isolation** — Read access to the home directory
      is denied (toolchain caches like `.pyenv`, `.npm`, `.cargo`
-     are still allowed), and writes are restricted to `/tmp` and
-     the active workspace. Sensitive files like `.env`,
+     are still allowed), and writes are restricted to the active
+     ephemeral workspace (including its isolated `<workspace>/.tmp`)
+     and the shared package cache directory — host `/tmp` is never
+     granted blanket write access. Sensitive files like `.env`,
      `.git/hooks`, and `.git/config` are always protected.
+   - **Workspace-scoped IPC sockets (macOS)** — `allowUnixSockets`
+     is scoped strictly to the ephemeral workspace directory so
+     local test runners (such as `tsx` IPC pipes in
+     `<workspace>/.tmp`) work without exposing host Unix sockets.
    - **Network restriction** — All inbound and outbound traffic
      is blocked except for an allowlist of VCS hosts and package
      registries (see
@@ -318,6 +329,7 @@ file. A template is provided in [`.env.template`](.env.template).
 | `DEPDIRECTOR_COMMAND_TIMEOUT`   | Seconds allowed per sandboxed command before it is killed (minimum 10).                     | `300`                                                                     |
 | `DEPDIRECTOR_COMPACTION_TOKENS` | Token count threshold for automatic SDK context compaction (0 = disabled).                  | `200000`                                                                  |
 | `DEPDIRECTOR_CONCURRENCY`       | Maximum concurrent repository operations (1 = sequential).                                  | `1`                                                                       |
+| `DEPDIRECTOR_LOG_LEVEL`         | Stderr logging verbosity (`debug`, `info`, `warning`, or `error`).                          | `warning`                                                                 |
 | `DEPDIRECTOR_MAX_FAILED_JOBS`   | Failed CI jobs whose logs are fetched per red PR; the rest are counted and reported.        | `3`                                                                       |
 | `DEPDIRECTOR_MAX_FIX_ATTEMPTS`  | Maximum iterative fix-and-test attempts per failing PR.                                     | `3`                                                                       |
 | `DEPDIRECTOR_MAX_MODEL_CALLS`   | Maximum LLM turns allowed per repository run (0 = unlimited).                               | `100`                                                                     |
@@ -342,11 +354,34 @@ file. A template is provided in [`.env.template`](.env.template).
 
 - Python **3.13+**
 - [uv](https://github.com/astral-sh/uv) package manager
+- [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime)
+  (`npm install -g @anthropic-ai/sandbox-runtime`; required unless
+  using `--plan` or `--no-sandbox`)
 - A GitHub
   [Personal Access Token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token)
   with `repo` scope
 
 ### Installation
+
+**Option A: Install as a `uv` tool (recommended for CLI usage)**
+
+```bash
+uv tool install git+https://github.com/kweinmeister/dependency-director.git
+```
+
+Upgrade later with:
+
+```bash
+uv tool upgrade dependency-director
+```
+
+Or run directly from a local checkout:
+
+```bash
+uv tool install --editable .
+```
+
+**Option B: Clone for development**
 
 1. Clone the repository:
 
@@ -366,7 +401,8 @@ file. A template is provided in [`.env.template`](.env.template).
 1. Configure your environment (optional):
 
    You can export variables directly in your shell, or copy the
-   template to a local `.env` file:
+   template to a local `.env` file (loaded automatically from the
+   current working directory):
 
    ```bash
    cp .env.template .env
@@ -427,18 +463,21 @@ depdirector --help
 | Flag                 | Description                                                                                                  |
 | :------------------- | :----------------------------------------------------------------------------------------------------------- |
 | `--plan`             | Read-only triage preview (0 LLM tokens, 0 clones, 0 writes); does not require `GEMINI_API_KEY` or `srt`.     |
+| `-o, --output`       | Write `--plan` JSON report to `PATH` (or `-` for stdout).                                                    |
 | `-d, --dry-run`      | Simulate execution without merging or pushing fixes; prints a git diff preview of local changes before cleanup. |
-| `-a, --auto-merge`   | Squash-merge fix PRs via the GitHub API once CI is green, instead of leaving them for manual review.         |
+| `--visibility`       | Filter repositories by visibility: `all`, `public`, `private`, or `internal` (overrides `DEPDIRECTOR_VISIBILITY`). |
+| `-c, --concurrency`  | Override the maximum concurrent repository scans.                                                            |
+| `-a, --auto-merge`   | Also squash-merge agent-fixed PRs once CI is green (untouched green PRs merge by default unless `--dry-run` is set). |
 | `-v, --verify-all`   | Force local test verification of all PRs (including green ones) before merging.                               |
 | `--standalone-fix`   | Create fixes on a new branch with a separate PR instead of pushing to the original dependency update branch.  |
 | `--fix-base`         | When the base branch is already failing CI, repair it in a separate PR against the base (see [Broken base branches](#broken-base-branches)). |
-| `-c, --concurrency`  | Override the maximum concurrent repository scans.                                                            |
-| `-m, --max-attempts` | Override the maximum fix-and-test attempts per failing PR.                                                    |
 | `-w, --review-wait`  | Minutes to wait for review comments after pushing a fix (overrides env).                                     |
-| `-H, --hint`         | Extra context appended to the agent prompt (e.g. skip a PR or supply target guidance).                       |
-| `--no-sandbox`       | Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).         |
 | `--model`            | Gemini model identifier override (defaults to `DEPDIRECTOR_MODEL` / `gemini-helium`).                        |
-| `--visibility`       | Filter repositories by visibility: `all`, `public`, `private`, or `internal` (overrides `DEPDIRECTOR_VISIBILITY`). |
+| `-H, --hint`         | Extra context appended to the agent prompt (e.g. skip a PR or supply target guidance).                       |
+| `-m, --max-attempts` | Override the maximum fix-and-test attempts per failing PR.                                                    |
+| `--no-sandbox`       | Disable sandbox-runtime (srt) sandboxing (restricts to GitHub-only API operations, no shell access).         |
+| `--log-level`        | Set stderr logging verbosity: `debug`, `info`, `warning`, or `error` (overrides `DEPDIRECTOR_LOG_LEVEL`).    |
+| `--version`          | Show the installed version and exit.                                                                         |
 
 <!-- markdownlint-enable MD013 MD060 -->
 
@@ -514,13 +553,14 @@ uv run pytest -m live
 Type checking is performed using `ty`:
 
 ```bash
-uv run ty check src
+uv run ty check src tests
 ```
 
-Linting and formatting checks are performed using `ruff`:
+Linting (with `select = ["ALL"]`) and formatting checks are performed using `ruff`:
 
 ```bash
-uv run ruff check src
+uv run ruff check src tests
+uv run ruff format --check src tests
 ```
 
 ---

@@ -3,7 +3,10 @@ name = "dependency-director"
 version = "0.1.0"
 description = "Autonomous dependency triage and patching agent using the Google Antigravity SDK."
 readme = "README.md"
-requires-python = ">=3.13.13"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Karl Weinmeister" }]
+requires-python = ">=3.13"
 dependencies = [
     "click>=8.4.2",
     "google-antigravity>=0.1.12",
@@ -14,12 +17,16 @@ dependencies = [
     "rich>=15.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/kweinmeister/dependency-director"
+Repository = "https://github.com/kweinmeister/dependency-director"
+Issues = "https://github.com/kweinmeister/dependency-director/issues"
+
 [project.scripts]
 depdirector = "dependency_director.cli:cli"
 
 [dependency-groups]
 dev = [
-    "mypy>=2.3.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=6.0.0",
@@ -34,23 +41,17 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/dependency_director"]
 
-[tool.mypy]
-python_version = "3.13"
-ignore_missing_imports = true
-strict = true
-disallow_untyped_decorators = false
-python_executable = ".venv/bin/python"
+[tool.hatch.build.targets.wheel.force-include]
+".agents/skills" = "dependency_director/_bundled_skills"
 
-[tool.pyrefly]
-python-version = "3.13.0"
-ignore-missing-imports = ["*"]
-
-[tool.pyrefly.errors]
-bad-override-mutable-attribute = "ignore"
-
-[tool.pyright]
-venvPath = "."
-venv = ".venv"
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/dependency_director/**",
+    ".agents/skills/**",
+    "LICENSE",
+    "README.md",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 # Live tests call the real model: slow, metered, and not deterministic. They
@@ -68,9 +69,48 @@ markers = [
 
 [tool.ruff]
 line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "CPY001",  # No per-file copyright headers (Apache-2.0 LICENSE at repo root)
+    "D203",    # Conflicts with D211 (no blank line before class docstring)
+    "D213",    # Conflicts with D212 (summary on first line)
+    "COM812",  # Conflicts with ruff format
+    "C901",    # Complexity thresholds handled during code review
+    "PLR0911", # Too many return statements
+    "PLR0912", # Too many branches
+    "PLR0913", # Too many arguments (CLI / orchestration entrypoints)
+    "PLR0915", # Too many statements
+    "PLR0917", # Too many positional arguments
+    "ANN401",  # Any is required at SDK / JSON / kwargs boundaries
+]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "PLR2004", "SLF001", "PLR", "ANN401"]
+"src/dependency_director/schemas.py" = [
+    "N815", # srt-settings.json uses camelCase keys (e.g. allowedDomains, allowWrite)
+]
+"tests/**" = [
+    "ARG001",   # Mock/callback signatures in tests accept unused args
+    "ASYNC240", # Small local Path assertions inside async tests
+    "EM101",    # Inline exception messages in test fakes/assertions
+    "FBT001",   # Boolean positional parameters in parametrized tests
+    "FBT003",   # Boolean positional values in test helpers
+    "PLC0415",  # Scoped imports inside test functions
+    "PLR",      # Magic numbers and complexity in tests
+    "PT018",    # Composite assertions in tests
+    "PT019",    # Unused mock-patch fixture parameters
+    "S101",     # pytest uses assert
+    "S105",     # Placeholder token strings in tests
+    "S106",     # Placeholder token arguments in tests
+    "S108",     # /tmp paths in sandbox restriction tests
+    "S603",     # Subprocess invocations in git fixture builders
+    "S607",     # Partial executable names (git) in test helpers
+    "SLF001",   # White-box testing of internal helpers
+    "TRY003",   # Inline exception messages in test fakes
+    "TRY301",   # Inline raises inside test try blocks
+]
 
 [[tool.uv.index]]
 name = "pypi"

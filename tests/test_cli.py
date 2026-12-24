@@ -1396,12 +1396,12 @@ def test_cli_plan_output_to_file_handles_os_error(tmp_path: Path) -> None:
     assert result.exit_code == 1
     assert "Failed to write plan report" in result.stderr
 
-    # If atomic os.replace fails after writing the sibling temp file, the temp file is removed.
+    # If atomic Path.replace fails after writing the sibling temp file, the temp file is removed.
     target_path = tmp_path / "atomic.json"
     with (
         patch("dependency_director.cli.Settings", return_value=settings),
         patch("dependency_director.plan.run_plan", new_callable=AsyncMock, return_value=sample_report),
-        patch("dependency_director.cli.os.replace", side_effect=OSError("disk full")),
+        patch.object(Path, "replace", side_effect=OSError("disk full")),
     ):
         replace_result = CliRunner().invoke(cli, ["my-org", "--plan", "--output", str(target_path)])
 

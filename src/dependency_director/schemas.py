@@ -317,7 +317,7 @@ class RepositoryPayload(_Inbound):
 
     def matches_visibility(self, visibility: RepoVisibility) -> bool:
         """Return True when this repository satisfies the requested visibility filter."""
-        return visibility == "all" or self.visibility == visibility
+        return visibility in {"all", self.visibility}
 
 
 # --- Sandbox configuration boundary (srt-settings.json) ---

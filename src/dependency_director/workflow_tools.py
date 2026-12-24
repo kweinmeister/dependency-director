@@ -1,8 +1,9 @@
 """Workflow run log extraction and failed-job re-run tools for dependency-director."""
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from typing import Any
 
 import httpx
 from pydantic import ValidationError
@@ -31,7 +32,7 @@ from dependency_director.schemas import (
     to_aware_utc,
 )
 
-ToolFn = Callable[..., Awaitable[str]]
+ToolFn = Callable[..., Coroutine[Any, Any, str]]
 BotAuthorChecker = Callable[[str, Sequence[BotConfig]], BotConfig]
 
 _MAX_RERUN_AGE_DAYS = 29

@@ -12,14 +12,16 @@ check first; these assert the agent acts on it against a real git remote.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from tests.live.conftest import requires_model
 from tests.live.fake_github import FakeGitHub, check_runs
 from tests.live.repo_builder import BuiltRepo, ref_sha
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = [pytest.mark.live, requires_model]
 

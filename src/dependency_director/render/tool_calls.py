@@ -82,8 +82,10 @@ def _shorten_embedded_paths(text: str, path_prefixes: Sequence[tuple[str, str]])
 def _shorten_env_value(value: str) -> str:
     """Compact an oversized env assignment value while keeping its informative tail."""
     max_len = _MAX_ENV_VALUE_DISPLAY_LEN
+    min_quoted_len = 2
+    min_tail_parts = 2
     quote = ""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+    if len(value) >= min_quoted_len and value[0] == value[-1] and value[0] in ("'", '"'):
         quote = value[0]
         inner = value[1:-1]
     else:
@@ -92,7 +94,7 @@ def _shorten_env_value(value: str) -> str:
         return value
     if "/" in inner:
         parts = [p for p in inner.split("/") if p]
-        if len(parts) >= 2:
+        if len(parts) >= min_tail_parts:
             tail_two = f"…/{parts[-2]}/{parts[-1]}"
             if len(tail_two) <= max_len:
                 return f"{quote}{tail_two}{quote}"
@@ -113,8 +115,8 @@ def _compact_env_assignments(cmd: str) -> str:
     last_end = 0
 
     for match in _SHELL_TOKEN_RE.finditer(cmd):
-        token = match.group(0)
-        if token in COMPOUND_OPERATORS:
+        part = match.group(0)
+        if part in COMPOUND_OPERATORS:
             in_env = False
             in_cmd = False
             skip_next = False
@@ -124,24 +126,24 @@ def _compact_env_assignments(cmd: str) -> str:
         if skip_next:
             skip_next = False
             continue
-        if _ENV_KEY_RE.match(token):
-            key, _, val = token.partition("=")
+        if _ENV_KEY_RE.match(part):
+            key, _, val = part.partition("=")
             shortened = _shorten_env_value(val)
             if shortened != val:
                 out.append(cmd[last_end : match.start()])
                 out.append(f"{key}={shortened}")
                 last_end = match.end()
             continue
-        if Path(token).name.lower() == "env":
+        if Path(part).name.lower() == "env":
             in_env = True
             continue
-        if in_env and token == "--":
+        if in_env and part == "--":
             in_cmd = True
             continue
-        if in_env and token in ENV_FLAGS_WITH_ARG:
+        if in_env and part in ENV_FLAGS_WITH_ARG:
             skip_next = True
             continue
-        if in_env and token.startswith("-"):
+        if in_env and part.startswith("-"):
             continue
         in_cmd = True
 

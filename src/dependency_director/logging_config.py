@@ -4,6 +4,9 @@ import contextvars
 import logging
 from typing import Final
 
+from rich.highlighter import NullHighlighter
+from rich.logging import RichHandler
+
 from dependency_director.render.base import err_console, strip_ansi
 
 # Repository currently executing in this asyncio task context. Each repo runs
@@ -27,9 +30,6 @@ def configure_logging(level: int = logging.WARNING) -> None:
     root_logger = logging.getLogger()
     handler = next((h for h in root_logger.handlers if getattr(h, _DD_HANDLER_ATTR, False)), None)
     if handler is None:
-        from rich.highlighter import NullHighlighter
-        from rich.logging import RichHandler
-
         handler = RichHandler(
             console=err_console,
             show_path=False,

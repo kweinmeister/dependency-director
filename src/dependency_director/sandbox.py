@@ -222,29 +222,29 @@ def _check_git_config_subcommand(tokens: list[str], idx: int) -> str | None:
     skip_next = False
     key_checked = False
     end_of_options = False
-    for config_token in tokens[idx + 1 :]:
+    for arg in tokens[idx + 1 :]:
         if skip_next:
             skip_next = False
             continue
         if not end_of_options:
-            if config_token == "--":
+            if arg == "--":
                 end_of_options = True
                 continue
-            if config_token in _GIT_CONFIG_FLAGS_WITH_ARG:
+            if arg in _GIT_CONFIG_FLAGS_WITH_ARG:
                 skip_next = True
                 continue
-            if _is_blocked_git_config_flag(config_token):
-                return f"Security Error: Git config option '{config_token}' is blocked."
-            if config_token.startswith("-"):
+            if _is_blocked_git_config_flag(arg):
+                return f"Security Error: Git config option '{arg}' is blocked."
+            if arg.startswith("-"):
                 continue
         if key_checked:
             continue
-        lower_tok = config_token.lower()
+        lower_tok = arg.lower()
         if lower_tok == "list":
             return "Security Error: Git config subcommand 'list' is blocked."
         if lower_tok in _GIT_CONFIG_SUBCOMMANDS:
             continue
-        prefix = _blocked_config_key(config_token)
+        prefix = _blocked_config_key(arg)
         if prefix:
             return f"Security Error: Git configuration key '{prefix}' is blocked."
         key_checked = True
@@ -644,7 +644,8 @@ def _setup_tmp_env(workspace_dir: str, env: dict[str, str]) -> Path:
     # to avoid POSIX socket length limits (e.g. sockaddr_un sun_path 104-108 bytes)
     # in deeply nested workspaces, while sandboxed children receive CLAUDE_CODE_TMPDIR.
     system_tmp = tempfile.gettempdir()
-    env["TMPDIR"] = system_tmp if len(system_tmp) < 50 else "/tmp"
+    max_parent_tmpdir_len = 50
+    env["TMPDIR"] = system_tmp if len(system_tmp) < max_parent_tmpdir_len else "/tmp"  # noqa: S108
     return sandbox_tmp
 
 
@@ -742,10 +743,13 @@ class SandboxedCommandRunner:
         if cwd_err:
             return cwd_err
 
-        cwd_path = Path(target_cwd).expanduser()
-        target_cwd = (
-            str((Path(self.cfg.workspace_dir) / cwd_path).resolve()) if not cwd_path.is_absolute() else str(cwd_path)
-        )
+        def _resolve_cwd() -> str:
+            cwd_path = Path(target_cwd).expanduser()
+            if not cwd_path.is_absolute():
+                return str((Path(self.cfg.workspace_dir) / cwd_path).resolve())
+            return str(cwd_path)
+
+        target_cwd = await asyncio.to_thread(_resolve_cwd)
 
         try:
             argv = shlex.split(command_line)
@@ -855,7 +859,7 @@ class SandboxedCommandRunner:
         finally:
             if git_config_temp_path:
                 with contextlib.suppress(OSError):
-                    Path(git_config_temp_path).unlink(missing_ok=True)
+                    Path(git_config_temp_path).unlink(missing_ok=True)  # noqa: ASYNC240
 
 
 def load_srt_settings(path: str | Path) -> tuple[SrtSettings | None, str | None]:
@@ -965,7 +969,7 @@ def is_srt_available() -> bool:
     """Check if sandbox-runtime (srt) is available and functional."""
     try:
         res = subprocess.run(
-            ["srt", "true"],
+            ["srt", "true"],  # noqa: S607
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -983,7 +987,7 @@ def is_ripgrep_available() -> bool:
     """Check if ripgrep (rg) is installed and available in PATH."""
     try:
         res = subprocess.run(
-            ["rg", "--version"],
+            ["rg", "--version"],  # noqa: S607
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,

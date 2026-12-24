@@ -142,7 +142,7 @@ def test_pull_request_rejects_a_number_of_the_wrong_type() -> None:
             datetime(2026, 1, 2, 8, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))),
             datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC),
         ),
-        (datetime(2026, 1, 2, 3, 4, 5), datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        (datetime(2026, 1, 2, 3, 4, 5), datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)),  # noqa: DTZ001
     ],
 )
 def test_workflow_run_timestamps_are_aware_utc(raw: str | datetime, expected: datetime) -> None:

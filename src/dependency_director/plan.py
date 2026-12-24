@@ -203,7 +203,7 @@ async def run_plan(
         if not repos:
             emit_line(
                 active_console,
-                f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",
+                f"ℹ️  No active {vis_label}repositories found for owner '{owner}'.",  # noqa: RUF001
                 style="warning.detail",
             )
             return PlanReport(target=owner, visibility=effective_visibility)

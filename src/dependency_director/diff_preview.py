@@ -147,7 +147,7 @@ async def _run_git(
     config_overrides: Sequence[tuple[str, str]] = (),
     srt_config_path: str | None = None,
     semaphore: asyncio.Semaphore | None = None,
-    timeout: float = _GIT_TIMEOUT_SECONDS,
+    timeout: float = _GIT_TIMEOUT_SECONDS,  # noqa: ASYNC109
     log_failures: bool = True,
 ) -> GitResult:
     """Run a hardened, bounded, non-interactive ``git`` command."""
@@ -162,7 +162,7 @@ async def _run_git(
                 log_failures=log_failures,
             )
 
-    resolved_dir = repo_dir.resolve()
+    resolved_dir = await asyncio.to_thread(repo_dir.resolve)
     git_cmd = [
         "git",
         "--no-pager",
@@ -290,7 +290,8 @@ async def _clear_dangerous_config(
             logger.warning("Skipping dry-run diff preview for %s: unsafe newline in git config key", repo_dir)
             return None
         parts = key.split(".")
-        if len(parts) >= 3 and parts[0].lower() == "filter":
+        min_filter_key_parts = 3
+        if len(parts) >= min_filter_key_parts and parts[0].lower() == "filter":
             filter_name = ".".join(parts[1:-1])
             if parts[-1].lower() != "required":
                 overrides.append((key, ""))
