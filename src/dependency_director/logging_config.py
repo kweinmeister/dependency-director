@@ -38,5 +38,5 @@ def configure_logging(level: int = logging.WARNING) -> None:
         setattr(handler, _DD_HANDLER_ATTR, True)
         root_logger.addHandler(handler)
     root_logger.setLevel(level)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(max(level, logging.WARNING))
     logging.getLogger("dependency_director").setLevel(level)

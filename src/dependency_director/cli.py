@@ -14,7 +14,7 @@ from dependency_director.config import DEFAULT_MODEL, REPO_VISIBILITY_CHOICES, S
 from dependency_director.logging_config import configure_logging
 from dependency_director.render import emit_line, err_console
 from dependency_director.schemas import RepoVisibility
-from dependency_director.target import resolve_target
+from dependency_director.target import require_github_token_for_visibility, resolve_target
 
 
 def _run_async(coro: Coroutine[Any, Any, Any]) -> None:
@@ -161,6 +161,8 @@ def cli(
             emit_line(err_console, format_validation_error(exc), style="bold red")
             sys.exit(1)
         owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
+        effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
+        require_github_token_for_visibility(settings.github_token, effective_visibility)
         main.print_banner()
         concurrency_val = concurrency if concurrency is not None else settings.concurrency
         _run_async(
@@ -177,6 +179,9 @@ def cli(
 
     settings = main.load_and_validate_settings(verify_all=verify_all, no_sandbox=no_sandbox)
     owner, repo = resolved if resolved is not None else resolve_target(None, settings.owner)
+    effective_visibility = visibility if visibility is not None else settings.visibility
+    main.check_api_keys(settings)
+    require_github_token_for_visibility(settings.github_token, effective_visibility)
     main.print_banner()
 
     concurrency_val = concurrency if concurrency is not None else settings.concurrency

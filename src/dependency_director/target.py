@@ -104,16 +104,21 @@ def resolve_target(target: str | None, default_owner: str | None) -> tuple[str, 
     return owner, repo
 
 
+def require_github_token_for_visibility(token: str, visibility: RepoVisibility) -> None:
+    """Exit 1 when filtering for private/internal repositories without GITHUB_TOKEN."""
+    if not token and visibility in ("private", "internal"):
+        emit_line(
+            err_console,
+            f"❌ GITHUB_TOKEN is required when filtering for '{visibility}' repositories.\n{_GITHUB_TOKEN_HELP}",
+            style="bold red",
+        )
+        sys.exit(1)
+
+
 def check_github_token(token: str, visibility: RepoVisibility) -> None:
     """Validate GITHUB_TOKEN presence, failing fast for private/internal filters."""
+    require_github_token_for_visibility(token, visibility)
     if not token:
-        if visibility in ("private", "internal"):
-            emit_line(
-                err_console,
-                f"❌ GITHUB_TOKEN is required when filtering for '{visibility}' repositories.\n{_GITHUB_TOKEN_HELP}",
-                style="bold red",
-            )
-            sys.exit(1)
         emit_line(
             err_console,
             f"⚠️ GITHUB_TOKEN is not set. API calls to private repos will fail.\n{_GITHUB_TOKEN_HELP}",

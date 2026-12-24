@@ -549,7 +549,7 @@ async def run_agent_for_repo(
             current_repo.reset(repo_ctx_token)
 
 
-def _check_api_keys(settings: Settings) -> None:
+def check_api_keys(settings: Settings) -> None:
     if settings.vertex:
         if not settings.gemini_api_key and not (settings.google_cloud_project and settings.google_cloud_location):
             emit_line(
@@ -625,7 +625,7 @@ async def run_agent(
         if not sandbox_validated:
             _check_sandbox_requirements(verify_all=verify_all, no_sandbox=settings.no_sandbox)
 
-    _check_api_keys(settings)
+    check_api_keys(settings)
 
     effective_visibility: RepoVisibility = visibility if visibility is not None else settings.visibility
 

@@ -557,15 +557,25 @@ def test_cli_exposes_fix_base_flag() -> None:
 
 def test_cli_fix_base_defaults_to_off() -> None:
     """An agent opening PRs unrelated to any dependency update must be opted into."""
-    with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run:
-        CliRunner().invoke(cli, ["owner/repo", "--dry-run"])
+    settings = make_settings()
+    with (
+        patch("dependency_director.main.Settings", return_value=settings),
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run,
+    ):
+        result = CliRunner().invoke(cli, ["owner/repo", "--dry-run"])
+    assert result.exit_code == 0
     assert mock_run.call_args.kwargs["fix_base"] is False
 
 
 def test_cli_fix_base_reaches_run_agent() -> None:
     """The flag must actually thread through, not just exist in --help."""
-    with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run:
-        CliRunner().invoke(cli, ["owner/repo", "--dry-run", "--fix-base"])
+    settings = make_settings()
+    with (
+        patch("dependency_director.main.Settings", return_value=settings),
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run,
+    ):
+        result = CliRunner().invoke(cli, ["owner/repo", "--dry-run", "--fix-base"])
+    assert result.exit_code == 0
     assert mock_run.call_args.kwargs["fix_base"] is True
 
 
@@ -775,7 +785,11 @@ def test_cli_exposes_visibility_flag() -> None:
 )
 def test_cli_visibility_forwards_normalized_choice(raw_value: str, expected: str) -> None:
     """--visibility accepts case-insensitive choices and forwards the lowercased value."""
-    with patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run:
+    settings = make_settings()
+    with (
+        patch("dependency_director.main.Settings", return_value=settings),
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run,
+    ):
         result = CliRunner().invoke(cli, ["owner", "--visibility", raw_value])
     assert result.exit_code == 0
     assert mock_run.call_args.kwargs["visibility"] == expected
@@ -970,6 +984,40 @@ def test_run_async_keyboard_interrupt_exits_130_on_stderr(capsys: pytest.Capture
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "interrupted by user" in captured.err
+
+
+def test_cli_missing_api_key_exits_without_printing_banner() -> None:
+    """Missing GEMINI_API_KEY fails on stderr with empty stdout (no startup banner)."""
+    settings = make_settings(gemini_api_key="")
+    with (
+        patch("dependency_director.main.Settings", return_value=settings),
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent,
+    ):
+        result = CliRunner().invoke(cli, ["owner"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "GEMINI_API_KEY is required" in result.stderr
+    mock_run_agent.assert_not_awaited()
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--plan"]])
+def test_cli_private_visibility_without_token_exits_without_banner(extra_args: list[str]) -> None:
+    """Missing GITHUB_TOKEN with --visibility private exits 1 on stderr with empty stdout."""
+    settings = make_settings(github_token="")
+    settings_target = (
+        "dependency_director.cli.Settings" if "--plan" in extra_args else "dependency_director.main.Settings"
+    )
+    with (
+        patch(settings_target, return_value=settings),
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent,
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock) as mock_run_plan,
+    ):
+        result = CliRunner().invoke(cli, ["owner", "--visibility", "private", *extra_args])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "GITHUB_TOKEN is required when filtering for 'private' repositories" in result.stderr
+    mock_run_agent.assert_not_awaited()
+    mock_run_plan.assert_not_awaited()
 
 
 def test_resolve_target_validates_identifiers_and_strips_default_owner() -> None:

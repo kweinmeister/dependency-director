@@ -977,3 +977,13 @@ def test_configure_logging_idempotent_stderr_and_repo_context(capsys: pytest.Cap
         current_repo.reset(token)
     assert formatted == "[org/other] raw message"
     assert record.msg == "raw message"
+
+    httpx_logger = logging.getLogger("httpx")
+    saved_httpx_level = httpx_logger.level
+    try:
+        configure_logging(level=logging.DEBUG)
+        assert httpx_logger.level == logging.WARNING
+        configure_logging(level=logging.ERROR)
+        assert httpx_logger.level == logging.ERROR
+    finally:
+        httpx_logger.setLevel(saved_httpx_level)
