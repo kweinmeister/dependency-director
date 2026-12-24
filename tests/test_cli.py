@@ -1546,3 +1546,79 @@ def test_cli_settings_backed_options_document_defaults_without_envvar(
     result = CliRunner().invoke(cli, ["--help"])
     assert result.exit_code == 0
     assert expected_default_fragment in result.stdout
+
+
+def test_cli_help_groups_and_orders_options() -> None:
+    """--help renders options in four named sections without an ungrouped Options fallback."""
+    result = CliRunner().invoke(cli, ["--help"])
+    assert result.exit_code == 0
+    output = result.stdout
+
+    assert "\nOptions:\n" not in output
+
+    expected_markers = [
+        "\nRun:\n",
+        "  --plan",
+        "  -o, --output",
+        "  -d, --dry-run",
+        "  --visibility",
+        "  -c, --concurrency",
+        "\nPull requests:\n",
+        "  -a, --auto-merge",
+        "  -v, --verify-all",
+        "  --standalone-fix",
+        "  --fix-base",
+        "  -w, --review-wait",
+        "\nAgent:\n",
+        "  --model",
+        "  -H, --hint",
+        "  -m, --max-attempts",
+        "  --no-sandbox",
+        "\nGeneral:\n",
+        "  --log-level",
+        "  --version",
+        "  -h, --help",
+    ]
+    positions = [output.index(marker) for marker in expected_markers]
+    assert positions == sorted(positions)
+    assert "private and org-internal require GITHUB_TOKEN" in " ".join(output.split())
+
+
+def test_cli_all_options_assigned_to_help_group() -> None:
+    """Every Click option on the root CLI must belong to an explicit section in _OPTION_GROUPS."""
+    import click
+
+    from dependency_director.cli import _OPTION_GROUPS
+
+    grouped_flags = {flag for _, flags in _OPTION_GROUPS for flag in flags}
+    with click.Context(cli) as ctx:
+        for param in cli.get_params(ctx):
+            if isinstance(param, click.Argument):
+                continue
+            assert any(opt in grouped_flags for opt in param.opts), f"Ungrouped CLI option: {param.opts}"
+
+
+def test_grouped_command_fallback_renders_ungrouped_options() -> None:
+    """Options omitted from option_groups appear in fallback Options while hidden flags stay hidden."""
+    import click
+
+    from dependency_director.cli import _GroupedCommand
+
+    class _PartialGroupedCommand(_GroupedCommand):
+        option_groups = (("Run", ("--alpha",)),)
+
+    @click.command(cls=_PartialGroupedCommand)
+    @click.option("--alpha", is_flag=True, help="Alpha flag.")
+    @click.option("--beta", is_flag=True, help="Beta flag.")
+    @click.option("--secret", is_flag=True, hidden=True, help="Hidden flag.")
+    def _sample(alpha: bool, beta: bool, secret: bool) -> None:
+        del alpha, beta, secret
+
+    result = CliRunner().invoke(_sample, ["--help"])
+    assert result.exit_code == 0
+    assert "\nRun:\n" in result.stdout
+    assert "\nOptions:\n" in result.stdout
+    assert "--alpha" in result.stdout
+    assert "--beta" in result.stdout
+    assert "--secret" not in result.stdout
+    assert result.stdout.index("--alpha") < result.stdout.index("\nOptions:\n") < result.stdout.index("--beta")
