@@ -12,12 +12,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from dependency_director.diff_preview import (
+    GitResult,
     _build_readonly_srt_settings,
+    _clear_dangerous_config,
+    _redact_preview,
     extract_workspace_diff_preview,
 )
 from dependency_director.main import _maybe_render_dry_run_diff, run_agent_for_repo
 from dependency_director.sandbox import is_srt_available
-from dependency_director.schemas import PullRequest, WorkspaceDiffPreview
+from dependency_director.schemas import BranchDiffPreview, PullRequest, WorkspaceDiffPreview
 
 from .conftest import make_settings
 
@@ -785,3 +788,40 @@ async def test_run_agent_for_repo_renders_dry_run_diff_before_cleanup(
     else:
         mock_diff.assert_not_awaited()
         assert events == ["cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_clear_dangerous_config_preserves_required_false_override(tmp_path: Path) -> None:
+    """Keep ``filter.<name>.required=false`` even when ``clean`` precedes ``required`` in git config."""
+    fake_output = "filter.evil.clean\0filter.evil.required\0diff.evil.textconv\0"
+    with patch(
+        "dependency_director.diff_preview._run_git",
+        AsyncMock(return_value=GitResult(0, fake_output, "")),
+    ):
+        overrides = await _clear_dangerous_config(tmp_path, srt_config_path=None)
+
+    assert overrides == [
+        ("filter.evil.clean", ""),
+        ("filter.evil.required", "false"),
+        ("diff.evil.textconv", ""),
+    ]
+
+
+def test_redact_preview_replaces_longest_secret_first() -> None:
+    """Shorter prefix tokens must not leave the remainder of a longer secret unredacted."""
+    preview = WorkspaceDiffPreview(
+        repo="org/demo",
+        branches=[
+            BranchDiffPreview(
+                branch="pr-1",
+                patch="+val = tok_longer_secret\n+short = tok",
+                commit_subjects=["leak tok_longer_secret"],
+            ),
+        ],
+    )
+    redacted = _redact_preview(preview, ("tok", "tok_longer_secret"))
+    branch = redacted.branches[0]
+    assert "longer_secret" not in branch.patch
+    assert "longer_secret" not in branch.commit_subjects[0]
+    assert branch.patch == "+val = [REDACTED]\n+short = [REDACTED]"
+    assert branch.commit_subjects == ["leak [REDACTED]"]

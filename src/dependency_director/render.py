@@ -648,7 +648,7 @@ def _append_patch_section(parts: list[RenderableType], section: DiffSection) -> 
     if section.patch:
         parts.append(format_unified_diff(section.patch))
     if section.omitted_lockfiles:
-        names = ", ".join(section.omitted_lockfiles)
+        names = ", ".join(_strip_ansi(name) for name in section.omitted_lockfiles)
         note = (
             f"(only lockfile changes — shown in stat above: {names})"
             if not section.patch and not section.truncated

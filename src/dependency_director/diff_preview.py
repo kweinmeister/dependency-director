@@ -269,13 +269,16 @@ async def _clear_dangerous_config(
         if "\n" in key:
             logger.warning("Skipping dry-run diff preview for %s: unsafe newline in git config key", repo_dir)
             return None
-        overrides.append((key, ""))
         parts = key.split(".")
         if len(parts) >= 3 and parts[0].lower() == "filter":
             filter_name = ".".join(parts[1:-1])
+            if parts[-1].lower() != "required":
+                overrides.append((key, ""))
             if filter_name not in seen_filters:
                 seen_filters.add(filter_name)
                 overrides.append((f"filter.{filter_name}.required", "false"))
+        else:
+            overrides.append((key, ""))
     return overrides
 
 
@@ -740,7 +743,7 @@ def _redact_section_fields(section: DiffSection, secrets: Sequence[str]) -> dict
 
 def _redact_preview(preview: WorkspaceDiffPreview, secrets: Sequence[str]) -> WorkspaceDiffPreview:
     """Apply secret redaction across every text field of a ``WorkspaceDiffPreview``."""
-    non_empty = [s for s in secrets if s]
+    non_empty = sorted({s for s in secrets if s}, key=len, reverse=True)
     if not non_empty:
         return preview
     branches = [

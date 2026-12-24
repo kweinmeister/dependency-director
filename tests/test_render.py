@@ -881,7 +881,7 @@ def test_build_diff_preview_panel_and_render_diff_preview() -> None:
                 commit_subjects=["fix test failure"],
                 stat=" app.py | 2 +-\n uv.lock | 100 ++++----",
                 patch="diff --git a/app.py b/app.py\n-old = 1\n+new = 2",
-                omitted_lockfiles=["uv.lock"],
+                omitted_lockfiles=["\x1b[31muv.lock\x1b[0m"],
                 total_patch_lines=20,
                 truncated=True,
                 has_merge_commits=True,
