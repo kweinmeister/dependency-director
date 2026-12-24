@@ -420,6 +420,46 @@ class PlanReport(BaseModel):
     repos: list[RepoPlan] = Field(default_factory=list)
 
 
+class DiffSection(BaseModel):
+    """Shared stat, patch, lockfile, and truncation fields for diff preview sections."""
+
+    stat: str = ""
+    patch: str = ""
+    omitted_lockfiles: list[str] = Field(default_factory=list)
+    total_patch_lines: int = 0
+    truncated: bool = False
+
+
+class BranchDiffPreview(DiffSection):
+    """Simulated git diff preview for one local branch in ``--dry-run`` mode."""
+
+    branch: str
+    extra_branches: list[str] = Field(default_factory=list)
+    pr_number: int | None = None
+    pr_title: str = ""
+    commit_subjects: list[str] = Field(default_factory=list)
+    has_merge_commits: bool = False
+
+
+class UncommittedDiffPreview(DiffSection):
+    """Uncommitted tracked changes and untracked filenames left in a dry-run workspace."""
+
+    untracked_files: list[str] = Field(default_factory=list)
+
+
+class WorkspaceDiffPreview(BaseModel):
+    """All local edits extracted from a temporary workspace before ``--dry-run`` cleanup."""
+
+    repo: str
+    branches: list[BranchDiffPreview] = Field(default_factory=list)
+    uncommitted: UncommittedDiffPreview | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        """Return True when neither committed branch diffs nor uncommitted changes exist."""
+        return not self.branches and self.uncommitted is None
+
+
 class OpenPrSummary(BaseModel):
     """The reply to ``find_open_pr_for_branch`` when a branch already has a PR.
 

@@ -22,6 +22,7 @@ from dependency_director.config import (
     get_dry_run_policies,
     get_safety_policies,
 )
+from dependency_director.diff_preview import extract_workspace_diff_preview
 from dependency_director.fast_path import list_open_bot_prs, try_merge_green_prs_fast_path
 from dependency_director.github_client import GitHubClient
 from dependency_director.instructions import get_system_instructions
@@ -40,6 +41,7 @@ from dependency_director.render import (
     parse_pr_outcomes,
     render_banner,
     render_cleaned_text,
+    render_diff_preview,
     render_policy_denial,
     render_repo_header,
     render_tool_call,
@@ -92,6 +94,31 @@ def _cleanup_workspace(workspace_dir: str) -> None:
     path = Path(workspace_dir)
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
+
+
+async def _maybe_render_dry_run_diff(
+    workspace_tmp: str | None,
+    repo: str,
+    settings: Settings,
+    bot_prs: Sequence[PullRequest],
+) -> None:
+    """Extract and print local ``--dry-run`` diffs inside ``srt`` before cleanup."""
+    if not workspace_tmp or settings.no_sandbox:
+        return
+    stat_width = max(40, min(console.width - 6, 74))
+    try:
+        preview = await extract_workspace_diff_preview(
+            workspace_tmp,
+            repo,
+            bot_prs,
+            stat_width=stat_width,
+            redact_secrets=(settings.github_token, settings.gemini_api_key),
+            use_sandbox=True,
+        )
+        if preview is not None:
+            render_diff_preview(console, preview)
+    except Exception:
+        logger.warning("Failed to render dry-run diff preview for %s", repo, exc_info=True)
 
 
 async def _check_open_bot_prs(
@@ -326,6 +353,7 @@ async def run_agent_for_repo(
     )
 
     workspace_tmp: str | None = None
+    bot_prs: list[PullRequest] = []
     run_command: Any | None = None
     try:
         # Check for work before building anything: a repo with no bot PRs should
@@ -510,7 +538,11 @@ async def run_agent_for_repo(
         if cleanup_sandbox:
             cleanup_sandbox()
         if workspace_tmp:
-            await asyncio.to_thread(_cleanup_workspace, workspace_tmp)
+            try:
+                if dry_run:
+                    await _maybe_render_dry_run_diff(workspace_tmp, repo, settings, bot_prs)
+            finally:
+                await asyncio.to_thread(_cleanup_workspace, workspace_tmp)
 
 
 def _check_api_keys(settings: Settings) -> None:
