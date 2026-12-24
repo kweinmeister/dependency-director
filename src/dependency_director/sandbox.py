@@ -859,7 +859,7 @@ class SandboxedCommandRunner:
         finally:
             if git_config_temp_path:
                 with contextlib.suppress(OSError):
-                    await asyncio.to_thread(Path(git_config_temp_path).unlink, missing_ok=True)
+                    Path(git_config_temp_path).unlink(missing_ok=True)  # noqa: ASYNC240
 
 
 def load_srt_settings(path: str | Path) -> tuple[SrtSettings | None, str | None]:

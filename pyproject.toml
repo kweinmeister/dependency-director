@@ -7,24 +7,6 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Karl Weinmeister" }]
 requires-python = ">=3.13"
-keywords = [
-    "antigravity",
-    "automation",
-    "dependabot",
-    "dependencies",
-    "gemini",
-    "github",
-    "renovate",
-]
-classifiers = [
-    "Development Status :: 3 - Alpha",
-    "Environment :: Console",
-    "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.13",
-    "Topic :: Software Development :: Quality Assurance",
-]
 dependencies = [
     "click>=8.4.2",
     "google-antigravity>=0.1.12",

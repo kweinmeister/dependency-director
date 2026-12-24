@@ -4,10 +4,10 @@ import asyncio
 import base64
 import binascii
 import json
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Sequence
 from http import HTTPStatus
 from pathlib import PurePosixPath
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import httpx
 
@@ -45,6 +45,7 @@ from dependency_director.schemas import (
     to_aware_utc,
 )
 from dependency_director.workflow_tools import (
+    ToolFn,
     _make_get_pr_workflow_run_logs,
     _make_rerun_failed_workflow_jobs,
 )
@@ -66,9 +67,6 @@ def _check_bot_author(author: str, bots: Sequence[BotConfig]) -> BotConfig:
             msg,
         )
     return next(b for b in bots if b.author == author)
-
-
-ToolFn = Callable[..., Coroutine[Any, Any, str]]
 
 
 class LegacyTools(NamedTuple):
