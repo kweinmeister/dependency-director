@@ -1070,14 +1070,14 @@ def test_panels_display_duration_only_when_provided_and_fit_80_columns() -> None
         thinking_tokens=9_876_543,
         total_tokens=135_802_467,
     )
-    tok_console = Console(width=80, record=True, no_color=True, highlight=False)
+    tok_console = _recording_console(80)
     tok_console.print(build_token_usage_panel("kweinmeister/narrative-analyzer", usage, duration_seconds=45_240.0))
     tok_out = tok_console.export_text()
     assert "Duration: 12h 34m" in tok_out
     assert len([line for line in tok_out.splitlines() if line.startswith("│")]) == 2
     assert all(len(line) <= 80 for line in tok_out.splitlines())
 
-    run_console = Console(width=80, record=True, no_color=True, highlight=False)
+    run_console = _recording_console(80)
     render_run_summary(
         run_console,
         "org",
@@ -1089,23 +1089,23 @@ def test_panels_display_duration_only_when_provided_and_fit_80_columns() -> None
     assert "12.3s" in run_out
     assert all(len(line) <= 80 for line in run_out.splitlines())
 
-    run_no_dur = Console(width=80, record=True, no_color=True, highlight=False)
+    run_no_dur = _recording_console(80)
     render_run_summary(run_no_dur, "org", [RepoRunResult(repo="org/a", status="completed")])
     assert "Duration" not in run_no_dur.export_text()
 
     report_with_dur = PlanReport(target="org", duration_seconds=0.4)
-    plan_console = Console(width=80, record=True, no_color=True, highlight=False)
+    plan_console = _recording_console(80)
     render_plan_summary(plan_console, report_with_dur)
     plan_out = plan_console.export_text()
     assert "Duration" in plan_out
     assert "0.4s" in plan_out
     assert all(len(line) <= 80 for line in plan_out.splitlines())
 
-    plan_override = Console(width=80, record=True, no_color=True, highlight=False)
+    plan_override = _recording_console(80)
     render_plan_summary(plan_override, report_with_dur, duration_seconds=3720.0)
     assert "1h 2m" in plan_override.export_text()
 
-    plan_no_dur = Console(width=80, record=True, no_color=True, highlight=False)
+    plan_no_dur = _recording_console(80)
     render_plan_summary(plan_no_dur, PlanReport(target="org"))
     assert "Duration" not in plan_no_dur.export_text()
 
@@ -1371,9 +1371,18 @@ def test_source_styles_resolve_in_theme_without_hardcoded_palette_strings() -> N
 
 
 def test_status_spinner_is_noop_when_non_tty_and_transient_live_when_tty() -> None:
-    """status_spinner skips Live on non-TTY consoles (emitting fallback) and uses transient Live on TTYs."""
+    """status_spinner skips Live on quiet/non-TTY consoles and uses transient Live on TTYs."""
     non_tty_err = Console(stderr=True, force_terminal=False, theme=THEME)
     tty_err = Console(stderr=True, force_terminal=True, theme=THEME)
+
+    quiet_tty = Console(quiet=True, force_terminal=True, theme=THEME)
+    with (
+        patch("dependency_director.render.base.err_console", tty_err),
+        patch("dependency_director.render.base.Live") as mock_live,
+    ):
+        with status_spinner("Fetching repos...", fallback_console=quiet_tty):
+            pass
+        mock_live.assert_not_called()
 
     fallback = _recording_console(120)
     with (

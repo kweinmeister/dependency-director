@@ -87,6 +87,9 @@ def status_spinner(message: str, *, fallback_console: Console | None = None) -> 
     message once to ``fallback_console`` instead of rendering a spinner, avoiding
     duplicate status lines on interactive TTYs while preserving non-TTY log output.
     """
+    if fallback_console is not None and fallback_console.quiet:
+        yield
+        return
     if err_console.is_terminal and (fallback_console is None or fallback_console.is_terminal):
         with Live(
             Spinner("dots", text=Text(strip_ansi(message), style="status")),

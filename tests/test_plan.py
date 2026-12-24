@@ -497,7 +497,7 @@ async def test_run_plan_failed_worker_duration_excludes_semaphore_wait() -> None
                 "org",
                 concurrency=1,
                 settings=make_settings(gemini_api_key=""),
-                console=Console(quiet=True),
+                console=Console(quiet=True, theme=THEME),
             ),
             advance_clock_once_blocked(),
         )

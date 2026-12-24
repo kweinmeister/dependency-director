@@ -24,7 +24,7 @@ from dependency_director.config import (
     format_validation_error,
 )
 from dependency_director.logging_config import configure_logging
-from dependency_director.render import console, emit_line, err_console, format_error
+from dependency_director.render import THEME, console, emit_line, err_console, format_error
 from dependency_director.schemas import LogLevel, PlanReport, RepoVisibility
 from dependency_director.target import require_github_token_for_visibility, resolve_target
 
@@ -62,10 +62,10 @@ def _write_plan_report(report: PlanReport, output: str) -> None:
         emit_line(
             err_console,
             f"❌ Failed to write plan report to {output}: {format_error(exc)}",
-            style="bold red",
+            style="error",
         )
         sys.exit(1)
-    emit_line(console, f"📝 Wrote plan report to {output}", style="cyan")
+    emit_line(console, f"📝 Wrote plan report to {output}", style="info")
 
 
 def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -199,7 +199,8 @@ class _RunAgentKwargs(TypedDict, total=False):
     "--log-level",
     type=click.Choice(LOG_LEVEL_CHOICES, case_sensitive=False),
     default=None,
-    help="Set logging verbosity (defaults to DEPDIRECTOR_LOG_LEVEL or warning).",
+    show_default="DEPDIRECTOR_LOG_LEVEL or warning",
+    help="Set logging verbosity.",
 )
 @click.option(
     "--output",
@@ -261,7 +262,7 @@ def cli(
             "settings": settings,
         }
         if output == "-":
-            plan_kwargs["console"] = Console(quiet=True)
+            plan_kwargs["console"] = Console(quiet=True, theme=THEME)
         report = _run_async(
             plan_mod.run_plan(
                 owner,

@@ -829,7 +829,7 @@ def _check_sandbox_requirements(
     if not no_sandbox and srt_settings:
         _, srt_err = load_srt_settings(srt_settings)
         if srt_err is not None:
-            emit_line(err_console, f"❌ {srt_err}", style="bold red")
+            emit_line(err_console, f"❌ {srt_err}", style="error")
             sys.exit(1)
 
     if not no_sandbox and not is_srt_available():
