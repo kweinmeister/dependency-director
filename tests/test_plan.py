@@ -387,3 +387,15 @@ async def test_run_plan_owner_scan_no_repos_and_fetch_error(
         await run_plan("org", concurrency=1, settings=make_settings(gemini_api_key=""))
     assert exc_info.value.code == 1
     assert client.close.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_concurrency", [0, -1])
+async def test_run_plan_rejects_non_positive_concurrency(bad_concurrency: int) -> None:
+    """run_plan fails fast before opening a GitHubClient when concurrency < 1."""
+    with (
+        patch("dependency_director.plan.GitHubClient") as mock_client_cls,
+        pytest.raises(ValueError, match="concurrency must be at least 1"),
+    ):
+        await run_plan("owner", concurrency=bad_concurrency, settings=make_settings(gemini_api_key=""))
+    mock_client_cls.assert_not_called()

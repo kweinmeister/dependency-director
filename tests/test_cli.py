@@ -846,3 +846,16 @@ def test_cli_plan_skips_sandbox_and_invokes_run_plan(
         visibility=expected_vis,
         settings=settings,
     )
+
+
+@pytest.mark.parametrize("bad_concurrency", ["0", "-1"])
+def test_cli_concurrency_rejects_non_positive_values(bad_concurrency: str) -> None:
+    """--concurrency < 1 exits with a Click usage error (code 2) before running plan or agent."""
+    with (
+        patch("dependency_director.plan.run_plan", new_callable=AsyncMock) as mock_run_plan,
+        patch("dependency_director.main.run_agent", new_callable=AsyncMock) as mock_run_agent,
+    ):
+        result = CliRunner().invoke(cli, ["owner", "--plan", "--concurrency", bad_concurrency])
+    assert result.exit_code == 2
+    mock_run_plan.assert_not_awaited()
+    mock_run_agent.assert_not_awaited()

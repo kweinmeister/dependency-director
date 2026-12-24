@@ -47,7 +47,7 @@ class _RunAgentKwargs(TypedDict, total=False):
 @click.option(
     "--concurrency",
     "-c",
-    type=int,
+    type=click.IntRange(min=1),
     default=None,
     help="Number of repository tasks to run concurrently.",
 )

@@ -105,6 +105,9 @@ async def run_plan(
     console: Console | None = None,
 ) -> PlanReport:
     """Run a read-only GitHub-only triage preview (0 LLM tokens, 0 clones, 0 writes)."""
+    if concurrency < 1:
+        msg = f"concurrency must be at least 1, got {concurrency}"
+        raise ValueError(msg)
     active_settings = settings if settings is not None else Settings()
     effective_visibility: RepoVisibility = visibility if visibility is not None else active_settings.visibility
     check_github_token(active_settings.github_token, effective_visibility)
